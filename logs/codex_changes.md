@@ -5518,3 +5518,16 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 验证：运行完整 tests/test_v10*.py，263 passed、6 skipped、7 failed、7 errors（68.97秒）。本次新增/修改测试全部通过，覆盖所有训练角色/课程只含G、冻结评估清单、原G子集SHA保持、旧U和旧recipe拒绝、旧运行重评归档/费用保留。14个失败/报错在临时隔离的修改前9351f92工作树逐项复跑，仍为完全相同的7 failed、7 errors；原因是旧机器绝对权重路径、缺失历史资源/源码证据、旧S2教师断言及精确浮点相等断言，不是此次场景改动引入。未伪造旧资源证据或放宽生产校验；临时工作树已删除。
 - 实际入口：现有N8096目录执行 env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=<a2/python> bash scripts/run_sds_manual.sh --mode check --reevaluate-teachers --device cuda:0 --num-envs 8096 --rollout 48 --seed 42，返回passed=true/executed=false、scenario_encodings=[G]和82/118/172/172组。旧run计划归档，evaluation:ALL=14181660费用保留；没有实际归档、采样或训练。bash -n、git diff --check通过。
 - 限制：未运行真实GPU教师门禁、物理采样或8096并行学习，G教师是否全部通过须以用户启动后的实际评估结果为准。完整历史测试套件存在上述已复现的14项原有失败，未宣称全量测试全绿。
+
+
+## 2026-11-29 独立 S1 楼梯 PPO 分支与连续平台宽度训练
+- 用户批准详细方案并要求 Implement the plan。建立 worktree `/home/xingshenxu/research/unitree_rl_mjlab_a2_s1_stairs`、分支 `train/s1-stairs-width-randomization`，基于 main 7894dfc；不覆盖原 S1、不修改原 SDS 学生入口、不上传训练产物。
+- 文件：新增 `src/tasks/velocity/s1_stairs/{env,geometry,learning,state,resources,train,evaluation}.py`、`scripts/train_a2_s1_stairs.py`、4 个 `tests/test_s1_stairs*.py`、`docs/s1_stairs_training.md`；V10Env 增加默认行为不变的扩展钩子。
+- 几何：仅 G，真实每环境连续顶部宽度 0.8–4.0 m，reset 后保持；同步 Warp box size/rbound/aabb、高程图、支撑/通道/登顶边界、渲染副本；末级踏板与平台共面接缝不作为外沿。维持 0.8 m 楼梯宽、0.2 m 高/深、14 m 平台长及原物理/终止规则。按 200/500 轮扩展宽度分布。
+- 学习：严格源 S1 SHA efa9caa8…；actor/编码器/归一化完整继承，critic 仅清零输出头，前50轮critic-only；新Adam 3e-5，48步、5epochs×4逻辑batch、256microbatch、KL>0.02停止本轮更新。7286楼梯 + 810冻结S1保留环境（五任务各162）；保留数据仅0.1 BC，不进入PPO/GAE。CPU rollout直接索引microbatch。新增CLIMB非足端接触子步积分惩罚，原奖励和失败条件保持；记录link接触/足端净空/下一边缘距离。
+- 恢复与预算：独立schema/recipe、S1/code/config/依赖身份，原子完整checkpoint和SHA/ZIP CRC、不可覆盖的round文件、latest/best指针；保存Adam、RNG、环境采样器、课程。重启新物理episode，先补未发布资源准入/阶段评估；外部reserve/execute台账保留崩溃不确定费用，学习cap777216000。共用原checkout GPU锁。8096环境前5轮计入2000轮并验证恢复，持续要求GPU总占用≤90%、主机可用≥8GiB，不自动降低N。
+- 评估：每200轮27组×20开发及37组×100保留配对评估，保留总体下降≤2pp、逐组≤5pp，合格后按最差组/均值选best；最终63组×100，逐组≥98/100。最终使用不同随机流，失败/超时保留分母，Wilson区间、失败标签、严格缓存身份、实际与缓存费用分开。视频同步真实宽度，首终止冻结3秒，保存trace/pose/MJB；镜头改到接近楼梯的一侧避免宽平台遮挡。
+- CPU验证：新模块及相关原V10 env/recording/grounded/trace回归77 passed、1显式GPU skipped（12.40s）；最新遥测索引优化的相关2项、缓存费用修复后的评估9项又分别通过。原奖励/airtime手算3项通过。compileall、git diff --check、CLI --mode check通过。未重跑完整历史V10套件；已知旧绝对路径/历史证据/旧教师等失败仍不在本次范围内，不宣称全套全绿。
+- GPU验证：环境21 passed，含真实落体接触验证窄平台外无平台接触/宽平台内有接触、几何边界/渲染副本独立。20环境×48×2轮入口采样、critic更新、保存恢复通过，1920样本全确认；50环境×48×2轮集成通过，4800样本全确认，预热actor逐tensor不变、P1 actor变化、KL限制生效、Adam恢复相等。小规模峰值不作为8096容量结论。
+- GPU评估/回放验证：27组×1诊断完整结束，20485真实采样全部确认；W0.8与1.2各9/9，W4为0/9（8 long_hit、1 body_hit）。这是流程诊断，不是成功率估计。单例W4/N10/v0.3回放396步触发long_hit；视频及完整解码通过，修正视角的可用视频 `logs/s1_stairs/validation_play/s1_w4_n10_v03_visible.mp4`，重渲染原pose未新增物理费用；评估+play共20881采样，不确定为0。
+- 正式执行：已用新入口启动8096环境前5轮检查，输出 `logs/s1_stairs/s1_width_8096/`，此条记录时仍在进行；容量结果及是否继续训练将在后续条目如实记录。尚未获得新模型最终成功率，不声称达到98/100目标。

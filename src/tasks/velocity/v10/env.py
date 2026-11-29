@@ -49,11 +49,11 @@ class V10Env:
         self.terminal_records={}
         self.rng=random.Random(seed);self.fixed_cases=copy.deepcopy(cases)
         if cases is not None and len(cases)!=num_envs:raise ValueError('cases must cover every environment')
-        counts=allocate_roles(self.num_envs)
+        counts=self._role_counts()
         self.roles=([c['task'] for c in cases] if cases is not None else [role for role,n in counts.items() for _ in range(n)])
         self.role_cursors={r:0 for r in counts};self.episode_ids=[-1]*num_envs
-        source=case_module.groups('D3' if course in ('P0','P1') else course)
-        self.terrains=list(dict.fromkeys([terrain_from_case(c) for c in source]+[terrain_from_case(c) for c in (cases or [])]))
+        source=self._terrain_source()
+        self.terrains=list(dict.fromkeys([self._terrain_from_case(c) for c in source]+[self._terrain_from_case(c) for c in (cases or [])]))
         self._origins=np.asarray([(0.,12.*i,0.) for i in range(len(self.terrains))])
         self.origins=torch.tensor(self._origins,dtype=torch.float32,device=self.device)
         cfg=env_cfg(num_envs,seed);cfg.scene.terrain.terrain_generator=_generator(self.terrains,self._origins,seed)
@@ -82,7 +82,7 @@ class V10Env:
         if int((model.geom_bodyid==terrain_body).sum())!=len(self.primitive_geom):raise RuntimeError('unexpected collision primitive')
         self.contacts=ActualContacts(self.sim,geom_tile,geom_top,str(device))
         self.filter=ContactFilter(num_envs,self.device);self.airtime=AirtimeTracker(num_envs,self.device)
-        self.map_cache=HeightMap(num_envs,self.device,self.query_surface)
+        self.map_cache=self._make_heightmap(HeightMap)
         self.history_cache=ProprioHistory(num_envs,self.device)
         self.tile_ids=torch.zeros(num_envs,dtype=torch.long,device=self.device)
         self.command=torch.zeros(num_envs,3,device=self.device)
@@ -91,7 +91,24 @@ class V10Env:
         self.previous_qdot=torch.zeros(num_envs,12,device=self.device)
         self.control_steps=0;self._observation=None
         self.contact_state={k:torch.zeros(num_envs,4,dtype=torch.bool,device=self.device) for k in ('contact_raw','reward_contact','safe_support')}
+        self._initialize_extensions()
         self.reset()
+
+    # Extension points retain the original V10 defaults. Specialist training
+    # environments can vary geometry without copying physics/task semantics.
+    def _role_counts(self):return allocate_roles(self.num_envs)
+    def _terrain_source(self):return case_module.groups('D3' if self.course in ('P0','P1') else self.course)
+    def _terrain_from_case(self,row):return terrain_from_case(row)
+    def _make_heightmap(self,cls):return cls(self.num_envs,self.device,self.query_surface)
+    def _initialize_extensions(self):pass
+    def _reset_geometry(self,ids):pass
+    def _safe_top(self,points,height,t,mask):return safe_top(points,height,t)
+    def _corridor(self,points,t,mask):return corridor(points,t)
+    def _platform_half_width(self,t,mask):return t.W/2
+    def _start_control_step(self):pass
+    def _physics_contact_sample(self):pass
+    def _augment_frame(self,frame):pass
+    def _augment_reward(self,frame,reward,terms):return reward,terms
 
     def __getattr__(self,name):
         if name=='physics':raise AttributeError(name)
@@ -126,7 +143,7 @@ class V10Env:
         root=self.robot.data.default_root_state[ids].clone();root[:,3:]=0;root[:,3]=1.
         joint=self.robot.data.default_joint_pos[ids].clone()
         for j,i in enumerate(ids.tolist()):
-            row=self._new_case(i);t=terrain_from_case(row);tid=self.terrains.index(t)
+            row=self._new_case(i);t=self._terrain_from_case(row);tid=self.terrains.index(t)
             self.tile_ids[i]=tid;self.current_cases[i]=row;self.episode_ids[i]+=1
             x=float(row['spawn_x']);z=0. if t.kind in ('flat','stairs') else t.H
             root[j,:3]=self.origins[tid]+torch.tensor([x,0.,z+.4],device=self.device)
@@ -136,6 +153,7 @@ class V10Env:
             # Compact numeric traces avoid millions of Python dicts while retaining exact windows.
             from .evaluation import EpisodeMetrics
             self.metrics[i]=EpisodeMetrics(row)
+        self._reset_geometry(ids)
         self.robot.write_root_state_to_sim(root,ids)
         self.robot.write_joint_state_to_sim(joint,torch.zeros_like(joint),env_ids=ids)
         self.contacts.reset(ids);self.filter.reset(ids);self.airtime.reset(ids)
@@ -209,11 +227,13 @@ class V10Env:
         self.action_manager.process_action(actions)
         actual=self.action_manager.action.detach().clone()
         body_hit=torch.zeros(self.num_envs,dtype=torch.bool,device=self.device);long_hit=body_hit.clone()
+        self._start_control_step()
         for _ in range(4):
             self.physics._sim_step_counter+=1
             self.action_manager.apply_action();self.scene.write_data_to_sim();self.sim.step();self.sim.forward()
             self.scene.update(dt=.005)
             self.contacts.sample(self.tile_ids,physics_dt=.005)
+            self._physics_contact_sample()
             body_hit|=(self.contacts.link_force[:,self.contacts.body_link_mask].norm(dim=-1)>0).any(-1)
             long_hit|=(self.contacts.nonfoot_duration>=.1-1e-6).any(-1)
         self.contacts.sample(self.tile_ids,control=True);self.sim.sense()
@@ -235,14 +255,15 @@ class V10Env:
             mask=self.tile_ids==tid
             if not bool(mask.any()):continue
             pts=feet_local[mask,:,:2]
-            inside[mask]=safe_top(pts,support_h[mask],t)
-            bounds[mask]=corridor(local[mask,:2],t)
+            inside[mask]=self._safe_top(pts,support_h[mask],t,mask)
+            bounds[mask]=self._corridor(local[mask,:2],t,mask)
             route_h[mask]=route_height(local[mask,0],t)
             if t.kind=='stairs':
                 front=.2*t.N
-                projection=(pts[:,:,0]>=front)&(pts[:,:,0]<=front+14)&(pts[:,:,1].abs()<=t.W/2)
+                half_width=self._platform_half_width(t,mask)
+                projection=(pts[:,:,0]>=front)&(pts[:,:,0]<=front+14)&(pts[:,:,1].abs()<=half_width)
                 platform_projection[mask]=projection.all(-1)
-                inset=(pts[:,:,0]>=front+.042)&(pts[:,:,0]<=front+14-.042)&(pts[:,:,1].abs()<=t.W/2-.042)
+                inset=(pts[:,:,0]>=front+.042)&(pts[:,:,0]<=front+14-.042)&(pts[:,:,1].abs()<=half_width-.042)
                 platform_force=self.contacts.top_forces[mask,:,self.platform_geom[tid]]
                 top_condition[mask]=inset.all(-1)&(feet_local[mask,:,2]-.032>=front-.02).all(-1)&((platform_force>5).sum(-1)>=2)
                 approach_level[mask]=(pts[:,:,0]<0).all(-1)&(pts[:,:,0]>=-2).all(-1)&(pts[:,:,1].abs()<=2).all(-1)
@@ -303,7 +324,9 @@ class V10Env:
             failure_masks=dict(body_hit=body_hit.clone(),long_hit=long_hit.clone(),
                 attitude=(roll.abs()>math.radians(70))|(pitch.abs()>math.radians(70)),
                 route_fall=d.root_link_pos_w[:,2]<route_h-.5,bounds=~bounds,timeout=frame['timeout'].clone()))
+        self._augment_frame(frame)
         reward,terms=compute_reward(frame)
+        reward,terms=self._augment_reward(frame,reward,terms)
         reward=torch.where(padding,torch.zeros_like(reward),reward)
         terms={kind:{k:torch.where(padding,torch.zeros_like(v),v) for k,v in values.items()} for kind,values in terms.items()}
         self.previous_qdot=frame['qdot'].clone()
