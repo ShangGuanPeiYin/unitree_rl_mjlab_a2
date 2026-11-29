@@ -17,6 +17,8 @@ def main(argv=None):
     parser.add_argument('--rollout', type=int, choices=(48,), default=48)
     parser.add_argument('--seed', type=int, choices=(42,), default=42)
     parser.add_argument('--resume-reason', default='User manual start or resume of fresh SDS run')
+    parser.add_argument('--reevaluate-teachers', action='store_true',
+                        help='Before learning only: archive old teacher results/configuration and sample all teacher gates again; keep charged costs. With --mode check, preview only.')
     args = parser.parse_args(argv)
     from src.tasks.velocity.v10.dynamic_execution import run_dynamic_execution
     if args.num_envs < 10:
@@ -28,7 +30,7 @@ def main(argv=None):
         run_dir=run, profile_path=run/f'execution_profile_N{args.num_envs}.json',
         num_envs=args.num_envs, device=args.device,
         teachers_only=args.mode == 'teachers', check_only=args.mode == 'check',
-        resume_reason=args.resume_reason, fresh=True)
+        resume_reason=args.resume_reason, fresh=True, reevaluate_teachers=args.reevaluate_teachers)
     print(json.dumps(result, ensure_ascii=False, default=str), flush=True)
     return 0 if result.get('passed') else 1
 

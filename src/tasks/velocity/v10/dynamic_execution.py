@@ -277,10 +277,15 @@ def _guard_other_dynamic_progress(root,learning,n):
         if any(v>baseline.get(k,0) for k,v in current['charged'].items()):
             raise StopTraining('second_dynamic_N_switch_not_supported; existing dynamic costs/progress have no refund')
 
-def run_dynamic_execution(*,run_dir,profile_path,num_envs,device='cuda:0',teachers_only=False,check_only=False,resume_reason=None,fresh=False):
+def run_dynamic_execution(*,run_dir,profile_path,num_envs,device='cuda:0',teachers_only=False,check_only=False,resume_reason=None,fresh=False,reevaluate_teachers=False):
     """One original-run parent lease prevents old/new N controllers interleaving."""
     import fcntl
+    from .teacher_reevaluation import PENDING,plan_reevaluation,archive_reevaluation
     root=Path(run_dir).resolve();path=Path(profile_path).resolve();n=_n(num_envs)
+    if reevaluate_teachers and not fresh:
+        raise StopTraining('teacher_reevaluation_requires_fresh_run')
+    if (root/PENDING).exists() and not reevaluate_teachers:
+        raise StopTraining('teacher_reevaluation_incomplete; resume with --reevaluate-teachers')
     learning=root/'learning_costs.jsonl';registry=Path(str(learning)+'.dynamic_latest.json')
     if registry.exists():
         latest=read_json(registry)
@@ -288,17 +293,32 @@ def run_dynamic_execution(*,run_dir,profile_path,num_envs,device='cuda:0',teache
             raise StopTraining('second_dynamic_N_switch_not_supported; retain latest checkpoint and resume its existing N profile')
     if learning.exists():_guard_other_dynamic_progress(root,learning,n)
     if check_only:
-        if path.exists():profile=validate_execution_profile(path,ledger_path=learning,num_envs=n);document=profile['document']
+        if reevaluate_teachers:
+            plan=plan_reevaluation(root,path,n)
+            document=build_execution_profile(path,num_envs=n,learning_ledger_path=learning,
+                evaluation_ledger_path=root/'evaluation_costs.jsonl',write=False,fresh=True)
+        elif path.exists():profile=validate_execution_profile(path,ledger_path=learning,num_envs=n);document=profile['document']
         else:document=build_execution_profile(path,num_envs=n,learning_ledger_path=learning,write=False,**(dict(fresh=True,evaluation_ledger_path=root/'evaluation_costs.jsonl') if fresh else {}))
         return dict(passed=True,executed=False,profile_exists=path.exists(),num_envs=n,resource_status=document['resource_status'],
             remaining_rounds={k:r-document['origin_rounds'][k] for k,r in ROUND_BUDGETS.items()},sample_caps=document['sample_caps'],
-            dagger_updates_per_round=document['dagger_updates_per_round'],supported_migration=document['supported_migration'])
+            dagger_updates_per_round=document['dagger_updates_per_round'],supported_migration=document['supported_migration'],
+            teacher_reevaluation_plan=plan if reevaluate_teachers else None)
     root.mkdir(parents=True,exist_ok=True)
     with (root/'controller.lock').open('a+') as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise StopTraining('another_original_or_dynamic_controller_is_running') from None
         from .gpu_lock import gpu_execution_lock
         with gpu_execution_lock(blocking=False):
+            if reevaluate_teachers:
+                plan=plan_reevaluation(root,path,n)
+                # Validate the new sources before moving any old evidence. Old
+                # source/teacher identity is retained in the archived profile.
+                build_execution_profile(path,num_envs=n,learning_ledger_path=learning,
+                    evaluation_ledger_path=root/'evaluation_costs.jsonl',write=False,fresh=True)
+                archive=archive_reevaluation(root,plan,resume_reason)
+                print(json.dumps(dict(phase='teacher_reevaluation',archive=str(archive),
+                    fresh_sampling=True,historical_evaluation_charged=plan['historical_evaluation_charged'],
+                    historical_costs_refunded=0)),flush=True)
             if fresh and not learning.exists():learning.touch(exist_ok=False)
             _guard_other_dynamic_progress(root,learning,n)
             if not path.exists():build_execution_profile(path,num_envs=n,learning_ledger_path=learning,**(dict(fresh=True,evaluation_ledger_path=root/'evaluation_costs.jsonl') if fresh else {}))

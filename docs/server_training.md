@@ -46,3 +46,25 @@ A2_PYTHON=python bash scripts/run_sds_manual.sh --mode check --device cuda:0 --n
 恢复脚本拒绝覆盖不同内容的现有文件。已下载旧版本的用户可删除 server_bundle/resume50.pt.part000、part001、part002；请勿覆盖已有更新的费用台账。
 
 楼梯教师已按用户要求由S2切换为S1；学生仍用S2初始化。旧源码/教师身份的执行配置或评估结果不会直接复用。已启动旧S2 run的机器需明确迁移其运行状态，本次修改不自动丢弃已有学习进度。
+
+## 教师评估失败后重新采样
+
+普通启动按保存状态恢复。评估子进程正常结束不等于教师通过门禁：之前已完成的失败结果也会复用，此时终端输出 `operation_result_reused`、`physical_samples_executed: 0` 和重评提示。`--resume-reason` 只是恢复说明，不会强制重跑。
+
+学生尚未开始学习时，可以显式使用 `--reevaluate-teachers`。它先核验新教师权重与配置，将当前 N 的旧执行配置和整个运行目录（包括评估结果、逐组缓存和日志）移入 `logs/a2_v10/server_fresh/teacher_reevaluations/`，再按当前代码和教师重新执行全部教师门禁。原学习/评估台账及累计费用保留，新的采样继续计费，不继承旧资源通过结论。该入口也适用于学习前更新代码或教师导致的旧执行配置身份不匹配。存在学习费用、checkpoint 或学习操作时拒绝归档，不清除训练进度。
+
+先只读预览，再启动（这里延续 N=8096；不代表已验证单卡训练资源）：
+
+```bash
+conda activate a2
+cd ~/research/unitree_rl_mjlab_a2
+env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=python bash scripts/run_sds_manual.sh \
+  --mode check --reevaluate-teachers --device cuda:0 --num-envs 8096 \
+  --rollout 48 --seed 42 --resume-reason "显式重新评估S1教师"
+
+env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=python bash scripts/run_sds_manual.sh \
+  --mode all --reevaluate-teachers --device cuda:0 --num-envs 8096 \
+  --rollout 48 --seed 42 --resume-reason "重新评估S1教师，通过后开始训练"
+```
+
+`--mode check --reevaluate-teachers` 只检查和显示归档计划，不移动文件、不启动物理采样。正式重评通过后才会进入学习；失败仍会停止，不放宽门槛。后续正常恢复请去掉 `--reevaluate-teachers`，避免重新执行教师评估；如归档过程被中断，按提示带此参数继续完成归档。

@@ -269,7 +269,16 @@ class Orchestrator:
         durable=op_dir/'result.json';result_path=Path(result_path)
         if operation and operation['status']=='succeeded':
             if not durable.exists() or file_sha(durable)!=operation['result_sha256']:raise StopTraining('operation_receipt_changed:'+key)
-            result=read_json(durable);self._validate_receipt(key,result);return result
+            result=read_json(durable);self._validate_receipt(key,result)
+            message=dict(phase='operation_result_reused',operation=key,result_path=str(durable),
+                         physical_samples_executed=0)
+            if key.startswith('teacher_admission_'):
+                passed=self.state['teacher_admission'].get(key,{}).get('passed')
+                if result.get('aborted_for_teacher_failure'):passed=False
+                message.update(teacher_admission_passed=passed,
+                    hint='Cached teacher result; no new sampling. Before learning, use --reevaluate-teachers for an explicit rerun; --resume-reason alone does not rerun.')
+            print(json.dumps(message,ensure_ascii=False),flush=True)
+            return result
         if operation:
             # A parent crash after a completed child may adopt only its exact result receipt.
             if operation['status']=='running' and result_path.exists():

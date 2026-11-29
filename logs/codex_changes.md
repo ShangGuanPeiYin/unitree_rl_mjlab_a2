@@ -5497,3 +5497,14 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 分发：S1原字节已经以a689656提交并推送，git pull直接获取，不新增Release下载要求。文档同步区分教师与初始化权重。
 - 验证：S1/S2共53个state_dict字段名称及形状完全一致；实际S1加载测试逐tensor相等、教师全部冻结、学生仍逐tensor等于S2且不被污染、错误SHA拒绝。路由测试替身适配了新的严格加载接口，保留原输入隔离断言。57项相关测试全部通过；实际shell check(N2048/rollout48/seed42)返回passed=true/executed=false，D1从0轮开始。未新增物理采样或正式训练，未声称行为优于S2。
 - 已有旧S2执行配置/评估/训练状态不自动迁移或清除，源码与教师身份变化按原规则拒绝混用；询问服务器是否已运行旧S2，以便区分新启动与需要保留进度的迁移。
+
+
+## 2026-11-29 修复教师评估失败后的显式重评与缓存提示
+- 用户授权：要求修复脚本并push，完成后提供启动训练命令；本次未启动正式训练或新增GPU物理采样。
+- 文件：scripts/run_a2_v10_formal.py、scripts/run_sds_manual.sh、src/tasks/velocity/v10/{dynamic_execution,orchestration,teacher_reevaluation}.py、tests/test_v10_{manual_launcher,teacher_reevaluation}.py、docs/server_training.md及本日志。
+- 新增--reevaluate-teachers，仅对尚无学生学习费用、checkpoint或学习操作的fresh运行开放。先校验当前教师/初始化权重与物理协议，再在父控制器和GPU锁内将当前N的旧profile及整个dynamic运行目录移入teacher_reevaluations归档，包含逐组缓存、结果、日志、控制器与冻结清单。重新生成当前身份的profile并真实执行教师评估，不复用旧操作回执或逐组缓存，不放宽通过门槛。
+- 共享学习/评估台账保留原路径和累计费用；旧评估资源通过结论不继承。拒绝有学习进度、未结算评估或活跃评估容量的重评。归档通过pending记录支持部分rename后中断恢复，保存归档manifest；--mode check --reevaluate-teachers仅预览，不移动文件或创建新run。
+- 普通恢复复用已完成结果时明确输出operation_result_reused、physical_samples_executed=0、教师通过状态及重评提示，区分进程正常完成与门禁通过。--resume-reason仍只是恢复说明。显示包装器按文件inode识别归档后重建的同路径日志，从头读取，避免跳过新日志开头。
+- 验证：75项CPU测试全部通过，覆盖真实调度/文件归档配合CPU子进程替身、旧代码身份迁移、失败缓存提示、新评估调用、计费追加不退款、学习进度保护、活动控制器排他、归档中断恢复、只读预览、错误新权重拒绝、shell重建日志显示及既有课程/恢复/门禁回归。首轮7项断言仅因测试夹具未模拟真实父controller.lock而失败，补齐已有运行夹具后75项通过；没有放宽生产校验。
+- 实际现有N8096运行执行shell --mode check --reevaluate-teachers，返回passed=true/executed=false，计划归档旧profile和dynamic_N8096，保留evaluation:ALL=9543780计费；旧实际运行尚未归档，等待用户使用显式重评命令。bash -n、git diff --check、pip check通过。为运行仓库pytest测试在a2安装pytest及其iniconfig/pluggy依赖，未更改RL运行依赖版本。
+- 限制：未重跑约百分钟教师GPU门禁，也未验证8096并行训练显存；本次修复控制器重评行为，不声称解决S1实际碰撞/姿态失败。

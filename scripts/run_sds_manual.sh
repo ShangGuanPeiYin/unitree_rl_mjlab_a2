@@ -23,6 +23,7 @@ from pathlib import Path
 
 run = Path('logs/a2_v10/server_fresh')
 positions = {}
+identities = {}
 progress = {}
 partials = {}
 bar = ''
@@ -75,6 +76,7 @@ def files():
 
 # Existing output is history; print only activity from this invocation.
 for path in files():
+    identities[path] = (path.stat().st_dev, path.stat().st_ino)
     if path.name == 'progress.json':
         progress[path] = path.stat().st_mtime_ns
     else:
@@ -85,15 +87,22 @@ def display():
     while True:
         for path in files():
             try:
+                stat = path.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identities.get(path) != identity:
+                    positions.pop(path, None)
+                    progress.pop(path, None)
+                    partials.pop(path, None)
+                    identities[path] = identity
                 if path.name == 'progress.json':
-                    stamp = path.stat().st_mtime_ns
+                    stamp = stat.st_mtime_ns
                     if progress.get(path) != stamp:
                         row = json.loads(path.read_text())
                         output('[progress] ' + str(path.parent.relative_to(run)) + ' ' + json.dumps(row, ensure_ascii=False) + '\n')
                         show_bar(path.parent.name, row['completed_groups'], evaluation_total(path))
                         progress[path] = stamp
                     continue
-                size = path.stat().st_size
+                size = stat.st_size
                 offset = positions.get(path, 0)
                 if size < offset:
                     offset = 0
