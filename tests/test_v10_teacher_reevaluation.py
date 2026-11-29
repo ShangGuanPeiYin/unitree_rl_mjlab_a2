@@ -69,6 +69,9 @@ def test_changed_identity_rerun_archives_every_cache_and_preserves_costs(failed_
     for target in (path, o.state_path):
         row = d.read_json(target)
         row['code_sha256'] = 'previous-source'
+        if target == path:
+            row['recipe'] = 'v10-dual-teacher-dagger-ppo-v1.1'
+            row.pop('scenario_encodings')
         d.atomic_json(target, row)
     old_profile = path.read_bytes()
     old_tree = tree(o.root)
@@ -80,6 +83,11 @@ def test_changed_identity_rerun_archives_every_cache_and_preserves_costs(failed_
 
     def run(controller, teachers_only=False):
         controller.prepare()
+        assert controller.frozen['evaluation_plan']['scenario_encodings'] == ['G']
+        assert controller.frozen['evaluation_plan']['max_samples'] == 855631980
+        assert controller.state['evaluation_max_samples'] == 1685390840
+        for suite in controller.frozen['suites'].values():
+            assert all(c.get('encoding', 'G') == 'G' for c in d.read_json(suite['path'])['cases'])
         out = controller._evaluation_root() / 'teacher_admission_D1_A'
         assert not (controller._evaluation_root() / 'cache').exists()
         assert not controller.state['operations']
@@ -107,6 +115,7 @@ def test_changed_identity_rerun_archives_every_cache_and_preserves_costs(failed_
     assert (root / 'evaluation_costs.jsonl').read_bytes().startswith(evaluation_before)
     assert BudgetLedger(root / 'evaluation_costs.jsonl').report()['charged'] == {'evaluation:ALL': 40}
     assert d.validate_execution_profile(path)['document']['code_sha256'] == d.code_fingerprint()
+    assert d.validate_execution_profile(path)['document']['scenario_encodings'] == ['G']
     assert not (root / reeval.PENDING).exists()
 
 

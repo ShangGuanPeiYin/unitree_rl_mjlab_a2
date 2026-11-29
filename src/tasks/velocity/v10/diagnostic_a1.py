@@ -24,11 +24,12 @@ def diagnostic_manifest():
 
 def diagnostic_plan():
     manifest=diagnostic_manifest()
+    revised_maximum=cases.evaluation_plan()['max_samples']+304100+MAX_SAMPLES
     return dict(protocol=PROTOCOL,diagnostic_only=True,manifest_sha256=cases.digest(manifest),
         cases=manifest,case_count=112,groups=28,max_samples=MAX_SAMPLES,
         group_threshold='4/4',formal_group_threshold='18/20',sds_sha256=spec.SDS_SHA256,
-        historical_evaluation_charged=304100,evaluation_global_cap=1685390840,
-        revised_no_cache_maximum=1685946228,potential_no_cache_shortfall=555388)
+        historical_evaluation_charged=304100,evaluation_global_cap=spec.EVALUATION_GLOBAL_CAP,
+        revised_no_cache_maximum=revised_maximum,potential_no_cache_shortfall=max(0,revised_maximum-spec.EVALUATION_GLOBAL_CAP))
 
 
 def validate_diagnostic_resource(path):
@@ -66,7 +67,7 @@ def claim_diagnostic_once(ledger_path,output_dir,plan):
     return payload
 
 
-def run_diagnostic(*,output_dir,ledger_path,resource_selection,eval_limit=1685390840,device='cuda:0'):
+def run_diagnostic(*,output_dir,ledger_path,resource_selection,eval_limit=spec.EVALUATION_GLOBAL_CAP,device='cuda:0'):
     from .checkpoint import atomic_json,sha256
     from .identity import code_fingerprint
     from .eval_worker import run_suite
@@ -76,7 +77,7 @@ def run_diagnostic(*,output_dir,ledger_path,resource_selection,eval_limit=168539
     from .teachers import teacher_identity
     import torch
     validate_diagnostic_resource(resource_selection)
-    if eval_limit!=1685390840:raise ValueError('A1 evaluation cap must remain 1685390840')
+    if eval_limit!=spec.EVALUATION_GLOBAL_CAP:raise ValueError(f'A1 evaluation cap must remain {spec.EVALUATION_GLOBAL_CAP}')
     out=Path(output_dir).resolve()
     if out.exists() and any(out.iterdir()):raise ValueError('diagnostic output must be new; no automatic repeat')
     out.mkdir(parents=True,exist_ok=True)

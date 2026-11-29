@@ -322,8 +322,8 @@ class Orchestrator:
         # are checked against these hashes. TRAIN is an RNG-defined flow, not an eval set.
         freeze=self.root/'frozen';freeze.mkdir(exist_ok=True)
         plan=cases.evaluation_plan()
-        if len(plan['runs'])!=71 or plan['max_samples']!=1685390840:raise StopTraining('frozen_evaluation_plan_changed')
-        frozen=dict(sds_sha256=spec.SDS_SHA256,code_sha256=self.state['code_sha256'],evaluation_plan=plan,
+        if len(plan['runs'])!=71 or plan['max_samples']!=855631980:raise StopTraining('frozen_evaluation_plan_changed')
+        frozen=dict(sds_sha256=spec.SDS_SHA256,recipe=spec.RECIPE,code_sha256=self.state['code_sha256'],evaluation_plan=plan,
                     rulings_sha256=self.state['rulings_sha256'],training_flow=dict(seed=42,role_order=list(spec.ROLES),initialization='specified uniform x/joint offsets; resumable Python RNG'),suites={})
         for c in ('D1','D2','D3','PPO'):
             for suite,replicas in [('A',20),('B',20)]+([('DAGGER_FINAL',100)] if c=='D3' else [('PPO_FINAL',100)] if c=='PPO' else []):
@@ -336,7 +336,7 @@ class Orchestrator:
         config=freeze/(('execution_plan_handoff_'+self.state['code_sha256']+'.json') if self.state.get('source_transition') else 'execution_plan.json')
         if config.exists() and read_json(config)!=frozen:raise StopTraining('frozen_execution_plan_changed')
         atomic_json(config,frozen);self.frozen=frozen
-        self.state['frozen_sha256']=file_sha(config);self.state['evaluation_max_samples']=plan['max_samples']
+        self.state['frozen_sha256']=file_sha(config);self.state['evaluation_max_samples']=plan['global_cap']
         self.state['status']='running';self.persist()
         from .probe_budget import GlobalProbeBudget
         budget=GlobalProbeBudget(self.global_probe_ledger,self.probe_budget_authorization)

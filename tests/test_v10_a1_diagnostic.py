@@ -32,6 +32,8 @@ def test_diagnostic_preserves_original_case_identity_and_timeout():
     assert receipt['max_samples']==251288
     assert receipt['group_threshold']=='4/4'
     assert receipt['formal_group_threshold']=='18/20'
+    assert receipt['revised_no_cache_maximum']==856187368
+    assert receipt['potential_no_cache_shortfall']==0
 
 
 def test_capacity_preserves_historical_charges_and_releases_only_capacity(tmp_path):

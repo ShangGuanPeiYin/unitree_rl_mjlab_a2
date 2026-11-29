@@ -41,6 +41,17 @@ def test_profile_origin_tamper_and_current_identity_are_not_waived(origin):
     with pytest.raises(ValueError,match='reference changed'):d.validate_execution_profile(path)
 
 
+@pytest.mark.parametrize('scope',[None,['G','U'],['U']])
+def test_profile_refuses_missing_or_retired_scenarios_even_with_current_code(origin,scope):
+    path,row=profile(origin)
+    assert row['scenario_encodings']==['G']
+    if scope is None:row.pop('scenario_encodings')
+    else:row['scenario_encodings']=scope
+    d.atomic_json(path,row)
+    with pytest.raises(ValueError,match='identity/recipe mismatch'):
+        d.validate_execution_profile(path)
+
+
 def test_new_N_after_crash_before_registry_is_rejected_before_profile_creation(origin):
     root,cp,ledger=origin;oldpath,row=profile(origin,2048)
     b=BudgetLedger(ledger);b.charge('D1',2048,limit=row['sample_caps']['D1'],kind='learning')
@@ -96,6 +107,8 @@ def test_fresh_check_has_no_checkpoint_dependency_and_no_writes(tmp_path):
     result=d.run_dynamic_execution(run_dir=root,profile_path=root/'execution_profile_N2048.json',num_envs=2048,check_only=True,fresh=True)
     assert result['remaining_rounds']==d.ROUND_BUDGETS
     assert result['sample_caps']['D1']==500*2048*48
+    assert result['scenario_encodings']==['G']
+    assert result['groups_per_course']==dict(D1=82,D2=118,D3=172,PPO=172)
     assert not root.exists()
 
 

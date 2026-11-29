@@ -98,6 +98,7 @@ def build_execution_profile(path,*,num_envs,origin_checkpoint=ORIGINAL_CP,learni
     if any(not 0<=rounds[k]<=ROUND_BUDGETS[k] for k in rounds):raise ValueError('migration round outside fixed course budget')
     sample_caps={k:costs['charged'].get('learning:'+k,0)+(r-rounds[k])*n*48 for k,r in ROUND_BUDGETS.items()}
     document=dict(schema=SCHEMA,num_envs=n,rollout=48,seed=42,code_sha256=code_fingerprint(),sds_sha256=spec.SDS_SHA256,
+        recipe=spec.RECIPE,scenario_encodings=list(spec.SCENARIO_ENCODINGS),
         rulings_sha256=file_sha(RULINGS),authorization=dict(path=str(Path(authorization_path).resolve()),sha256=file_sha(authorization_path)),
         origin_checkpoint=None if fresh else dict(path=str(origin),sha256=file_sha(origin),**metadata),physical_sha256=metadata['physical_sha256'],
         origin_rounds=rounds,accounting_origin=costs,learning_ledger_prefix=({'bytes':0,'sha256':__import__('hashlib').sha256(b'').hexdigest()} if fresh else _ledger_prefix(learning_ledger_path)),learning_ledger_path=str(Path(learning_ledger_path).resolve()),
@@ -120,6 +121,7 @@ def build_execution_profile(path,*,num_envs,origin_checkpoint=ORIGINAL_CP,learni
 def validate_execution_profile(path,*,ledger_path=None,num_envs=None,physical_sha256=None):
     path=Path(path).resolve();d=read_json(path);n=_n(d.get('num_envs'))
     if (d.get('schema')!=SCHEMA or d.get('code_sha256')!=code_fingerprint() or d.get('sds_sha256')!=spec.SDS_SHA256
+        or d.get('recipe')!=spec.RECIPE or d.get('scenario_encodings')!=list(spec.SCENARIO_ENCODINGS)
         or d.get('rulings_sha256')!=file_sha(RULINGS) or d.get('rollout')!=48 or d.get('seed')!=42
         or d.get('round_budgets')!=ROUND_BUDGETS or d.get('gates')!=GATES or d.get('save_rounds')!=50 or d.get('p0_rounds')!=100
         or d.get('dagger_updates_per_round')!=(10 if n==512 else 20)
@@ -171,7 +173,7 @@ class DynamicOrchestrator(Orchestrator):
 
     def prepare(self):
         self._assert_identity();d=self.profile['document'];freeze=self.root/'frozen';freeze.mkdir(exist_ok=True)
-        frozen=dict(code_sha256=d['code_sha256'],sds_sha256=spec.SDS_SHA256,rulings_sha256=d['rulings_sha256'],
+        frozen=dict(code_sha256=d['code_sha256'],sds_sha256=spec.SDS_SHA256,rulings_sha256=d['rulings_sha256'],recipe=spec.RECIPE,
                     execution_profile_sha256=self.profile['sha256'],evaluation_plan=cases.evaluation_plan(),suites={})
         for course in ('D1','D2','D3','PPO'):
             suites=[('A',20),('B',20)]+([('DAGGER_FINAL',100)] if course=='D3' else [('PPO_FINAL',100)] if course=='PPO' else [])
@@ -180,18 +182,19 @@ class DynamicOrchestrator(Orchestrator):
                 row=dict(sha256=digest,cases=manifest,sds_sha256=spec.SDS_SHA256)
                 if path.exists() and read_json(path)!=row:raise StopTraining('dynamic_frozen_cases_changed')
                 if not path.exists():atomic_json(path,row)
-                frozen['suites'][f'{course}_{suite}']=dict(sha256=digest,path=str(path),replicas=replicas,max_samples=sum(r['max_steps'] for r in manifest))
+                frozen['suites'][f'{course}_{suite}']=dict(sha256=digest,path=str(path),replicas=replicas,groups=len(cases.groups(course)),max_samples=sum(r['max_steps'] for r in manifest))
         path=freeze/'execution_plan.json'
         if path.exists() and read_json(path)!=frozen:raise StopTraining('dynamic_frozen_plan_changed')
         if not path.exists():atomic_json(path,frozen)
         self.frozen=frozen
         self.state.update(num_envs=d['num_envs'],physical_sha256=d['physical_sha256'],frozen_sha256=file_sha(path),
-            evaluation_max_samples=cases.evaluation_plan()['max_samples'],status='running',
+            evaluation_max_samples=frozen['evaluation_plan']['global_cap'],status='running',
             schedule=dict(num_envs=d['num_envs'],rollout=48,p0_rounds=100,gates=d['gates'],save_every_rounds=50,learning_budgets=d['sample_caps']))
         if not self.state.get('learning_checkpoint') and d['origin_checkpoint'] is not None:self.state['learning_checkpoint']=d['origin_checkpoint']['path']
         self.persist()
         print(json.dumps(dict(phase='prepare',num_envs=d['num_envs'],remaining_rounds={k:r-d['origin_rounds'][k] for k,r in ROUND_BUDGETS.items()},
-            sample_caps=d['sample_caps'],historical_charged=d['accounting_origin']['charged'],resource_status=self.state['resource_status']),sort_keys=True),flush=True)
+            sample_caps=d['sample_caps'],historical_charged=d['accounting_origin']['charged'],resource_status=self.state['resource_status'],
+            scenario_encodings=d['scenario_encodings'],evaluation_planned_max_samples=frozen['evaluation_plan']['max_samples']),sort_keys=True),flush=True)
 
     def _migrate_controller_source(self):self._assert_identity()
 
@@ -300,6 +303,7 @@ def run_dynamic_execution(*,run_dir,profile_path,num_envs,device='cuda:0',teache
         elif path.exists():profile=validate_execution_profile(path,ledger_path=learning,num_envs=n);document=profile['document']
         else:document=build_execution_profile(path,num_envs=n,learning_ledger_path=learning,write=False,**(dict(fresh=True,evaluation_ledger_path=root/'evaluation_costs.jsonl') if fresh else {}))
         return dict(passed=True,executed=False,profile_exists=path.exists(),num_envs=n,resource_status=document['resource_status'],
+            scenario_encodings=document['scenario_encodings'],groups_per_course={course:len(cases.groups(course)) for course in ROUND_BUDGETS},
             remaining_rounds={k:r-document['origin_rounds'][k] for k,r in ROUND_BUDGETS.items()},sample_caps=document['sample_caps'],
             dagger_updates_per_round=document['dagger_updates_per_round'],supported_migration=document['supported_migration'],
             teacher_reevaluation_plan=plan if reevaluate_teachers else None)

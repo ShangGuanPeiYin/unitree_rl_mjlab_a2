@@ -2,6 +2,20 @@
 
 Linux、Python 3.11、NVIDIA GPU/兼容驱动、GitHub CLI（gh）。依赖版本见 requirements-server.txt；系统需提供 EGL/OpenGL 运行库。
 
+## 当前场景范围：仅 G
+
+按 2026-11-29 用户要求，当前 V10 已去掉 U 场景。教师准入、DAgger/PPO 训练采样、学生阶段验收及最终验收统一只使用 G；平台下方保留地面，平台外侧在该地面范围内可测到下方高度。有限地形范围以外仍可出现无效高程格子。
+
+| 课程 | 每套场景组数 | A/B 每套案例数（每组 20 次） |
+|---|---:|---:|
+| D1 | 82 | 1640 |
+| D2 | 118 | 2360 |
+| D3 / PPO | 172 | 3440 |
+
+DAgger/PPO 最终验收各 17200 个案例（每组 100 次）。保留的 G 案例身份、初始状态、速度、尺寸、通过门槛不变；全流程仍安排 71 次评估调用，零缓存的计划最大样本数降为 855631980。原累计评估上限 1685390840 保留，历史费用继续计入，不退款或额外赠送预算。学习轮数与每轮步数不变。
+
+旧 G/U 运行配置及 checkpoint 不会被当作新 G 配方直接恢复；显式输入 U 地形会报错。当前尚未开始学生学习的旧运行，更新后使用下文 `--reevaluate-teachers` 命令归档旧结果并重新评估。已进入学习的旧运行不会被该参数清空。场景变更记录见 [G 场景用户覆盖说明](../doc/sds/reviews/v10_grounded_only_user_override_20261129.md)。
+
 ## 下载与安装
 
 ```bash
@@ -31,9 +45,9 @@ python -m pip install --editable .
 A2_PYTHON=python bash scripts/run_sds_manual.sh --mode all --device cuda:0 --num-envs 2048 --rollout 48 --seed 42 --resume-reason "服务器从第0轮训练或继续本次训练"
 ```
 
-首次运行以S2教师参数初始化学生，优化器和replay从空状态开始；ETH和S1两份教师权重保持冻结。通过原教师门禁后开始D1。从头训练使用独立logs/a2_v10/server_fresh目录，历史50轮及其费用台账保留但不作为本次起点，也不恢复旧checkpoint。再次执行同一命令会恢复本次训练，而非重复从0轮开始。
+首次运行以S2教师参数初始化学生，优化器和replay从空状态开始；ETH和S1两份教师权重保持冻结。通过 G 场景教师门禁后开始D1。从头训练使用独立logs/a2_v10/server_fresh目录，历史50轮及其费用台账保留但不作为本次起点，也不恢复旧checkpoint。再次执行同一命令会恢复本次训练，而非重复从0轮开始。
 
-D1/D2/D3轮数上限500/1000/1500，PPO上限1000（前100轮P0），每50轮保存，rollout为48步。学习并行数由--num-envs设置；教师评估每组20环境、最终评估100环境。奖励、损失、A1纠偏、原门禁未改变。新训练使用自己的完整轮数预算及计费台账，原费用不清除、不退款。不同N在本次已有学习后不能当成新的免费起点。
+D1/D2/D3轮数上限500/1000/1500，PPO上限1000（前100轮P0），每50轮保存，rollout为48步。学习并行数由--num-envs设置；教师评估每组20环境、最终评估100环境。奖励、损失、A1纠偏及 G 场景门禁标准未改变。新训练使用自己的完整轮数预算及计费台账，原费用不清除、不退款。不同N在本次已有学习后不能当成新的免费起点。
 
 仅检查文件与配置、不启动物理采样：
 
@@ -60,11 +74,11 @@ conda activate a2
 cd ~/research/unitree_rl_mjlab_a2
 env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=python bash scripts/run_sds_manual.sh \
   --mode check --reevaluate-teachers --device cuda:0 --num-envs 8096 \
-  --rollout 48 --seed 42 --resume-reason "显式重新评估S1教师"
+  --rollout 48 --seed 42 --resume-reason "移除U场景后检查G场景重评配置"
 
 env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=python bash scripts/run_sds_manual.sh \
   --mode all --reevaluate-teachers --device cuda:0 --num-envs 8096 \
-  --rollout 48 --seed 42 --resume-reason "重新评估S1教师，通过后开始训练"
+  --rollout 48 --seed 42 --resume-reason "移除U场景，仅评估G场景教师，通过后开始训练"
 ```
 
 `--mode check --reevaluate-teachers` 只检查和显示归档计划，不移动文件、不启动物理采样。正式重评通过后才会进入学习；失败仍会停止，不放宽门槛。后续正常恢复请去掉 `--reevaluate-teachers`，避免重新执行教师评估；如归档过程被中断，按提示带此参数继续完成归档。

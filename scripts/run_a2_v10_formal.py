@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual full SDS execution: initialize from S2 at round zero, then resume this run."""
+"""Manual G-only V10 execution: initialize from S2 at round zero, then resume this run."""
 import argparse
 import json
 import sys
@@ -21,11 +21,12 @@ def main(argv=None):
                         help='Before learning only: archive old teacher results/configuration and sample all teacher gates again; keep charged costs. With --mode check, preview only.')
     args = parser.parse_args(argv)
     from src.tasks.velocity.v10.dynamic_execution import run_dynamic_execution
+    from src.tasks.velocity.v10 import spec
     if args.num_envs < 10:
         parser.error('--num-envs must be at least 10 to cover all six tasks')
     base = ROOT / 'logs/a2_v10'
     run = base / 'server_fresh'
-    print(json.dumps(dict(mode=args.mode, num_envs=args.num_envs, rollout=args.rollout, seed=args.seed, device=args.device, save_every_rounds=50, resource_status='unverified_for_requested_N'), ensure_ascii=False), flush=True)
+    print(json.dumps(dict(mode=args.mode, num_envs=args.num_envs, rollout=args.rollout, seed=args.seed, device=args.device, save_every_rounds=50, scenario_encodings=list(spec.SCENARIO_ENCODINGS), resource_status='unverified_for_requested_N'), ensure_ascii=False), flush=True)
     result = run_dynamic_execution(
         run_dir=run, profile_path=run/f'execution_profile_N{args.num_envs}.json',
         num_envs=args.num_envs, device=args.device,

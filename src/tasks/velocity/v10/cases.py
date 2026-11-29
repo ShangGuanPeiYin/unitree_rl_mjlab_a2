@@ -25,7 +25,7 @@ def groups(course):
             variants=[]
             for h in ((2.,4.,8.) if task.startswith('P_') else (10,20,40)):
                 for w in widths:
-                    for encoding in ('G','U'):
+                    for encoding in spec.SCENARIO_ENCODINGS:
                         for v in spec.SPEEDS:
                             modes=(('instant','ramp_2s') if task=='P_STOP' else
                                    ('walk','instant','ramp_2s') if task=='S_ROUTE' and course in ('D3','PPO') else
@@ -111,4 +111,5 @@ def evaluation_plan():
         if r['model']!='candidate' and key in seen: cached+=r['max_samples']
         seen.add(key)
     return dict(runs=runs,max_samples=maximum,expected_cache_saving=cached,
+                scenario_encodings=list(spec.SCENARIO_ENCODINGS),global_cap=spec.EVALUATION_GLOBAL_CAP,
                 learning_samples=sum(spec.BUDGETS.values()),probe_separate=True)

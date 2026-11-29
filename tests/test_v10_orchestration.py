@@ -272,7 +272,7 @@ def test_first_bad_teacher_group_partial_receipt_stops_before_suite_grade(tmp_pa
     evaluate=o.evaluate
     def partial(*a,**k):
         row=evaluate(*a,**k)
-        row.update(aborted_for_teacher_failure=True,complete=False,tested_case_count=20,planned_case_count=3080)
+        row.update(aborted_for_teacher_failure=True,complete=False,tested_case_count=20,planned_case_count=1640)
         return row
     o.evaluate=partial
     result=o.run()

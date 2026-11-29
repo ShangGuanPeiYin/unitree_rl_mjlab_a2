@@ -9,11 +9,11 @@ def test_frozen_identity_and_allocations():
 
 
 def test_combinations_and_distinct_initial_states():
-    for course, count in [('D1',154),('D2',226),('D3',334)]:
+    for course, count in [('D1',82),('D2',118),('D3',172),('PPO',172)]:
         assert len(cases.groups(course)) == count
     a=cases.suite('D3','A',20)
     b=cases.suite('D3','B',20)
-    assert len(a)==6680
+    assert len(a)==3440
     assert set(c['case_sha256'] for c in a).isdisjoint(c['case_sha256'] for c in b)
     assert a[0]['initial_joint_offsets'] != a[1]['initial_joint_offsets']
     assert a == cases.suite('D3','A',20)

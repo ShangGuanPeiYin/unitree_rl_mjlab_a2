@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 import torch
+from . import spec
 
 @dataclass(frozen=True)
 class Terrain:
@@ -10,6 +11,10 @@ class Terrain:
     H: float = 0.
     W: float = 4.
     mode: str = 'G'
+
+    def __post_init__(self):
+        if self.mode not in spec.SCENARIO_ENCODINGS:
+            raise ValueError(f'Unsupported terrain encoding {self.mode!r}: V10 supports only G (ground below platform)')
 
 @dataclass(frozen=True)
 class Primitive:
@@ -36,7 +41,7 @@ def primitives(t):
     if t.kind=='stairs':
         out.append(Primitive('approach_ground',-2,front,-2,2,0,.1))
         out += [Primitive(f'tread_{k}',(k-1)*.2,k*.2,-.4,.4,k*.2,.01) for k in range(1,t.N+1)]
-    if t.mode=='G':out.append(Primitive('under_platform',front,front+14,-2,2,0,.1))
+    out.append(Primitive('under_platform',front,front+14,-2,2,0,.1))
     out.append(Primitive('platform',front,front+14,-t.W/2,t.W/2,high,.01))
     return tuple(out)
 

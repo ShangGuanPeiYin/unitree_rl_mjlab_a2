@@ -1,11 +1,15 @@
-"""Immutable training recipe transcribed from the reviewed SDS v1.1."""
+"""SDS v1.1 recipe with the user's G-only scenario override (2026-11-29)."""
 from pathlib import Path
 import math
 
 ROOT = Path(__file__).resolve().parents[4]
 SDS_PATH = ROOT / 'doc/sds/SDS_A2_v1.0_DualTeacher_DAgger_PPO_v1.1.md'
 SDS_SHA256 = 'eb95905ed24bf0674f94a1b02dab02256ee11e40a20ed1cd96eb24daeb1b49a0'
-RECIPE = 'v10-dual-teacher-dagger-ppo-v1.1'
+RECIPE = 'v10-dual-teacher-dagger-ppo-v1.1-grounded-only'
+SCENARIO_ENCODINGS = ('G',)
+# Retain the cumulative cap and all historical charges, including retired U runs.
+# The smaller current schedule bound is computed separately in cases.evaluation_plan.
+EVALUATION_GLOBAL_CAP = 1685390840
 BLIND_PATH = ROOT / 'weights/a2_v10/model_2000.pt'
 BLIND_SHA256 = '8ee1ee1d3513e57c4348eb3b23977d21f380701fd17ac08c073f8a311a4d6722'
 STAIRS_PATH = ROOT / 'logs/good/s1_latest.pt'

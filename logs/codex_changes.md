@@ -5508,3 +5508,13 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 验证：75项CPU测试全部通过，覆盖真实调度/文件归档配合CPU子进程替身、旧代码身份迁移、失败缓存提示、新评估调用、计费追加不退款、学习进度保护、活动控制器排他、归档中断恢复、只读预览、错误新权重拒绝、shell重建日志显示及既有课程/恢复/门禁回归。首轮7项断言仅因测试夹具未模拟真实父controller.lock而失败，补齐已有运行夹具后75项通过；没有放宽生产校验。
 - 实际现有N8096运行执行shell --mode check --reevaluate-teachers，返回passed=true/executed=false，计划归档旧profile和dynamic_N8096，保留evaluation:ALL=9543780计费；旧实际运行尚未归档，等待用户使用显式重评命令。bash -n、git diff --check、pip check通过。为运行仓库pytest测试在a2安装pytest及其iniconfig/pluggy依赖，未更改RL运行依赖版本。
 - 限制：未重跑约百分钟教师GPU门禁，也未验证8096并行训练显存；本次修复控制器重评行为，不声称解决S1实际碰撞/姿态失败。
+
+## 2026-11-29 按用户要求移除 U，仅保留 G 场景
+- 用户授权：明确要求“去掉U场景”“不需要U场景”，修改项目并在完成后提供启动训练命令；按项目规则提交并推送，不由助手启动正式训练。
+- 文件：src/tasks/velocity/v10/{spec,cases,geometry,dynamic_execution,orchestration,diagnostic_a1}.py、scripts/run_a2_v10_formal.py、tests/test_v10_{grounded_scenarios,protocol,env_contract,dynamic_execution,teacher_reevaluation,orchestration,a1_diagnostic}.py、docs/server_training.md、doc/sds/reviews/v10_grounded_only_user_override_20261129.md 及本日志。
+- 场景范围：统一场景生成器仅生成 G，使教师准入、DAgger、PPO（P0/P1）、学生阶段门禁和最终验收均不再包含 U；Terrain 拒绝显式 U（含旧 mode 别名），平台下方地面始终生成。G 的原碰撞几何、平台/台阶尺寸、地面边界、地图查询和原案例身份保持不变；有限地形外仍允许无效高程格子。
+- 配方与恢复：recipe 更新为 v10-dual-teacher-dagger-ppo-v1.1-grounded-only，执行配置显式保存并严格校验 scenario_encodings=[G]。旧配方 checkpoint 不直接恢复，缺少场景身份或包含 U 的 profile 拒绝混用；已有学习进度继续由原保护规则保留。未学习的旧混合场景 run 使用 --reevaluate-teachers 归档所有旧配置、评估与缓存，再生成 G 配置，历史费用继续累计。
+- 数量与额度：D1/D2/D3/PPO 分别 82/118/172/172 组；A/B 每组20、最终每组100不变。71次评估调用零缓存上限重算为855631980、预期重复参考缓存节省262956960。原累计评估上限1685390840与历史费用保留，不给旧费用退款；将计划工作量与累计上限分开表达。A1诊断仍112例/251288样本，含其固定历史费用的当前计划为856187368。学习轮数、rollout、学习率、奖励、教师权重和 G 门槛未调整。
+- 验证：运行完整 tests/test_v10*.py，263 passed、6 skipped、7 failed、7 errors（68.97秒）。本次新增/修改测试全部通过，覆盖所有训练角色/课程只含G、冻结评估清单、原G子集SHA保持、旧U和旧recipe拒绝、旧运行重评归档/费用保留。14个失败/报错在临时隔离的修改前9351f92工作树逐项复跑，仍为完全相同的7 failed、7 errors；原因是旧机器绝对权重路径、缺失历史资源/源码证据、旧S2教师断言及精确浮点相等断言，不是此次场景改动引入。未伪造旧资源证据或放宽生产校验；临时工作树已删除。
+- 实际入口：现有N8096目录执行 env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=<a2/python> bash scripts/run_sds_manual.sh --mode check --reevaluate-teachers --device cuda:0 --num-envs 8096 --rollout 48 --seed 42，返回passed=true/executed=false、scenario_encodings=[G]和82/118/172/172组。旧run计划归档，evaluation:ALL=14181660费用保留；没有实际归档、采样或训练。bash -n、git diff --check通过。
+- 限制：未运行真实GPU教师门禁、物理采样或8096并行学习，G教师是否全部通过须以用户启动后的实际评估结果为准。完整历史测试套件存在上述已复现的14项原有失败，未宣称全量测试全绿。
