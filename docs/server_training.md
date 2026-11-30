@@ -50,6 +50,8 @@ STAIRS_SHA256
 
 ## 当前执行流程：教师证据复用 → setup → DAgger → PPO
 
+本次只交付代码与命令；正式训练由用户手动启动。
+
 按 [2026-11-30 用户批准方案](../doc/sds/reviews/v10_setup_user_override_20261130.md)，原教师不再重评。
 入口先归档尚未学习的旧配置和控制器至 `logs/a2_v10/server_fresh/transition_migrations/`，
 保留原评估记录和共享费用台账。已有兼容案例用于相对比较；缺失或评分协议已改变的参考组

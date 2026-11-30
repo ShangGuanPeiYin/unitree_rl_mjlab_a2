@@ -5551,3 +5551,8 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 资源：正式setup和学生worker均检查实际选卡显存及共享主机内存，不新增probe或N自动回退；资源限额保持7680MiB整卡/7168MiB本进程/4GiB可用主存。新协议和命令写入docs/server_training.md，未上传权重/视频/运行产物。
 - 验证：17个相关CPU测试文件合计200 passed、1 skipped（需实际CUDA物理测试的既有项），覆盖新策略/冻结权重、真实命令适配、5帧稳定条件、超时/物理失败、原距离与新首米、尾段回报/学习掩码、微批PPO、时间恢复、历史归档/费用/缺失参考、B失败后不可重调及原有课程/调度/恢复。首轮发现旧教师测试硬编码另一台机器权重路径及跨batch大小浮点逐位比较，已改用spec路径和同批量输入，仍保留严格张量等值断言。Python编译、git diff --check、shell语法检查通过。
 - 实际只读检查：--mode check --num-envs 8096返回passed=true/executed=false、teacher_sampling=disabled、7200秒累计限额。沙箱无法访问CUDA，按权限流程在沙箱外只读确认cuda:0映射物理GPU0 UUID GPU-ed686d22-3aaa-f007-b72e-4ba103336d04；nvidia-smi显示GPU0约286MiB、GPU1约13.1GiB。到本条记录时未运行任何GPU仿真、试训或原教师重评；正式启动与实测结果另记。
+
+## 2026-11-30 启动范围澄清：只交付项目与手动命令
+- 用户最新指令：仅写好项目，不启动正式训练；交付后提供手动启动命令。已将此约束补入setup用户说明及server_training文档。
+- 实际状态核对：第一次nohup尝试没有留下进程，日志为空；第二次持续会话启动审批被用户中断。随后pgrep未发现run_a2_v10_formal/setup_training进程，原profile仍无transition扩展，原controller仍stopped/prepare，setup目录及time_budget/result不存在；未启动实际正式仿真、未新增训练/评估采样，不需要停止其他GPU任务。
+- 代码状态：实现5afff6e已推送且远端核对一致；本条只更新说明，既有200 passed、1 skipped验证仍适用，新增setup测试末次16 passed。未执行8096环境物理实测或小规模试训。
