@@ -189,7 +189,7 @@ def main():
     from .resources import ResourceMonitor
     from .gpu_lock import gpu_execution_lock
     with gpu_execution_lock():
-        with ResourceMonitor() as monitor:
+        with ResourceMonitor(a.device) as monitor:
             torch.cuda.reset_peak_memory_stats()
             result=run_suite(course=a.course,suite_name=a.suite,replicas=a.replicas,model_path=a.model_path,reference=a.reference,
                       output_dir=a.output_dir,ledger_path=a.ledger,eval_limit=a.eval_limit,device=a.device,stop_on_failed_group=a.stop_on_failed_group)

@@ -211,8 +211,8 @@ def test_preallocated_collector_matches_old_snapshot_collector_across_resets():
 
 def test_resource_summary_includes_phase_only_low_available_and_rss_hwm(monkeypatch):
  from src.tasks.velocity.v10.resources import ResourceMonitor
- monkeypatch.setattr(torch.cuda,'max_memory_allocated',lambda:0)
- monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda:0)
+ monkeypatch.setattr(torch.cuda,'max_memory_allocated',lambda device=None:0)
+ monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda device=None:0)
  monitor=ResourceMonitor();monitor.rows=[dict(gpu_total_mib=1000,gpu_task_mib=900,gpu_task_seen=True,host_available_bytes=8*1024**3,process_rss_bytes=1024**3)]
  monitor.memory_stage(dict(stage='instant-peak',host_available_bytes=4*1024**3-1,process_rss_bytes=2*1024**3,process_peak_rss_bytes=5*1024**3))
  summary=monitor.summary();assert not summary['passed']

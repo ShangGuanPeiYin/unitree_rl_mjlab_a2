@@ -36,6 +36,8 @@ def test_resume_student_never_becomes_stair_teacher():
  student=V10ActorCritic.from_stairs()
  with torch.no_grad():student.actor.mlp[-1].bias.add_(100.)
  teachers=frozen_teachers('cpu');source=V10ActorCritic.from_stairs()
+ from src.tasks.velocity.v10 import spec
+ source.load_state_dict(torch.load(spec.STAIRS_PATH,map_location='cpu',weights_only=False)['model'])
  x=dict(proprio=torch.zeros(2,45),history=torch.zeros(2,5,45),heightmap=torch.zeros(2,3,40,30),route_error=torch.zeros(2,3))
  assert torch.equal(teachers.label(x,[True,True]),source(x))
  assert not torch.equal(teachers.label(x,[True,True]),student(x))
@@ -54,8 +56,8 @@ def test_physical_hash_excludes_actual_terrain_mass_but_tracks_robot_change():
 
 def test_gpu_pid_missing_cannot_pass_resource_admission(monkeypatch):
  from src.tasks.velocity.v10.resources import ResourceMonitor
- monkeypatch.setattr(torch.cuda,'max_memory_allocated',lambda:0)
- monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda:0)
+ monkeypatch.setattr(torch.cuda,'max_memory_allocated',lambda device=None:0)
+ monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda device=None:0)
  m=ResourceMonitor();m.rows=[dict(gpu_total_mib=100,gpu_task_mib=0,gpu_task_seen=False,host_available_bytes=8*1024**3)]
  assert not m.summary()['passed']
 

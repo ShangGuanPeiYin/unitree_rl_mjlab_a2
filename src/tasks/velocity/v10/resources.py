@@ -18,33 +18,35 @@ from .ppo import PPOLearner
 from .runtime import collect_rollout,physical_contract,save_worker,seed_all
 from .identity import code_fingerprint
 
-def sample_resources():
-    import psutil
-    total=subprocess.check_output(['nvidia-smi','--query-gpu=memory.used','--format=csv,noheader,nounits'],text=True)
-    apps=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,used_memory','--format=csv,noheader,nounits'],text=True)
-    own=0
-    for line in apps.strip().splitlines():
-        parts=line.split(',')
-        if len(parts)==2 and parts[0].strip()==str(os.getpid()):own+=int(parts[1].strip())
-    return dict(gpu_total_mib=max(int(x) for x in total.strip().splitlines()),gpu_task_mib=own,gpu_task_seen=own>0,
-                host_available_bytes=int(psutil.virtual_memory().available),process_rss_bytes=psutil.Process().memory_info().rss)
+def sample_resources(device='cuda:0',gpu=None):
+    from .gpu_resources import resolve_gpu,sample_gpu
+    return sample_gpu(gpu or resolve_gpu(device))
 
 class ResourceMonitor:
-    def __init__(self):self.rows=[];self.stop_event=threading.Event();self.errors=[];self.memory_stages=[]
+    def __init__(self,device='cuda:0'):
+        self.device=device;self.gpu=None;self.rows=[];self.stop_event=threading.Event();self.errors=[];self.memory_stages=[]
     def _run(self):
         while not self.stop_event.is_set():
-            try:self.rows.append(dict(time=time.time(),**sample_resources()))
+            try:self.rows.append(dict(time=time.time(),**sample_resources(self.device,self.gpu)))
             except Exception as e:self.errors.append(repr(e))
             self.stop_event.wait(.1)
     def __enter__(self):
+        from .gpu_resources import resolve_gpu
+        self.gpu=resolve_gpu(self.device)
+        self.rows.append(dict(time=time.time(),**sample_resources(self.device,self.gpu)))
         self.thread=threading.Thread(target=self._run,daemon=True);self.thread.start();return self
     def __exit__(self,*_):self.stop_event.set();self.thread.join()
     def memory_stage(self,row):self.memory_stages.append(row)
     def summary(self):
         if not self.rows or self.errors:raise RuntimeError('resource telemetry unavailable: '+str(self.errors))
         peak_total=max(r['gpu_total_mib'] for r in self.rows);peak_own=max(r['gpu_task_mib'] for r in self.rows);host=min(r['host_available_bytes'] for r in self.rows+self.memory_stages)
-        return dict(gpu_total_peak_mib=peak_total,gpu_task_peak_mib=peak_own,host_available_min_bytes=host,
-            cuda_allocated_peak_mib=torch.cuda.max_memory_allocated()/2**20,cuda_reserved_peak_mib=torch.cuda.max_memory_reserved()/2**20,
+        reasons=[]
+        if peak_total>7680:reasons.append('selected_gpu_total_exceeded')
+        if peak_own>7168:reasons.append('selected_gpu_process_exceeded')
+        if peak_own<=0:reasons.append('selected_gpu_process_not_seen')
+        if host<4*1024**3:reasons.append('host_available_below_minimum')
+        return dict(**(self.gpu or {}),resource_protocol='selected-gpu-uuid-v1',failure_reasons=reasons,gpu_total_peak_mib=peak_total,gpu_task_peak_mib=peak_own,host_available_min_bytes=host,
+            cuda_allocated_peak_mib=torch.cuda.max_memory_allocated(self.device)/2**20,cuda_reserved_peak_mib=torch.cuda.max_memory_reserved(self.device)/2**20,
             process_rss_peak_bytes=max(max(r.get('process_rss_bytes',0),r.get('process_peak_rss_bytes',0)) for r in self.rows+self.memory_stages),
             resource_samples=len(self.rows),gpu_task_valid_samples=sum(r['gpu_task_seen'] for r in self.rows),passed=peak_own>0 and peak_total<=7680 and peak_own<=7168 and host>=4*1024**3)
 
@@ -70,7 +72,7 @@ def _probe_stack_impl(*,num_envs,stack,output_dir,device='cuda:0',global_probe_l
     authorization=ledger.assert_authorized(probe_sequence_id,required_samples=total_rollouts*num_envs*48)
     ledger.acquire_stack_capacity(probe_sequence_id,total_rollouts*num_envs*48)
     output.mkdir(parents=True,exist_ok=True);seed_all();env=None
-    monitor=ResourceMonitor();result=dict(num_envs=num_envs,stack=stack,passed=False,warmup_rounds=warmup_rounds,measurement_rounds=measurement_rounds,fill_rollouts=1,resource_protocol=protocol,sds_sha256=spec.SDS_SHA256,code_sha256=code_fingerprint(),global_probe_ledger=str(Path(global_probe_ledger).resolve()),probe_sequence_id=probe_sequence_id,probe_budget_authorization_sha256=authorization['sha256'])
+    monitor=ResourceMonitor(device);result=dict(num_envs=num_envs,stack=stack,passed=False,warmup_rounds=warmup_rounds,measurement_rounds=measurement_rounds,fill_rollouts=1,resource_protocol=protocol,sds_sha256=spec.SDS_SHA256,code_sha256=code_fingerprint(),global_probe_ledger=str(Path(global_probe_ledger).resolve()),probe_sequence_id=probe_sequence_id,probe_budget_authorization_sha256=authorization['sha256'])
     try:
         with monitor:
             torch.cuda.reset_peak_memory_stats()

@@ -86,7 +86,7 @@ def run_diagnostic(*,output_dir,ledger_path,resource_selection,eval_limit=spec.E
     with evaluation_capacity(ledger_path,PROTOCOL,MAX_SAMPLES,eval_limit):
         claim_diagnostic_once(ledger_path,out,plan)
         with gpu_execution_lock():
-            with ResourceMonitor() as monitor:
+            with ResourceMonitor(device) as monitor:
                 torch.cuda.reset_peak_memory_stats()
                 result=run_suite(course='D1',suite_name='A',replicas=4,model_path=None,reference='teachers',
                     output_dir=out,ledger_path=ledger_path,eval_limit=eval_limit,device=device,

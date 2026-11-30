@@ -5535,3 +5535,8 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 真实性：录制case0仍为2232步/44.64秒，9.42秒登顶、12.18秒走完首米。重录首米RMSE0.273518m/s、pitch P99 11.646996°；原记录为0.270683m/s、11.779056°。逐帧数组并非完全一致，recording.json明确exact_reproduction=false，视频标明case replay，不冒充原运行逐帧录像。原采集脚本快照与SHA保存在视频目录；后续只重渲染，未再次采样。
 - 产物：`logs/a2_v10/videos/D3_A_group092_20261130/teacher_failure_D3_A_group092_hd.mp4`，1280×720、25fps、1845帧、73.8秒、3553874字节，包含完整过程、终点停留及登顶过渡0.25倍慢放。标注当前教师、速度、俯仰角和首米指标；金色线仅为渲染标注，颜色与隐藏无关地形仅作用于独立渲染模型。视频SHA256为f1b30cb5ff708b983aec35aa087d00c87cc0dca68fb2d5c3002cdff97ba474e1，并复制为 `/home/xingshenxu/a2_D3_A_group092_failure_20261130.mp4` 便于scp下载，复制后SHA相同。视频、权重和运行产物不加入Git。
 - 验证：真实20例端到端复现、原轨迹逐例对照、20例失败掩码核对、ffprobe完整解码计帧/尺寸/帧率/时长验证、登顶及教师切换近景人工视觉检查通过；Python编译与CLI帮助通过。未运行完整训练测试套件，未恢复正式训练，未将诊断重录当作准入通过凭据。
+
+## 2026-11-30 修复跨 GPU 显存误判
+- 用户授权：main 使用 GPU0、新分支使用 GPU1，仅检查各自实际运行卡，主机内存继续整机检查。
+- 修改：新增 v10/gpu_resources.py，通过 torch CUDA 设备 UUID 对照 nvidia-smi，正确处理 CUDA_VISIBLE_DEVICES 的逻辑编号；显存遥测错误拒绝通过。main 的评估、诊断与资源准入按进程实际 CUDA UUID 采样；记录物理编号、UUID、失败项。总显存7680MiB、本进程7168MiB、全机可用内存4GiB门槛保持。
+- 验证：main 相关CPU回归25 passed、1 skipped；覆盖另一张卡高占用、同PID跨卡、目标UUID错误、遥测未知和各项资源门槛；修正原冻结教师测试错误地以S2学生初始化权重作S1教师基准。真实 nvidia-smi 读取 GPU0 286MiB、GPU1 13424MiB；未启动GPU仿真/资源试跑。S1共享解析回归另行执行。
