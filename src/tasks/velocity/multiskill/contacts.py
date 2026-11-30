@@ -1,0 +1,140 @@
+"""Sparse real-contact reduction for composite box/heightfield scenes.
+
+No [world, foot, every-geom] tensor is needed.  Continuous route segments share
+one scene id, so simultaneous contacts across a segment boundary are retained.
+"""
+from __future__ import annotations
+
+import math
+import numpy as np
+import torch
+
+FOOT_ORDER = ('FL', 'FR', 'RL', 'RR')
+
+
+def reduce_contacts(geom, world, point, normal, force, foot_lookup, nonfoot_lookup,
+                    geom_scene, geom_top, geom_hfield, geom_tread, geom_platform,
+                    assigned_scenes, num_links):
+    b, device = len(assigned_scenes), force.device
+    f = torch.zeros(b*4, 3, device=device)
+    up = torch.zeros(b*4, device=device)
+    platform = torch.zeros_like(up)
+    bottom = torch.zeros_like(up)
+    point_sum, normal_sum = torch.zeros_like(f), torch.zeros_like(f)
+    links = torch.zeros(b*num_links, 3, device=device)
+    found = torch.zeros(b*4, device=device, dtype=torch.bool)
+    representative = torch.full((b*4,), -1, device=device, dtype=torch.long)
+    largest = torch.zeros(b*4, device=device)
+    records = []
+    for robot_side in (0, 1):
+        rg, tg = geom[:, robot_side], geom[:, 1-robot_side]
+        sign = 1. if robot_side == 1 else -1.
+        ff, nn = force*sign, normal*sign
+        scene_ok = (geom_scene[tg] >= 0) & (geom_scene[tg] == assigned_scenes[world])
+        foot = foot_lookup[rg]
+        use = scene_ok & (foot >= 0)
+        idx = world[use]*4+foot[use]
+        f.index_add_(0, idx, ff[use])
+        found[idx] = True
+        # A hfield has no constant geom_top.  Its actual contact normal rules
+        # out its side/bottom faces.  Boxes keep the original S1 top test.
+        top = use & (nn[:, 2] >= math.cos(math.pi/6)) & (
+            geom_hfield[tg] | ((point[:, 2]-geom_top[tg]).abs() <= .005))
+        top &= ff[:, 2] > 0
+        ti = world[top]*4+foot[top]
+        weights = ff[top, 2]
+        up.index_add_(0, ti, weights)
+        point_sum.index_add_(0, ti, point[top]*weights[:, None])
+        normal_sum.index_add_(0, ti, nn[top]*weights[:, None])
+        platform.index_add_(0, ti, weights*geom_platform[tg[top]])
+        bottom.index_add_(0, ti, weights*(geom_tread[tg[top]] == 0))
+        largest.scatter_reduce_(0, ti, weights, reduce='amax', include_self=True)
+        records.append((ti, tg[top], weights))
+        link = nonfoot_lookup[rg]
+        use = scene_ok & (link >= 0)
+        links.index_add_(0, world[use]*num_links+link[use], ff[use])
+    for ti, tg, weights in records:
+        # Equal maxima resolve by geom id, independent of collision buffer order.
+        candidates = torch.where(weights == largest[ti], tg, -1)
+        representative.scatter_reduce_(0, ti, candidates, reduce='amax', include_self=True)
+    contact_normal = normal_sum/normal_sum.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+    contact_point = point_sum/up.clamp_min(1e-9)[:, None]
+    tread = torch.where(representative >= 0, geom_tread[representative.clamp_min(0)], -1)
+    tread = torch.where(up > 5., tread, -1)
+    return dict(foot_force=f.reshape(b, 4, 3), upward=up.reshape(b, 4),
+                platform_force=platform.reshape(b, 4), bottom_force=bottom.reshape(b, 4),
+                point=contact_point.reshape(b, 4, 3), normal=contact_normal.reshape(b, 4, 3),
+                link_force=links.reshape(b, num_links, 3), found=found.reshape(b, 4),
+                support_geom=representative.reshape(b, 4), tread=tread.reshape(b, 4))
+
+
+class ActualContacts:
+    def __init__(self, sim, geom_scene, geom_top, geom_hfield, geom_tread, geom_platform, device):
+        import warp as wp
+        self.sim, self.device = sim, torch.device(device)
+        model, data = sim.mj_model, sim.wp_data
+        names = [model.geom(i).name or '' for i in range(model.ngeom)]
+        self.foot_lookup = torch.full((model.ngeom,), -1, dtype=torch.long, device=device)
+        for k, leg in enumerate(FOOT_ORDER):
+            matches = [i for i, name in enumerate(names) if name.endswith(leg+'_foot_collision')]
+            if len(matches) != 1:
+                raise ValueError(f'expected exactly one {leg} foot collision')
+            self.foot_lookup[matches[0]] = k
+        nonfoot = [i for i, name in enumerate(names) if 'collision' in name and int(self.foot_lookup[i]) < 0]
+        bodies = sorted({int(model.geom_bodyid[i]) for i in nonfoot})
+        self.link_names = [model.body(i).name for i in bodies]
+        self.nonfoot_lookup = torch.full_like(self.foot_lookup, -1)
+        for i in nonfoot:
+            self.nonfoot_lookup[i] = bodies.index(int(model.geom_bodyid[i]))
+        self.body_link_mask = torch.tensor([n.endswith('base_link') for n in self.link_names], device=device)
+        if not self.body_link_mask.any():
+            raise ValueError('missing monitored base collision')
+        self.geom_scene = torch.as_tensor(geom_scene, dtype=torch.long, device=device)
+        self.geom_top = torch.as_tensor(geom_top, dtype=torch.float32, device=device)
+        self.geom_hfield = torch.as_tensor(geom_hfield, dtype=torch.bool, device=device)
+        self.geom_tread = torch.as_tensor(geom_tread, dtype=torch.long, device=device)
+        self.geom_platform = torch.as_tensor(geom_platform, dtype=torch.float32, device=device)
+        with wp.ScopedDevice(str(device)):
+            self.ids = wp.array(np.arange(data.contact.geom.shape[0], dtype=np.int32), dtype=wp.int32)
+            self.forces = wp.zeros(self.ids.size, dtype=wp.spatial_vector)
+        n = sim.num_envs
+        self.nonfoot_duration = torch.zeros(n, len(bodies), device=device)
+        self.foot_force = torch.zeros(n, 4, 3, device=device)
+        self.link_force = torch.zeros(n, len(bodies), 3, device=device)
+        self.found = torch.zeros(n, 4, dtype=torch.bool, device=device)
+        self.upward = torch.zeros(n, 4, device=device)
+        self.platform_force = torch.zeros_like(self.upward)
+        self.bottom_force = torch.zeros_like(self.upward)
+        self.point, self.normal = torch.zeros_like(self.foot_force), torch.zeros_like(self.foot_force)
+        self.support_geom = torch.full((n, 4), -1, dtype=torch.long, device=device)
+        self.tread = torch.full_like(self.support_geom, -1)
+
+    def reset(self, ids):
+        for key in ('nonfoot_duration', 'foot_force', 'link_force', 'found', 'upward',
+                    'platform_force', 'bottom_force', 'point', 'normal'):
+            getattr(self, key)[ids] = 0
+        self.support_geom[ids] = -1
+        self.tread[ids] = -1
+
+    def sample(self, assigned_scenes, physics_dt=None):
+        import warp as wp
+        import mujoco_warp as mjw
+        data = self.sim.wp_data
+        count = int(wp.to_torch(data.nacon)[0])
+        if count > self.ids.size:
+            raise RuntimeError('contact buffer overflow')
+        self.forces.zero_()
+        mjw.contact_force(self.sim.wp_model, data, self.ids, True, self.forces)
+        valid = ((torch.arange(self.ids.size, device=self.device) < count) &
+                 ((wp.to_torch(data.contact.type) & 1) != 0))
+        result = reduce_contacts(wp.to_torch(data.contact.geom)[valid].long(),
+            wp.to_torch(data.contact.worldid)[valid].long(), wp.to_torch(data.contact.pos)[valid],
+            wp.to_torch(data.contact.frame)[valid, 0], wp.to_torch(self.forces)[valid, :3],
+            self.foot_lookup, self.nonfoot_lookup, self.geom_scene, self.geom_top,
+            self.geom_hfield, self.geom_tread, self.geom_platform, assigned_scenes, len(self.link_names))
+        for key, value in result.items():
+            setattr(self, key, value)
+        if physics_dt is not None:
+            hit = self.link_force.norm(dim=-1) > 10.
+            self.nonfoot_duration = torch.where(hit, self.nonfoot_duration+physics_dt, 0.)
+        return self

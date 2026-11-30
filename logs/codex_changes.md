@@ -5527,3 +5527,9 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - main修改：仅替换spec.py的STAIRS_PATH/STAIRS_SHA256，权重原字节复制到Git忽略的 `weights/a2_v10/s1_stairs_round000400_96ba85a5.pt`（8683967字节）。更新真实教师身份测试、server_training文档和execution_rulings。原S1、S2初始化、ETH文件SHA保持，学生初始化/盲走纠偏/奖励/物理/任务路由/门禁/预算不变。权重未加入Git或上传，当前服务器可直接使用；其他机器需单独复制并校验。
 - 验证：`tests/test_v10_s1_teacher.py` 与 `tests/test_v10_teacher_reevaluation.py` 合计15 passed（13.56秒），覆盖新教师精确加载、冻结、S2不受污染、ETH身份、坏权重拒绝及重评历史成本保护。git diff --check通过。完整历史套件未重跑，不宣称历史失败消失。
 - 实际main入口 `--mode check --reevaluate-teachers --num-envs 8096 --rollout 48 --seed 42` 通过，executed=false；重评计划保留evaluation:ALL=16659800历史费用、learning未开始。没有实际归档、main GPU准入或学生训练。main仍需真实双教师准入，8096资源仍是unverified_for_requested_N，不沿用专项worktree的容量证书；后续启动使用文档中的 --mode all --reevaluate-teachers。
+## 2026-11-30 保存多技能 R3 工程基线，准备已审核 R4 重设计
+- 用户授权：Implement the plan；在 train/a2-multiskill-stairs 分支保存此前暂停的未提交实现，然后改造为四足 FPM/局部感知方案。主 main 工作区和权重不改。
+- 基线文件：src/tasks/velocity/multiskill/、scripts/train_a2_multiskill.py、tests/test_multiskill_*.py。包含 G-only 多技能物理环境、课程、资格域教师、分阶段 PPO、固定评估、费用与恢复接口；这是可回退工程基线，不是已训练达标的策略。
+- 实际验证：本次统一 CPU 测试 54 passed（26.04秒）；此前 GPU 1 七类任务各200控制步有限值 smoke 通过。24环境C3诊断完成38轮后按用户暂停要求中断，charged43896、executed43872、uncertain24；尚未到联合PPO阶段，未完成55轮恢复和8096资源验证。
+- 限制：没有正式多技能训练、最终任务验收或R4能力证明。权重、运行产物和诊断日志不提交。
+

@@ -1,0 +1,258 @@
+"""Physical-evidence counterexamples for R3, not training-success claims."""
+import copy
+from collections import Counter
+import json
+import math
+import random
+
+import numpy as np
+import pytest
+
+from src.tasks.velocity.multiskill import cases
+from src.tasks.velocity.multiskill.evaluation import (
+    EpisodeMetrics,grade_case,summarize_group,support_bands,wilson_interval,run_evaluation,
+)
+
+
+def frame(phase='STAND',command=(0.,0.,0.),position=(0.,0.,.4),yaw=0.,**extra):
+    c=np.asarray(command,float)
+    co,si=math.cos(yaw),math.sin(yaw)
+    velocity=[co*c[0]-si*c[1],si*c[0]+co*c[1],0.]
+    out=dict(phase=phase,command=list(c),request=list(c),position=list(position),
+             v_world=velocity,angular_velocity=[0.,0.,c[2]],yaw_rate=c[2],
+             action_yaw=yaw,yaw=yaw,roll_deg=0.,pitch_deg=0.,relative_attitude_deg=[0.,0.],
+             safe_support=[True]*4,foot_tangent_speed=[0.]*4,clearance=.4,
+             failure=False,timeout=False,top_event=False,bottom_event=False,
+             support_tread_index=[-1]*4,foot_position_local=[[-.9,0.,0.]]*4,
+             foot_bottom_contact=[False]*4)
+    out.update(extra)
+    return out
+
+
+def find_case(task,kind='flat',suite='final',**params):
+    group=next(g for g in cases.groups(suite) if g['task']==task and g['terrain']['kind']==kind
+               and all(g.get(k)==v for k,v in params.items()))
+    return cases.case_from_group(group,0,suite=suite)
+
+
+def test_frozen_matrix_and_case_identity():
+    final=cases.groups('final');dev=cases.groups('dev')
+    assert len(final)==234 and len(dev)==198
+    assert Counter(g['task'] for g in final)==dict(UP=63,DOWN=27,FLAT=12,ROUGH=60,STOP=30,STAND=15,CHAIN=27)
+    groups=cases._up_groups('final')
+    assert cases.legacy_up_case(groups[0],'final',0)['case_sha256']=='613cf15a9209deeca02a7f1ca68a401521eb04e5ce66d4433cdf20bbc04a289c'
+    assert cases.legacy_up_case(groups[-1],'final',99)['case_sha256']=='9248ddb274f6ffd2c3db9b652dc3e5fc1f9bd6847faca30f01cb70279fbe3f85'
+
+
+def test_geometry_streams_are_disjoint_and_final_cases_are_distinct():
+    group=next(g for g in cases.groups('final') if g['task']=='ROUGH')
+    streams={s:{cases.case_from_group(group,i,suite=s)['terrain']['terrain_seed'] for i in range(100)}
+             for s in ('train','dev','final')}
+    assert all(len(v)==100 for v in streams.values())
+    assert not streams['train']&streams['dev'] and not streams['dev']&streams['final']
+    assert not streams['train']&streams['final']
+    t=cases.terrain('rough',amplitude=.08)
+    assert len(set(cases.training_seed_pool(t)))==8
+    assert not set(cases.training_seed_pool(t))&streams['final']
+
+
+def test_training_commands_have_exact_straight_atoms_and_frozen_schedule():
+    rng=random.Random(42);commands=[cases.sample_command(rng) for _ in range(10000)]
+    count=sum(c[0]>0 and c[1]==c[2]==0 for c in commands)
+    assert 2300<count<2700
+    case=cases.training_case('ROUGH','C',3,random.Random(42),9)
+    assert len(case['command_schedule'])==5 and case['command_schedule'][0]==case['command']
+    assert case['terrain']['terrain_seed'] in cases.training_seed_pool(case['terrain'])
+    assert cases.digest({k:v for k,v in case.items() if k!='case_sha256'})==case['case_sha256']
+
+
+@pytest.mark.parametrize('n,expected',[(2,((2,),(1,))),(4,((4,3),(2,),(1,))),
+                                      (10,((10,9,8,7),(6,5,4),(3,2,1)))])
+def test_nonempty_short_stair_bands(n,expected):
+    assert support_bands(n)==expected
+
+
+def test_stand_passes_but_middle_rotation_and_vertical_hop_cannot_hide():
+    case=find_case('STAND')
+    good=[frame(position=(case['spawn_x'],0.,.4)) for _ in range(1000)]
+    assert grade_case(case,good)['passed']
+    bad=copy.deepcopy(good);bad[100]['angular_velocity']=[0.,0.,.4]
+    result=grade_case(case,bad)
+    assert not result['passed'] and 'hold_continuity' in result['reasons']
+    bad=copy.deepcopy(good);bad[200]['v_world']=[0.,0.,.11]
+    assert 'hold_continuity' in grade_case(case,bad)['reasons']
+
+
+def test_stand_missing_physics_is_invalid_not_silent_success():
+    case=find_case('STAND');rows=[frame() for _ in range(1000)]
+    del rows[20]['angular_velocity']
+    result=grade_case(case,rows)
+    assert not result['valid'] and not result['passed']
+
+
+def test_rough_stand_uses_current_support_normal():
+    case=find_case('STAND','slope')
+    rows=[frame(pitch_deg=12.,relative_attitude_deg=[0.,2.],clearance=.29) for _ in range(1000)]
+    assert grade_case(case,rows)['passed']
+    flat=find_case('STAND','flat')
+    assert not grade_case(flat,rows)['passed']
+
+
+def motion_trace(case,rotation=0.,actual_scale=1.):
+    p=np.array([case['spawn_x'],0.,.4]);yaw=rotation;rows=[]
+    c=np.asarray(case['command']);dt=.02
+    for _ in range(1000):
+        actual=c*actual_scale;co,si=math.cos(yaw),math.sin(yaw)
+        vw=np.array([co*actual[0]-si*actual[1],si*actual[0]+co*actual[1],0.])
+        p+=dt*vw
+        rows.append(frame('WALK',c,p,yaw,v_world=vw,angular_velocity=[0.,0.,actual[2]],yaw_rate=actual[2]))
+        yaw+=actual[2]*dt
+    return rows
+
+
+def test_motion_scoring_is_rotation_invariant_for_curved_body_commands():
+    group=next(g for g in cases.groups('final') if g['task']=='FLAT' and g['command']==[.3,.2,.3])
+    case=cases.case_from_group(group,suite='final')
+    a=grade_case(case,motion_trace(case,0.));b=grade_case(case,motion_trace(case,math.pi/2))
+    assert a['passed'] and b['passed']
+    assert a['segments'][0]['actual']==pytest.approx(b['segments'][0]['actual'])
+
+
+def test_small_command_stall_cannot_pass_rmse_only():
+    group=next(g for g in cases.groups('final') if g['task']=='FLAT' and g['command']==[-.15,0.,0.])
+    case=cases.case_from_group(group,suite='final')
+    result=grade_case(case,motion_trace(case,actual_scale=.5))
+    assert result['segments'][0]['rmse_xy']<.1
+    assert not result['passed'] and 'missing_directional_motion:WALK' in result['reasons']
+
+
+def test_failure_wins_over_top_event_and_legacy_up_has_no_stand_requirement():
+    case=find_case('UP','stairs')
+    row=frame('CLIMB',case['command'],top_event=True)
+    assert grade_case(case,[row])['passed']
+    row['failure']=True
+    assert not grade_case(case,[row])['passed']
+
+
+def test_two_step_descent_and_missing_high_band_counterexample():
+    group=next(g for g in cases.groups('dev','A',0) if g['task']=='DOWN' and g['terrain']['N']==2)
+    case=cases.case_from_group(group)
+    rows=[frame('DOWN',case['command'],position=(.3,0.,.4),support_tread_index=[2,2,-1,-1]),
+          frame('DOWN',case['command'],position=(.1,0.,.4),support_tread_index=[1,1,-1,-1])]
+    rows += [frame('DOWN',case['command'],position=(-.81,0.,.4),
+                   foot_bottom_contact=[True]*4,bottom_event=i==4) for i in range(5)]
+    assert grade_case(case,rows)['passed']
+    result=grade_case(case,rows[1:])
+    assert not result['passed'] and 'missing_bottom_endpoint' in result['reasons']
+
+
+def test_final_strata_cannot_hide_two_failures_in_one_stop_mode():
+    results=[dict(case_sha256=str(i),task='CHAIN',passed=i not in (0,2),valid=True,reasons=[],
+                  stratum_id='instant' if i%2==0 else 'ramp_2s') for i in range(100)]
+    result=summarize_group(results)
+    assert result['successes']==98 and not result['passed']
+    results[2]['passed']=True;results[3]['passed']=False
+    assert summarize_group(results)['passed']
+
+
+def test_wilson_is_not_a_98_percent_population_guarantee():
+    lower,upper=wilson_interval(98,100)
+    assert lower==pytest.approx(.9299882,abs=1e-6)
+    assert upper<1 and lower<.98
+
+
+def test_physical_case_bound_includes_padding_for_unequal_length_lanes():
+    group=next(g for g in cases.groups('final') if g['task']=='CHAIN')
+    manifest=[cases.case_from_group(group,i,suite='final') for i in range(20)]
+    summary=cases.manifest_summary(manifest)
+    assert summary['max_physical_samples']==20*max(c['max_steps'] for c in manifest)
+    assert summary['max_effective_samples']==sum(c['max_steps'] for c in manifest)
+    assert summary['max_padding_samples']>0
+
+
+def test_distinct_case_seeds_do_not_excuse_reused_compiled_rough_geometry():
+    group=next(g for g in cases.groups('dev') if g['task']=='ROUGH' and g['terrain']['kind']=='rough')
+    expected=[cases.case_from_group(group,i) for i in range(2)]
+    results=[dict(case_sha256=c['case_sha256'],task='ROUGH',passed=True,valid=True,reasons=[],
+                  compiled_heightfield_sha256='a'*64) for c in expected]
+    report=summarize_group(results,suite='dev',expected_cases=expected,require_geometry=True)
+    assert report['invalid_count']==1 and not report['passed']
+    assert report['distinct_compiled_heightfields']==1
+    results[1]['compiled_heightfield_sha256']='b'*64
+    assert summarize_group(results,suite='dev',expected_cases=expected,require_geometry=True)['passed']
+
+
+def test_worker_preserves_first_failure_charges_padding_and_binds_cache(tmp_path):
+    import torch
+    group=next(g for g in cases.groups('dev') if g['task']=='STAND' and g['terrain']['kind']=='flat')
+    manifest=[cases.case_from_group(group,i,suite='dev') for i in range(2)]
+    instances=[]
+    class FakeEnv:
+        fail_second=True
+        def __init__(self,*,num_envs,cases,**kwargs):
+            self.num_envs=num_envs;self.cases=cases;self.steps=0;self.terrain_hashes={}
+            instances.append(self)
+        def observe(self):return dict(proprio=torch.zeros(self.num_envs,45))
+        def step(self,actions):
+            self.steps+=1
+            rows=[frame(position=(c['spawn_x'],0.,.4),failure=(self.fail_second and i==1 and self.steps==10))
+                  for i,c in enumerate(self.cases)]
+            packed={key:[r[key] for r in rows] for key in rows[0]}
+            done=torch.tensor([self.steps>=1000,self.steps>=(10 if self.fail_second else 1000)])
+            return self.observe(),torch.zeros(2),done,dict(frame=packed)
+        def close(self):pass
+    args=dict(suite='dev',device='cpu',code_sha256='f'*64,manifest=manifest,
+              policy=lambda obs:torch.zeros(len(obs['proprio']),12),policy_identity='test-constant-zero',
+              env_factory=FakeEnv)
+    result=run_evaluation(None,tmp_path/'eval',**args)
+    assert result['denominator']==2 and result['successes']==1 and not result['passed']
+    assert result['accounting']['charged_samples']==2000
+    assert result['accounting']['executed_samples']==2000
+    assert len(instances)==1
+    assert run_evaluation(None,tmp_path/'eval',**args)==result
+    assert len(instances)==1
+    args['code_sha256']='e'*64
+    with pytest.raises(ValueError,match='identity'):
+        run_evaluation(None,tmp_path/'eval',**args)
+    FakeEnv.fail_second=False
+    args.update(suite='final',code_sha256='f'*64)
+    partial=run_evaluation(None,tmp_path/'partial_final',**args)
+    assert partial['successes']==2
+    assert all(s['passed'] for s in partial['summaries'].values())
+    assert not partial['formal_eligible'] and not partial['passed']
+
+
+def test_worker_recovery_never_resamples_a_recorded_failure(tmp_path):
+    import torch
+    group=next(g for g in cases.groups('dev') if g['task']=='STAND' and g['terrain']['kind']=='flat')
+    manifest=[cases.case_from_group(group,i,suite='dev') for i in range(2)]
+    attempts=[]
+    class InterruptedEnv:
+        def __init__(self,*,num_envs,cases,**kwargs):
+            self.cases=cases;self.num_envs=num_envs;self.steps=0
+            self.first_attempt=not attempts
+            attempts.append([c['case_sha256'] for c in cases])
+        def observe(self):return dict(proprio=torch.zeros(self.num_envs,45))
+        def step(self,actions):
+            self.steps+=1
+            if self.first_attempt and self.steps==20:
+                raise RuntimeError('simulated interrupted batch')
+            rows=[frame(position=(c['spawn_x'],0.,.4),failure=self.first_attempt and i==0 and self.steps==10)
+                  for i,c in enumerate(self.cases)]
+            packed={key:[r[key] for r in rows] for key in rows[0]}
+            terminal=torch.tensor([self.steps>=(10 if self.first_attempt and i==0 else 1000)
+                                   for i in range(self.num_envs)])
+            return self.observe(),torch.zeros(self.num_envs),terminal,dict(frame=packed)
+        def close(self):pass
+    args=dict(suite='dev',device='cpu',code_sha256='f'*64,manifest=manifest,
+              policy=lambda obs:torch.zeros(len(obs['proprio']),12),policy_identity='test-constant-zero',
+              env_factory=InterruptedEnv)
+    output=tmp_path/'resume'
+    with pytest.raises(RuntimeError,match='interrupted batch'):
+        run_evaluation(None,output,**args)
+    partial=json.loads(next(output.glob('*.partial.json')).read_text())
+    assert len(partial['results'])==1 and not partial['results'][0]['passed']
+    result=run_evaluation(None,output,**args)
+    assert attempts==[[c['case_sha256'] for c in manifest],[manifest[1]['case_sha256']]]
+    assert result['denominator']==2 and result['successes']==1 and not result['passed']
+    assert result['accounting']==dict(charged_samples=1040,executed_samples=1038,uncertain_samples=2)

@@ -1,0 +1,407 @@
+"""All-task on-policy PPO, independent teacher BC, and bounded CPU rollouts."""
+from __future__ import annotations
+
+from collections import Counter
+from typing import Callable
+
+import torch
+
+from .model import (CALIBRATION_ROUNDS, CRITIC_WARMUP_ROUNDS,
+                    create_models, phase_for_round)
+
+PPO_SETTINGS = dict(learning_rate=3e-5, epochs=5, minibatches=4,
+                    gamma=.99, gae_lambda=.95, clip=.2, value_clip=.2,
+                    value_coefficient=1., entropy_coefficient=.003,
+                    s1_bc_coefficient=.05, eth_bc_coefficient=.1,
+                    max_grad_norm=1., max_kl=.02,
+                    adam_betas=(.9, .999), adam_eps=1e-8, weight_decay=0.)
+DOMAIN_NAMES = {0: 'none', 1: 'S1', 2: 'ETH'}
+
+
+def _finite(value, label):
+    if not torch.isfinite(value).all():
+        raise FloatingPointError('nonfinite '+label)
+
+
+def _obs_at(observations, indices, device):
+    """Copy only one microbatch, never an entire logical observation batch."""
+    return {key: value.index_select(0, indices.to(value.device)).to(device)
+            for key, value in observations.items()}
+
+
+def generalized_advantages(rewards, values, done, last_value, *, truncated=None,
+                           terminal_values=None, gamma=.99, lam=.95):
+    """Task endings have zero bootstrap; explicit time-limit cuts bootstrap once.
+
+    Both kinds end the GAE recurrence, so a reset episode can never contribute
+    its value/advantage to the preceding trajectory. A rollout boundary alone
+    does not terminate the physical task.
+    """
+    if rewards.shape != values.shape or rewards.shape != done.shape or rewards.ndim != 2:
+        raise ValueError('GAE expects matching [T,N] arrays')
+    if done.dtype != torch.bool or last_value.shape != rewards.shape[1:]:
+        raise ValueError('invalid GAE done/bootstrap arrays')
+    truncated = torch.zeros_like(done) if truncated is None else truncated
+    terminal_values = torch.zeros_like(values) if terminal_values is None else terminal_values
+    if truncated.shape != done.shape or truncated.dtype != torch.bool or terminal_values.shape != values.shape:
+        raise ValueError('invalid time-limit bootstrap arrays')
+    if (truncated & ~done).any():
+        raise ValueError('truncation must end the physical episode')
+    for name, value in (('rewards', rewards), ('values', values), ('last_value', last_value),
+                        ('terminal_values', terminal_values)):
+        _finite(value, 'GAE '+name)
+    advantages = torch.empty_like(values)
+    tail = torch.zeros_like(last_value)
+    for t in range(len(rewards)-1, -1, -1):
+        live = (~done[t]).to(values.dtype)
+        next_value = last_value if t == len(rewards)-1 else values[t+1]
+        bootstrap = next_value*live + torch.where(truncated[t], terminal_values[t], 0.)
+        delta = rewards[t] + gamma*bootstrap - values[t]
+        tail = delta + gamma*lam*live*tail
+        advantages[t] = tail
+    return advantages, advantages+values
+
+
+@torch.no_grad()
+def _evaluate_in_batches(model, obs, microbatch, ids=None):
+    device = next(model.parameters()).device
+    n = len(obs['proprio'])
+    ids = torch.arange(n) if ids is None else ids.cpu()
+    values = torch.zeros(n)
+    for part in ids.split(microbatch):
+        values[part] = model.evaluate(_obs_at(obs, part, device)).flatten().cpu()
+    _finite(values, 'bootstrap value')
+    return values
+
+
+def _current_cases(env):
+    accessor = getattr(env, 'teacher_cases', None)
+    cases = accessor() if callable(accessor) else getattr(env, 'current_cases', None)
+    if cases is None:
+        return [{'task': 'unknown'} for _ in range(env.num_envs)]
+    if len(cases) != env.num_envs:
+        raise ValueError('teacher cases do not cover every environment')
+    return cases
+
+
+@torch.no_grad()
+def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
+                    before_step: Callable[[int, int], None] | None = None,
+                    on_step: Callable[[int, int], None] | None = None,
+                    round_number=None):
+    """Sample the current policy in *every* lane; teacher targets are auxiliary.
+
+    Call ``learner.prepare_round(number)`` first. During calibration, only raw
+    80-dimensional critic observations are retained; no unused 6-GB map bank is
+    allocated. Callbacks reserve/confirm physical cost around each real step.
+    """
+    if type(horizon) is not int or horizon < 1 or type(microbatch) is not int or microbatch < 1:
+        raise ValueError('positive rollout horizon and microbatch required')
+    number = getattr(model, 'training_round', 1) if round_number is None else round_number
+    phase = phase_for_round(number)
+    if getattr(model, 'training_round', number) != number or getattr(model, 'learning_phase', phase) != phase:
+        raise ValueError('prepare model training round before sampling')
+    n = int(env.num_envs)
+    if n < 1:
+        raise ValueError('at least one physical environment is required')
+    device = next(model.parameters()).device
+    ids = torch.arange(n)
+    total = n*horizon
+    calibration = phase == 'CALIBRATE'
+    rollout = dict(phase=phase, round=number, physical_samples=total, horizon=horizon, num_envs=n)
+    if calibration:
+        rollout['calibration_raw'] = torch.empty(total, 80)
+    else:
+        rollout.update(obs={}, actions=torch.empty(total, 12),
+                       bc_targets=torch.zeros(total, 12), bc_domains=torch.zeros(total, dtype=torch.long))
+    rewards = torch.empty(horizon, n)
+    values = torch.empty(horizon, n) if not calibration else None
+    log_probs = torch.empty(horizon, n) if not calibration else None
+    dones = torch.empty(horizon, n, dtype=torch.bool)
+    truncations = torch.zeros_like(dones)
+    terminal_values = torch.zeros(horizon, n)
+    role_ids = torch.empty(total, dtype=torch.long)
+    role_names = []
+    per_task = {}
+    domain_counts = Counter()
+    completed = successful = 0
+    for control in range(horizon):
+        obs = env.observe()
+        start = control*n
+        cases = _current_cases(env)
+        roles = [str(c.get('task', 'unknown')) for c in cases]
+        for role, count in Counter(roles).items():
+            if role not in role_names:
+                role_names.append(role)
+            per_task.setdefault(role, dict(physical_samples=0, completed=0, successful=0))['physical_samples'] += count
+        role_ids[start:start+n] = torch.tensor([role_names.index(role) for role in roles])
+        if calibration:
+            raw = torch.cat((obs['proprio'], obs['privileged']), -1)
+            if raw.shape != (n, 80):
+                raise ValueError('calibration observation shape differs from native S1')
+            _finite(raw, 'critic calibration observation')
+            rollout['calibration_raw'][start:start+n].copy_(raw)
+        else:
+            # Copy before step/reset can mutate views returned by observe().
+            for key, value in obs.items():
+                if control == 0:
+                    rollout['obs'][key] = torch.empty((total, *value.shape[1:]), dtype=value.dtype)
+                rollout['obs'][key][start:start+n].copy_(value)
+        action = torch.empty(n, 12, device=device)
+        for part in ids.split(microbatch):
+            batch = _obs_at(obs, part, device)
+            distribution = model.action_distribution(batch)
+            sampled = distribution.sample()
+            action[part.to(device)] = sampled
+            if not calibration:
+                values[control, part] = model.evaluate(batch).flatten().cpu()
+                log_probs[control, part] = distribution.log_prob(sampled).sum(-1).cpu()
+            if phase == 'PPO' and teachers is not None:
+                labels, domains = teachers.label_batch(batch, [cases[i] for i in part.tolist()])
+                if labels.shape != (len(part), 12) or domains.shape != (len(part),):
+                    raise ValueError('teacher labels/domain batch shape mismatch')
+                domains = domains.detach().long().cpu()
+                if not torch.isin(domains, torch.tensor([0, 1, 2])).all():
+                    raise ValueError('unknown teacher BC domain')
+                _finite(labels, 'teacher labels')
+                rollout['bc_targets'][start+part] = labels.detach().cpu()
+                rollout['bc_domains'][start+part] = domains
+                domain_counts.update(domains.tolist())
+        _finite(action, 'sampled current-policy action')
+        if not calibration:
+            rollout['actions'][start:start+n].copy_(action)
+            _finite(values[control], 'rollout values')
+            _finite(log_probs[control], 'rollout log probabilities')
+        if before_step is not None:
+            before_step(control, n)
+        _, reward, done, info = env.step(action)
+        if on_step is not None:
+            on_step(control, n)
+        if reward.shape != (n,) or done.shape != (n,) or done.dtype != torch.bool:
+            raise ValueError('environment reward/done shape or dtype mismatch')
+        _finite(reward, 'physical reward')
+        rewards[control].copy_(reward)
+        dones[control].copy_(done)
+        cut = info.get('truncated')
+        if cut is not None:
+            cut = torch.as_tensor(cut, device='cpu', dtype=torch.bool)
+            if cut.shape != (n,) or (cut & ~dones[control]).any():
+                raise ValueError('invalid explicit environment truncation')
+            truncations[control].copy_(cut)
+            if cut.any() and not calibration:
+                terminal = info.get('terminal_observation')
+                if terminal is None:
+                    raise ValueError('truncated episode is missing pre-reset terminal observation')
+                terminal_values[control] = _evaluate_in_batches(model, terminal, microbatch, cut.nonzero().flatten())
+        for episode in info.get('episodes', ()):
+            completed += 1
+            success = bool(episode.get('success', False))
+            successful += success
+            role = str(episode.get('task', 'unknown'))
+            row = per_task.setdefault(role, dict(physical_samples=0, completed=0, successful=0))
+            row['completed'] += 1
+            row['successful'] += int(success)
+    rollout.update(task_ids=role_ids, task_names=tuple(role_names))
+    if not calibration:
+        last_value = _evaluate_in_batches(model, env.observe(), microbatch)
+        advantages, returns = generalized_advantages(
+            rewards, values, dones, last_value, truncated=truncations, terminal_values=terminal_values,
+            gamma=PPO_SETTINGS['gamma'], lam=PPO_SETTINGS['gae_lambda'])
+        rollout.update(values=values.flatten(), log_prob=log_probs.flatten(),
+                       advantages=advantages.flatten(), returns=returns.flatten())
+    flat_rewards = rewards.flatten()
+    for key, role in enumerate(role_names):
+        selected = role_ids == key
+        per_task[role]['mean_reward'] = float(flat_rewards[selected].mean())
+    bc_counts = {name: int(domain_counts.get(key, 0)) for key, name in DOMAIN_NAMES.items()}
+    if phase != 'PPO' or teachers is None:
+        bc_counts['none'] = total
+    saturation = {}
+    if hasattr(model, 'normalizer_saturation'):
+        sample = torch.linspace(0, n-1, min(n, microbatch)).long().unique()
+        saturation = model.normalizer_saturation(_obs_at(env.observe(), sample, device))
+    stats = dict(physical_samples=total, on_policy_samples=total, phase=phase,
+                 completed_episodes=completed, successful_episodes=successful, per_task=per_task,
+                 bc_counts=bc_counts, empty_bc_domains=[name for name in ('S1', 'ETH') if not bc_counts[name]],
+                 teacher_labels_enabled=phase == 'PPO' and teachers is not None,
+                 normalizer_saturation=saturation)
+    return rollout, stats
+
+
+class MultiskillLearner:
+    """One Adam instance across calibrated Critic warmup and joint PPO phases."""
+
+    def __init__(self, model, seed=42, microbatch=256):
+        if type(microbatch) is not int or microbatch < 1:
+            raise ValueError('positive GPU microbatch required')
+        self.model = model
+        self.microbatch = microbatch
+        self.optimizer = torch.optim.Adam(model.parameters(), lr=PPO_SETTINGS['learning_rate'],
+            betas=PPO_SETTINGS['adam_betas'], eps=PPO_SETTINGS['adam_eps'], weight_decay=0.)
+        self.rng = torch.Generator(device='cpu').manual_seed(seed)
+        self.last_round = 0
+        self.policy_updates = 0
+        self.value_updates = 0
+        self.source_std = getattr(model, 'source_std', model.std).detach().float().cpu().clone()
+        if self.source_std.shape != (12,) or not torch.isfinite(self.source_std).all() or (self.source_std <= 0).any():
+            raise ValueError('invalid immutable source action standard deviation')
+
+    def prepare_round(self, number):
+        phase_for_round(number)
+        if number != self.last_round+1:
+            raise ValueError('training rounds must be consecutive; restore learner state to resume')
+        if number > CALIBRATION_ROUNDS and self.model.critic_normalizer.calibration_enabled:
+            raise RuntimeError('critic calibration has not been completed')
+        self.model.set_training_round(number)
+        return self.model.learning_phase
+
+    def update(self, rollout, round_number):
+        phase = self.prepare_round(round_number)
+        if rollout.get('round') != round_number or rollout.get('phase') != phase:
+            raise ValueError('rollout phase/round differs from prepared learning phase')
+        if phase == 'CALIBRATE':
+            raw = rollout['calibration_raw']
+            if raw.shape != (rollout['physical_samples'], 80):
+                raise ValueError('calibration samples do not match physical accounting')
+            for part in raw.split(8192):
+                self.model.calibrate_critic(part)
+            if round_number == CALIBRATION_ROUNDS:
+                self.model.critic_normalizer.freeze_calibration()
+            self.last_round = round_number
+            return dict(phase=phase, updates=0, policy_updates=0, value_updates=0,
+                        calibration_samples=int(self.model.critic_normalizer.count.item()),
+                        calibration_complete=not self.model.critic_normalizer.calibration_enabled)
+        device = next(self.model.parameters()).device
+        n = len(rollout['actions'])
+        if n != rollout['physical_samples'] or n < 1:
+            raise ValueError('all physical policy samples must enter PPO/value training')
+        for key in ('actions', 'values', 'returns', 'advantages', 'log_prob', 'bc_targets'):
+            _finite(rollout[key], key)
+            if len(rollout[key]) != n:
+                raise ValueError('rollout sample count differs: '+key)
+        domains = rollout['bc_domains']
+        if domains.shape != (n,) or domains.dtype != torch.long or not torch.isin(domains, torch.tensor([0, 1, 2])).all():
+            raise ValueError('invalid rollout BC domains')
+        adv = rollout['advantages']
+        adv_mean, adv_std = adv.mean(), adv.std(unbiased=False)
+        joint = phase == 'PPO'
+        totals = dict(policy=0., value=0., entropy=0., s1_bc=0., eth_bc=0., kl=0., grad_norm=0.)
+        updates = 0
+        stop_kl = None
+        sigma = self.source_std.to(device)
+        for _ in range(PPO_SETTINGS['epochs']):
+            for ids in torch.randperm(n, generator=self.rng).tensor_split(PPO_SETTINGS['minibatches']):
+                if not len(ids):
+                    continue
+                self.optimizer.zero_grad(set_to_none=True)
+                count = len(ids)
+                batch = {key: 0. for key in totals if key != 'grad_norm'}
+                for part in ids.split(self.microbatch):
+                    obs = _obs_at(rollout['obs'], part, device)
+                    prediction = self.model.evaluate(obs).flatten()
+                    target = rollout['returns'][part].to(device)
+                    old_value = rollout['values'][part].to(device)
+                    clipped = old_value+(prediction-old_value).clamp(-PPO_SETTINGS['value_clip'], PPO_SETTINGS['value_clip'])
+                    value_loss = torch.maximum((prediction-target).square(), (clipped-target).square()).sum()/count
+                    loss = value_loss*PPO_SETTINGS['value_coefficient']
+                    batch['value'] += float(value_loss.detach())
+                    if joint:
+                        dist = self.model.action_distribution(obs)
+                        logp = dist.log_prob(rollout['actions'][part].to(device)).sum(-1)
+                        log_ratio = logp-rollout['log_prob'][part].to(device)
+                        ratio = log_ratio.exp()
+                        a = ((adv[part]-adv_mean)/(adv_std+1e-8)).to(device)
+                        policy = -torch.minimum(ratio*a, ratio.clamp(1-PPO_SETTINGS['clip'], 1+PPO_SETTINGS['clip'])*a).sum()/count
+                        entropy = dist.entropy().sum(-1).sum()/count
+                        kl = ((ratio-1)-log_ratio).sum()/count
+                        _finite(kl, 'approximate policy KL')
+                        loss = loss+policy-PPO_SETTINGS['entropy_coefficient']*entropy
+                        batch['policy'] += float(policy.detach())
+                        batch['entropy'] += float(entropy.detach())
+                        batch['kl'] += float(kl.detach())
+                    loss.backward()
+                if joint and batch['kl'] > PPO_SETTINGS['max_kl']:
+                    self.optimizer.zero_grad(set_to_none=True)
+                    stop_kl = batch['kl']
+                    break
+                if joint:
+                    # Query labels were frozen during collection. Each qualified
+                    # domain has its own denominator and can never bypass KL stop.
+                    for domain, key, coefficient in ((1, 's1_bc', PPO_SETTINGS['s1_bc_coefficient']),
+                                                      (2, 'eth_bc', PPO_SETTINGS['eth_bc_coefficient'])):
+                        selected = ids[domains[ids] == domain]
+                        for part in selected.split(self.microbatch):
+                            if not len(part):
+                                continue
+                            prediction = self.model(_obs_at(rollout['obs'], part, device))
+                            target = rollout['bc_targets'][part].to(device)
+                            bc = coefficient*((prediction-target).square()/(2*sigma.square())).sum()/(12*len(selected))
+                            _finite(bc, 'teacher BC loss')
+                            bc.backward()
+                            batch[key] += float(bc.detach())
+                grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
+                self.optimizer.step()
+                if joint:
+                    self.model.constrain_std()
+                for key in batch:
+                    totals[key] += batch[key]
+                totals['grad_norm'] += float(grad_norm)
+                updates += 1
+            if stop_kl is not None:
+                break
+        self.last_round = round_number
+        self.value_updates += updates
+        self.policy_updates += updates if joint else 0
+        metrics = {key: value/max(updates, 1) for key, value in totals.items()}
+        counts = {name: int((domains == key).sum()) for key, name in DOMAIN_NAMES.items()}
+        per_task = {}
+        for index, name in enumerate(rollout.get('task_names', ())):
+            selected = rollout['task_ids'] == index
+            per_task[name] = dict(samples=int(selected.sum()), advantage_mean=float(adv[selected].mean()),
+                return_mean=float(rollout['returns'][selected].mean()),
+                old_value_mse=float((rollout['values'][selected]-rollout['returns'][selected]).square().mean()))
+        metrics.update(phase=phase, updates=updates, policy_updates=updates if joint else 0,
+                       value_updates=updates, total_policy_updates=self.policy_updates,
+                       total_value_updates=self.value_updates, kl_stopped=stop_kl is not None, stop_kl=stop_kl,
+                       on_policy_samples=n, bc_counts=counts,
+                       empty_bc_domains=[name for name in ('S1', 'ETH') if not counts[name]], per_task=per_task)
+        return metrics
+
+    def state_dict(self):
+        return dict(schema='a2-multiskill-learner-v1', settings=dict(PPO_SETTINGS),
+                    optimizer=self.optimizer.state_dict(), rng=self.rng.get_state(),
+                    last_round=self.last_round, microbatch=self.microbatch,
+                    policy_updates=self.policy_updates, value_updates=self.value_updates,
+                    source_std=self.source_std.clone(),
+                    calibration=self.model.critic_normalizer.calibration_state_dict())
+
+    def load_state_dict(self, state):
+        if (state.get('schema') != 'a2-multiskill-learner-v1' or state.get('settings') != PPO_SETTINGS
+                or state.get('microbatch') != self.microbatch):
+            raise ValueError('learner identity/settings differ from checkpoint')
+        for key in ('last_round', 'policy_updates', 'value_updates'):
+            if type(state.get(key)) is not int or state[key] < 0:
+                raise ValueError('invalid learner counter: '+key)
+        if state['policy_updates'] > state['value_updates']:
+            raise ValueError('policy update count exceeds value updates')
+        sigma = state.get('source_std')
+        if not isinstance(sigma, torch.Tensor) or not torch.equal(sigma.cpu(), self.source_std):
+            raise ValueError('immutable source action scale differs')
+        for group in state['optimizer']['param_groups']:
+            if (group['lr'] != PPO_SETTINGS['learning_rate'] or tuple(group['betas']) != PPO_SETTINGS['adam_betas']
+                    or group['eps'] != PPO_SETTINGS['adam_eps'] or group['weight_decay'] != 0):
+                raise ValueError('saved Adam settings differ')
+        for values in state['optimizer']['state'].values():
+            for key, value in values.items():
+                if isinstance(value, torch.Tensor):
+                    _finite(value, 'saved Adam '+key)
+        calibration = state['calibration']
+        if calibration['enabled'] != (state['last_round'] < CALIBRATION_ROUNDS):
+            raise ValueError('calibration completion disagrees with completed rounds')
+        self.model.critic_normalizer.load_calibration_state_dict(calibration)
+        self.optimizer.load_state_dict(state['optimizer'])
+        self.rng.set_state(state['rng'].cpu())
+        self.last_round = state['last_round']
+        self.policy_updates = state['policy_updates']
+        self.value_updates = state['value_updates']
+        self.model.set_training_round(max(1, self.last_round))
