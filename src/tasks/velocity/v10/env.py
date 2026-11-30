@@ -38,21 +38,23 @@ def _generator(terrains,origins,seed):
 
 
 class V10Env:
-    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True):
+    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True):
         from mjlab.envs import ManagerBasedRlEnv
         from src.tasks.velocity.v07.env_cfg import env_cfg
         from src.tasks.velocity.v07.contacts import ActualContacts
         from src.tasks.velocity.v09.map import HeightMap,ProprioHistory
         from .rewards import AirtimeTracker
         self.num_envs=int(num_envs);self.course=course;self.seed=int(seed);self.device=torch.device(device)
+        self.setup_enabled=setup_enabled;self.setup_tail_only=setup_tail_only;self.case_pool=case_pool;self.capture_metrics=capture_metrics
         self.auto_reset=bool(auto_reset);self.terminal_done=torch.zeros(num_envs,dtype=torch.bool,device=self.device)
         self.terminal_records={}
         self.rng=random.Random(seed);self.fixed_cases=copy.deepcopy(cases)
         if cases is not None and len(cases)!=num_envs:raise ValueError('cases must cover every environment')
         counts=allocate_roles(self.num_envs)
+        if case_pool is not None:counts={r:(self.num_envs if r=='S_ROUTE' else 0) for r in counts}
         self.roles=([c['task'] for c in cases] if cases is not None else [role for role,n in counts.items() for _ in range(n)])
         self.role_cursors={r:0 for r in counts};self.episode_ids=[-1]*num_envs
-        source=case_module.groups('D3' if course in ('P0','P1') else course)
+        source=case_pool if case_pool is not None else case_module.groups('D3' if course in ('P0','P1') else course)
         self.terrains=list(dict.fromkeys([terrain_from_case(c) for c in source]+[terrain_from_case(c) for c in (cases or [])]))
         self._origins=np.asarray([(0.,12.*i,0.) for i in range(len(self.terrains))])
         self.origins=torch.tensor(self._origins,dtype=torch.float32,device=self.device)
@@ -109,10 +111,11 @@ class V10Env:
 
     def _new_case(self,i):
         if self.fixed_cases is not None:return copy.deepcopy(self.fixed_cases[i])
-        role=self.roles[i];variants=combinations(role,self.course)
+        role=self.roles[i];variants=self.case_pool if self.case_pool is not None else combinations(role,self.course)
         row=variants[self.role_cursors[role]%len(variants)].copy();self.role_cursors[role]+=1
         row['spawn_x']=(-1.+self.rng.uniform(-.1,.1) if role=='S_ROUTE' else 1.+self.rng.uniform(-.05,.05))
         row['initial_joint_offsets']=[self.rng.uniform(-.01,.01) for _ in range(12)]
+        if self.case_pool is not None:row.update(suite='TRAIN',seed=self.seed)
         row['max_steps']=case_module.max_steps(row);row['episode_id']=self.episode_ids[i]+1
         row['case_sha256']=case_module.digest(row)
         return row
@@ -127,15 +130,18 @@ class V10Env:
         joint=self.robot.data.default_joint_pos[ids].clone()
         for j,i in enumerate(ids.tolist()):
             row=self._new_case(i);t=terrain_from_case(row);tid=self.terrains.index(t)
+            if self.setup_enabled and self.course not in ('D1','D2') and row['task']=='S_ROUTE' and row['stop_mode']!='top':
+                from .setup_policy import PROTOCOL
+                row['transition_protocol']=PROTOCOL
             self.tile_ids[i]=tid;self.current_cases[i]=row;self.episode_ids[i]+=1
             x=float(row['spawn_x']);z=0. if t.kind in ('flat','stairs') else t.H
             root[j,:3]=self.origins[tid]+torch.tensor([x,0.,z+.4],device=self.device)
             joint[j,self.joint_ids]+=torch.tensor(row['initial_joint_offsets'],device=self.device)
-            self.states[i]=TaskState(row,self.course,x)
+            self.states[i]=TaskState(row,self.course,x,setup_enabled=self.setup_enabled,setup_tail_only=self.setup_tail_only)
             self.command[i]=0;self.command[i,0]=self.states[i].command
             # Compact numeric traces avoid millions of Python dicts while retaining exact windows.
             from .evaluation import EpisodeMetrics
-            self.metrics[i]=EpisodeMetrics(row)
+            self.metrics[i]=EpisodeMetrics(row) if self.capture_metrics else None
         self.robot.write_root_state_to_sim(root,ids)
         self.robot.write_joint_state_to_sim(joint,torch.zeros_like(joint),env_ids=ids)
         self.contacts.reset(ids);self.filter.reset(ids);self.airtime.reset(ids)
@@ -253,26 +259,28 @@ class V10Env:
         clearance=torch.where(base_valid,d.root_link_pos_w[:,2]-base_h,torch.full_like(base_h,-1.5))
         stable=(d.root_link_lin_vel_w[:,:2].norm(dim=-1)<=.05)&(roll.abs()<=math.radians(10))&(pitch.abs()<=math.radians(10))
         stable&=(d.root_link_ang_vel_b.norm(dim=-1)<=.25)&(clearance>=.30)&self.contact_state['safe_support'].all(-1)&(fv[:,:,:2].norm(dim=-1).mean(-1)<=.05)
+        setup_ready=top_condition & ((d.root_link_lin_vel_b[:,0]-command).abs()<=.1) & (d.root_link_lin_vel_b[:,1].abs()<=.1)
+        setup_ready &= (roll.abs()<=math.radians(5)) & (pitch.abs()<=math.radians(5)) & (d.root_link_ang_vel_b[:,:2].abs()<=.5).all(-1)
         physical_failure=body_hit|long_hit|(roll.abs()>math.radians(70))|(pitch.abs()>math.radians(70))|(d.root_link_pos_w[:,2]<route_h-.5)|~bounds
         # One batched CPU transfer provides all scalar task and quality measurements.
         packed=torch.cat((local,d.root_link_lin_vel_b[:,:2],d.root_link_lin_vel_w[:,:2],
             roll[:,None]*180/math.pi,pitch[:,None]*180/math.pi,clearance[:,None],
             self.contact_state['safe_support'].float(),stable[:,None].float(),
-            top_condition[:,None].float(),physical_failure[:,None].float(),platform_projection[:,None].float(),approach_level[:,None].float(),command[:,None]),-1).cpu().numpy()
+            top_condition[:,None].float(),physical_failure[:,None].float(),platform_projection[:,None].float(),approach_level[:,None].float(),command[:,None],setup_ready[:,None].float()),-1).cpu().numpy()
         tops=[];successes=[];failures=[];timeouts=[];done_list=[];episodes=[];steps=[];next_commands=[]
         for i,s in enumerate(self.states):
             a=packed[i]
             if s.done:
                 tops.append(False);successes.append(False);failures.append(False);timeouts.append(False);done_list.append(False);steps.append(s.step);next_commands.append(0.)
                 continue
-            out=s.advance(float(a[0]),bool(a[15]),bool(a[16]),bool(a[17]),bool(a[18]))
+            out=s.advance(float(a[0]),bool(a[15]),bool(a[16]),bool(a[17]),bool(a[18]),bool(a[20]))
             quality_frame=dict(phase=phase[i],command=float(a[19]),position=a[:2],v_body=a[3:5],v_world=a[5:7],
                 roll_deg=float(a[7]),pitch_deg=float(a[8]),clearance=float(a[9]),safe_support=a[10:14].astype(bool),stable=bool(a[14]),
-                top_event=out['top'],failure=out['failure'],timeout=out['timeout'])
-            self.metrics[i].update(quality_frame)
+                top_event=out['top'],handoff_event=out['handoff'],setup_ready=bool(a[20]),failure=out['failure'],timeout=out['timeout'])
+            if self.metrics[i] is not None:self.metrics[i].update(quality_frame)
             quality=None;success=False
             if out['done']:
-                quality=self.metrics[i].finish(completed=out['finished'])
+                quality=self.metrics[i].finish(completed=out['finished']) if self.metrics[i] is not None else dict(passed=out['finished'])
                 success=out['finished'] and quality['passed']
                 if not success:out['failure']=True
                 episodes.append(dict(env_id=i,case_sha256=self.current_cases[i]['case_sha256'],task=self.roles[i],
@@ -299,7 +307,7 @@ class V10Env:
             action_clip=(actual-actions).abs().amax(-1),padding=padding)
         # Recording only: expose already-computed physical signals without changing
         # termination, reward, command, observation, or task state.
-        frame.update(yaw=yaw.clone(),foot_position_local=feet_local.clone(),top_upward_force=upward.clone(),
+        frame.update(setup_ready=setup_ready,handoff_event=torch.tensor([s.handoff_x is not None and s.phase=='POST_WALK' and s.phase_steps==0 for s in self.states],device=self.device),yaw=yaw.clone(),foot_position_local=feet_local.clone(),top_upward_force=upward.clone(),
             failure_masks=dict(body_hit=body_hit.clone(),long_hit=long_hit.clone(),
                 attitude=(roll.abs()>math.radians(70))|(pitch.abs()>math.radians(70)),
                 route_fall=d.root_link_pos_w[:,2]<route_h-.5,bounds=~bounds,timeout=frame['timeout'].clone()))

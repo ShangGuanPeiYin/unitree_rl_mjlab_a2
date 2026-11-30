@@ -73,11 +73,12 @@ class TraceBatchV2:
     def save(self,i,path,rows):
         if i in self.frozen:raise ValueError('trace case already frozen')
         count=int(self.counts[i]);rows=_array(rows)
-        if not count or rows.shape!=(count,20) or not np.isfinite(rows).all():
+        if not count or rows.shape not in ((count,20),(count,22)) or not np.isfinite(rows).all():
             raise ValueError('trace/grading row alignment invalid')
         values={k:a[i,:count] for k,a in self.buffers.items()}
-        np.savez_compressed(path,rows=rows,schema_version=np.asarray(2,dtype=np.int64),
-                            schema_name=np.asarray('a2-v10-trace-v2'),
+        version=3 if rows.shape[1]==22 else 2
+        np.savez_compressed(path,rows=rows,schema_version=np.asarray(version,dtype=np.int64),
+                            schema_name=np.asarray('a2-v10-setup-trace-v3' if version==3 else 'a2-v10-trace-v2'),
                             timing=np.asarray('action=pre-step observation; measurement=post-step; first-terminal-inclusive'),
                             **values)
         self.frozen.add(i)

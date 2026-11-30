@@ -89,3 +89,23 @@ class DualTeacher(nn.Module):
             ids=(mask==use_stairs).nonzero().flatten()
             if len(ids): result[ids]=model({k:v[ids] for k,v in obs.items()})
         return result
+
+
+class TransitionTeachers(DualTeacher):
+    """Three explicit sources, all frozen after setup A/B acceptance."""
+    def __init__(self,stairs,certificate,device='cpu'):
+        super().__init__(stairs)
+        from .setup_policy import validate_certificate,load_policy
+        receipt=validate_certificate(certificate)
+        self.setup,_=load_policy(receipt['checkpoint']['path'],device)
+        self.to(device).eval().requires_grad_(False)
+
+    @torch.no_grad()
+    def label_sources(self,obs,sources):
+        if len(sources)!=len(obs['proprio']) or any(s not in ('stairs','setup','blind') for s in sources):
+            raise ValueError('invalid explicit teacher source')
+        result=torch.empty(len(sources),12,device=obs['proprio'].device)
+        for name in ('stairs','setup','blind'):
+            ids=torch.tensor([i for i,s in enumerate(sources) if s==name],device=result.device,dtype=torch.long)
+            if len(ids):result[ids]=getattr(self,name)({k:v[ids] for k,v in obs.items()})
+        return result

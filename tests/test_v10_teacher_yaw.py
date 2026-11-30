@@ -68,7 +68,7 @@ def test_raw_eth_path_is_replaced_only_by_private_command_and_student_aliases_st
 
 
 def test_real_eth_weights_agree_on_hand_checked_command_and_zero_correction_identity():
- state=torch.load('/home/xxs/dog/eth_a2_locomotion_controller/models/model_2000.pt',map_location='cpu',weights_only=False)['actor_state_dict']
+ state=torch.load(module.BLIND_PATH,map_location='cpu',weights_only=False)['actor_state_dict']
  net=mlp([45,512,256,128,12]);norm=FrozenETHNormalizer()
  net.load_state_dict({k[4:]:v for k,v in state.items() if k.startswith('mlp.')})
  norm.load_state_dict({k[15:]:v for k,v in state.items() if k.startswith('obs_normalizer.')})
@@ -90,7 +90,7 @@ def test_mixed_routing_stairs_original_input_and_blind_hidden_metadata_invarianc
  actual=teacher.label(o,mask)
  assert torch.equal(actual[[0,2]],stairs(o)[[0,2]])
  private=o['proprio'].clone();private[:,6:9]=torch.tensor([.6,0.,-.15])
- assert torch.equal(actual[[1,3]],teacher.blind.mlp(teacher.blind.normalizer(private))[[1,3]])
+ assert torch.equal(actual[[1,3]],teacher.blind.mlp(teacher.blind.normalizer(private[[1,3]])))
  # Hidden labels cannot alter the adapter; F/P/posttop share one observable-only path.
  first=dict(o,task='F_WALK',phase='WALK',teacher_id='arbitrary-a')
  second=dict(o,task='P_STOP',phase='POST_WALK',teacher_id='arbitrary-b')

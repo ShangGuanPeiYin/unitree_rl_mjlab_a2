@@ -17,8 +17,11 @@ from .replay import TaskReservoir,concat_batches,snapshot
 from .dagger import DAggerLearner
 from .ppo import PPOLearner,gae
 
-def frozen_teachers(device):
+def frozen_teachers(device,setup_certificate=None):
     # Always the SDS-identified immutable source, never a resumed student.
+    if setup_certificate:
+        from .teachers import TransitionTeachers
+        return TransitionTeachers(V10ActorCritic.from_stairs(device=device),setup_certificate,device)
     return DualTeacher(V10ActorCritic.from_stairs(device=device)).to(device)
 
 def seed_all(seed=42):
@@ -96,11 +99,15 @@ def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budge
     key='PPO' if phase.startswith('P') else phase
     attempt=uuid.uuid4().hex
     sample_counts={role:0 for role in spec.ROLES};label_counts={role:0 for role in spec.ROLES}
-    source_counts={role:{'blind':0,'stairs':0} for role in spec.ROLES}
+    sources=('blind','stairs','setup') if hasattr(teachers,'label_sources') else ('blind','stairs')
+    source_counts={role:{s:0 for s in sources} for role in spec.ROLES}
     for control in range(steps):
         obs=env.observe();meta=env.metadata()
         if is_dagger:
-            action=model(obs);label=teachers.label(obs,[t=='stairs' for t in meta['teacher']])
+            if 'setup' in meta['teacher'] and not hasattr(teachers,'label_sources'):
+                raise ValueError('setup source requires the certified transition teacher')
+            action=model(obs)
+            label=teachers.label_sources(obs,meta['teacher']) if hasattr(teachers,'label_sources') else teachers.label(obs,[t=='stairs' for t in meta['teacher']])
             if (not isinstance(label,torch.Tensor) or tuple(label.shape)!=(env.num_envs,12) or not torch.isfinite(label).all()):
                 raise ValueError('teacher labels must be finite Tensor[N,12]; engineering failure before physics')
             row=dict(obs=obs,actions=label,**meta)
@@ -145,7 +152,7 @@ def verify_acceptance(path,checkpoint,physical_sha):
     return c
 
 def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,device='cuda:0',ledger_path=None,controller_state=None,
-           trial_charged_cap=None,trial_id=None,trial_guard=None,formal_handoff=None,execution_profile=None):
+           trial_charged_cap=None,trial_id=None,trial_guard=None,formal_handoff=None,execution_profile=None,resource_monitor=None):
     trial=None
     if any(v is not None for v in (trial_charged_cap,trial_id,trial_guard)):
         from .trial_guard import TrialGuard
@@ -168,8 +175,14 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
     physical_session_id=uuid.uuid4().hex
     memory_trace=lambda row:append_json(output/'memory_stages.jsonl',row)
     trace_memory(memory_trace,'worker_start')
-    env=V10Env(num_envs=num_envs,course=course,seed=spec.SEED,device=device)
+    transition=dynamic['document'].get('transition') if dynamic else None
+    env=V10Env(num_envs=num_envs,course=course,seed=spec.SEED,device=device,**(dict(setup_enabled=True) if transition else {}))
     try:
+        def check_resources():
+            if resource_monitor is not None:
+                report=resource_monitor.summary();atomic_json(output/'resource_report.json',report)
+                if not report['passed']:raise RuntimeError('worker selected-GPU/host resource limit exceeded')
+        check_resources()
         physical=physical_contract(env);atomic_json(output/'physical_contract.json',physical)
         if handoff and physical['sha256']!=handoff['plan_document']['physical_sha256']:raise ValueError('formal handoff physics differs')
         if dynamic and physical['sha256']!=dynamic['document']['physical_sha256']:raise ValueError('execution physics differs')
@@ -205,7 +218,8 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
             if dynamic:atomic_json(dynamic['document']['recovery_registry_path'],manifest)
         if course.startswith('D'):
             if state and state['course'] not in ('D1','D2','D3'):raise ValueError('cannot resume DAgger from PPO')
-            model.set_phase(course);learner=DAggerLearner(model);teachers=frozen_teachers(device)
+            model.set_phase(course);learner=DAggerLearner(model)
+            teachers=frozen_teachers(device,transition['certificate']) if transition else frozen_teachers(device)
             if state:learner.optimizer.load_state_dict(state['learner']['optimizer'])
         else:
             if not state:raise ValueError('PPO requires accepted DAgger checkpoint')
@@ -247,6 +261,7 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
             # Durable zero-update entry permits explicit crash recovery without a quota reset.
             save_worker(output/'trial_initial.pt',model,learner,reservoir,env,ledger,rounds,physical['sha256'],keep,extra,memory_trace)
         while (retained_round<stop_round and charged+nstep<=cap if dynamic else trial.can_collect(charged) if trial else consumed<stop_round*nstep and charged+nstep<=cap):
+            check_resources()
             if dynamic and memory_observation('dynamic_guard')['host_available_bytes']<4*1024**3:raise RuntimeError('dynamic training MemAvailable below 4GiB')
             trace_memory(memory_trace,'sampling_begin')
             rollout,metrics=collect_rollout(env,model,teachers,phase=course,ledger=ledger,budget_limit=cap)
@@ -254,6 +269,7 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
             if dynamic and memory_observation('dynamic_guard')['host_available_bytes']<4*1024**3:raise RuntimeError('dynamic training MemAvailable below 4GiB')
             update=(learner.update(rollout,reservoir,num_envs) if course.startswith('D') else learner.update(rollout,keep,reservoir,course))
             trace_memory(memory_trace,'update_complete')
+            check_resources()
             if trial:
                 trial.retained+=1
                 extra=dict(extra,trial=trial.checkpoint_state())
@@ -297,6 +313,7 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
         if trial:
             result.update(trial.status(),stop_reason=trial.stop_reason,round=trial.retained,confirmed_sample_round=consumed//nstep,updated_samples=trial.retained*nstep,
                 historical_updated_samples=ledger.report()['updated'].get('learning:'+budget_key,0))
+        check_resources()
         atomic_json(output/'worker_result.json',result);return result
     finally:env.close()
 

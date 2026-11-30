@@ -96,6 +96,22 @@ def compare_results(candidate,reference,final=False):
     from .evaluation import grade_group
     for key in ('sds_sha256','suite_sha256','physical_sha256'):
         if candidate.get(key)!=reference.get(key):raise StopTraining('evaluation_identity_mismatch:'+key)
+    if reference.get('reuse_only'):
+        from .setup_policy import PROTOCOL
+        from .evaluation import grade_absolute_group
+        if reference.get('protocol')!=PROTOCOL or reference.get('missing_reference_policy')!='absolute_gates_only':
+            raise StopTraining('teacher reuse protocol mismatch')
+        groups={}
+        for key,rows in candidate['groups'].items():
+            if key in reference['groups']:
+                grade=grade_group(rows,reference['groups'][key],final=final)
+                grade.update(reference_status='reused_exact_cases',relative_comparison_performed=True)
+            else:grade=grade_absolute_group(rows,final=final)
+            groups[key]=grade
+        if any('invalid_denominator' in g['reasons'] for g in groups.values()):raise StopTraining('invalid_evaluation_denominator')
+        return dict(passed=bool(groups) and all(g['passed'] for g in groups.values()),groups=groups,
+                    candidate_model_sha256=candidate['model_sha256'],reference_model_sha256=reference['model_sha256'],
+                    teacher_resampling=False)
     if set(candidate['groups'])!=set(reference['groups']):raise StopTraining('evaluation_group_mismatch')
     groups={key:grade_group(candidate['groups'][key],reference['groups'][key],final=final) for key in candidate['groups']}
     if any('invalid_denominator' in row['reasons'] for row in groups.values()):raise StopTraining('invalid_evaluation_denominator')

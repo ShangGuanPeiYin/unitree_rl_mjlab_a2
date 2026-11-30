@@ -47,7 +47,9 @@ def _endpoint_reasons(case,trace):
     task=case['task'];mode=case['stop_mode'];speed=case['speed'];reasons=[]
     stopping=task in ('F_STOP','P_STOP') or task=='S_ROUTE' and mode in ('instant','ramp_2s')
     expected=['STAND'] if task=='F_STAND' else ['CLIMB'] if task=='S_ROUTE' else ['WALK']
-    if task=='S_ROUTE' and mode!='top':expected.append('POST_WALK')
+    if task=='S_ROUTE' and mode!='top':
+        if case.get('transition_protocol'):expected.append('SETUP')
+        expected.append('POST_WALK')
     if stopping:expected+= (['DECEL'] if mode=='ramp_2s' else [])+['HOLD','RESTART']
     if [part[0]['phase'] for part in segments]!=expected:reasons.append('phase_order')
     previous_x=case.get('spawn_x',None)
@@ -69,7 +71,7 @@ def _endpoint_reasons(case,trace):
         elif stopping and task in ('P_STOP','S_ROUTE') and (phase in ('POST_WALK','RESTART') or task=='P_STOP' and phase=='WALK'):distance=5.
         if distance is not None and (previous_x is None or part[-1]['position'][0]-previous_x<distance-1e-6):reasons.append('missing_net_distance')
         if phase=='CLIMB' and not part[-1].get('top_event',False):reasons.append('missing_top_endpoint')
-        previous_x=part[-1]['position'][0]
+        if phase!='SETUP':previous_x=part[-1]['position'][0]
     return reasons
 
 
@@ -83,7 +85,7 @@ def grade_case(case,trace,*,completed):
     # Continuous pitch quality protection applies only to planar portions.
     bad=0
     for r in trace:
-        planar=r.get('planar',r['phase'] not in ('CLIMB',))
+        planar=r.get('planar',r['phase'] not in ('CLIMB','SETUP'))
         bad=bad+1 if planar and abs(r['pitch_deg'])>15 else 0
         if bad>=10: reasons.append('continuous_pitch_violation');break
     task=case['task']
@@ -95,14 +97,26 @@ def grade_case(case,trace,*,completed):
         grouped[len(grouped)-1].append(r)
     walk_index=0; stand_index=0
     top_index=next((i for i,r in enumerate(trace) if r.get('top_event')),None)
+    handoff_index=next((i for i,r in enumerate(trace) if r.get('handoff_event')),None)
+    if case.get('transition_protocol'):
+        from .setup_policy import PROTOCOL
+        if case['transition_protocol']!=PROTOCOL:raise ValueError('unknown transition grading protocol')
+        setup_rows=[r for r in trace if r['phase']=='SETUP']
+        if (not 5<=len(setup_rows)<=50 or handoff_index is None
+            or sum(bool(r.get('handoff_event')) for r in trace)!=1
+            or not setup_rows[-1].get('handoff_event') or not all(r.get('setup_ready',False) for r in setup_rows[-5:])):
+            reasons.append('setup_handoff_failed')
     for segment in grouped.values():
         phase=segment[0]['phase']
         if phase in ('WALK','POST_WALK','RESTART'):
             rows=segment[100:] # exclude first two seconds except stair first platform segment
             if task=='S_ROUTE' and phase=='POST_WALK' and top_index is not None:
-                top_x=trace[top_index]['position'][0]
-                # Include transition causing top as the first physical state.
-                segment=[trace[top_index]]+segment
+                origin=handoff_index if case.get('transition_protocol') else top_index
+                if origin is None:
+                    reasons.append('missing_handoff');origin=top_index
+                top_x=trace[origin]['position'][0]
+                # Setup is independently graded; blind quality starts at its actual handoff.
+                segment=[trace[origin]]+segment
                 crossing=next((i for i,r in enumerate(segment) if r['position'][0]-top_x>=1.),None)
                 if crossing is None:
                     reasons.append('missing_first_meter')
@@ -144,6 +158,23 @@ def grade_case(case,trace,*,completed):
     expected_windows += [f'stand_{i}' for i in range(required_stand)]
     return dict(expected_windows=expected_windows,case_sha256=case['case_sha256'],group_id=case['group_id'],passed=not reasons,
                 reasons=sorted(set(reasons)),windows=windows,steps=len(trace))
+
+
+def grade_absolute_group(candidate,*,final):
+    """Absolute gates with explicit missing-reference status; no synthetic teacher."""
+    n=100 if final else 20;minimum=95 if final else 18;reasons=[]
+    if len(candidate)!=n or len({r['case_sha256'] for r in candidate})!=n:reasons.append('invalid_denominator')
+    successes=sum(bool(r['passed']) for r in candidate)
+    if successes<minimum:reasons.append('absolute_success')
+    windows={k for r in candidate for k in r.get('expected_windows',[])}
+    coverage={k:sum(k in r['windows'] for r in candidate)/n for k in windows}
+    for k,v in coverage.items():
+        if v<(.95 if final else .9):reasons.append('absolute_window_coverage:'+k)
+    for row in candidate:
+        for metric in row['windows'].values():
+            if not all(math.isfinite(float(v)) for v in metric.values()):raise FloatingPointError('nonfinite evaluation metric')
+    return dict(passed=not reasons,reasons=reasons,successes=successes,denominator=n,
+                reference_status='unavailable',relative_comparison_performed=False,window_coverage=coverage)
 
 
 def grade_group(candidate,reference,*,final):
@@ -189,11 +220,12 @@ class EpisodeMetrics:
     Stores no tensors/computation graph. The public grade_case remains separately
     usable against externally recorded traces for independent verification.
     """
-    PHASES=('WALK','STAND','DECEL','HOLD','RESTART','CLIMB','POST_WALK')
+    PHASES=('WALK','STAND','DECEL','HOLD','RESTART','CLIMB','POST_WALK','SETUP')
 
     def __init__(self,case):
         self.case=dict(case)
-        self.rows=np.empty((int(case['max_steps'])+2,20),dtype=np.float64)
+        self.transition=bool(case.get('transition_protocol'))
+        self.rows=np.empty((int(case['max_steps'])+2,22 if self.transition else 20),dtype=np.float64)
         self.count=0
 
     def update(self,frame):
@@ -201,13 +233,15 @@ class EpisodeMetrics:
             raise RuntimeError('quality trace exceeded frozen case bound')
         _validate_row(frame)
         phase=frame['phase']
-        self.rows[self.count]=[
+        row=[
             self.PHASES.index(phase),float(frame['command']),
             *list(frame['position'])[:2],*list(frame['v_body'])[:2],*list(frame['v_world'])[:2],
             float(frame['roll_deg']),float(frame['pitch_deg']),float(frame['clearance']),
             *[bool(x) for x in frame['safe_support']],bool(frame['stable']),
             bool(frame.get('top_event',False)),bool(frame.get('failure',False)),
-            bool(frame.get('timeout',False)),bool(frame.get('planar',phase!='CLIMB'))]
+            bool(frame.get('timeout',False)),bool(frame.get('planar',phase not in ('CLIMB','SETUP')))]
+        if self.transition:row += [bool(frame.get('handoff_event')),bool(frame.get('setup_ready'))]
+        self.rows[self.count]=row
         self.count+=1
 
     def finish(self,*,completed=True):
@@ -217,4 +251,6 @@ class EpisodeMetrics:
                               v_body=row[4:6],v_world=row[6:8],roll_deg=row[8],pitch_deg=row[9],
                               clearance=row[10],safe_support=row[11:15].astype(bool),stable=bool(row[15]),
                               top_event=bool(row[16]),failure=bool(row[17]),timeout=bool(row[18]),planar=bool(row[19])))
+        if self.transition:
+            for frame,row in zip(trace,self.rows[:self.count]):frame.update(handoff_event=bool(row[20]),setup_ready=bool(row[21]))
         return grade_case(self.case,trace,completed=completed)

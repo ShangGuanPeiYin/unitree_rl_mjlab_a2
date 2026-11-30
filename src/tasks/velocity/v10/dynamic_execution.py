@@ -120,6 +120,9 @@ def build_execution_profile(path,*,num_envs,origin_checkpoint=ORIGINAL_CP,learni
 
 def validate_execution_profile(path,*,ledger_path=None,num_envs=None,physical_sha256=None):
     path=Path(path).resolve();d=read_json(path);n=_n(d.get('num_envs'))
+    if d.get('transition'):
+        from .setup_execution import validate_extension
+        validate_extension(d)
     if (d.get('schema')!=SCHEMA or d.get('code_sha256')!=code_fingerprint() or d.get('sds_sha256')!=spec.SDS_SHA256
         or d.get('recipe')!=spec.RECIPE or d.get('scenario_encodings')!=list(spec.SCENARIO_ENCODINGS)
         or d.get('rulings_sha256')!=file_sha(RULINGS) or d.get('rollout')!=48 or d.get('seed')!=42

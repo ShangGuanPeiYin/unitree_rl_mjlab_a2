@@ -30,6 +30,7 @@ class BatchAccounting:
 
 def _frame_rows(frame,n):
     fields=('command','position','v_body','v_world','roll_deg','pitch_deg','clearance','safe_support','stable','top_event','failure','timeout')
+    fields=fields+tuple(k for k in ('handoff_event','setup_ready') if k in frame)
     values={k:frame[k].detach().cpu().numpy() for k in fields}
     return [dict({k:values[k][i] for k in fields},phase=frame['phase'][i]) for i in range(n)]
 
@@ -47,12 +48,17 @@ def validate_trace_mode(manifest,reference,suite_name,replicas,stop_on_failed_gr
     return True
 
 
-def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledger_path,eval_limit,device='cuda:0',stop_on_failed_group=False,diagnostic_manifest=None):
+def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledger_path,eval_limit,device='cuda:0',stop_on_failed_group=False,diagnostic_manifest=None,setup_certificate=None):
     """One bounded suite. Teachers use their task routing; candidates use only the student."""
     from .env import V10Env
     from .model import V10ActorCritic
     from .teachers import DualTeacher,teacher_identity
     from .runtime import physical_contract
+    setup_sha=None
+    if setup_certificate:
+        from .setup_policy import validate_certificate
+        validate_certificate(setup_certificate);setup_sha=sha256(setup_certificate)
+        if reference=='teachers':raise ValueError('original teacher sampling disabled in transition protocol')
     diagnostic=validate_trace_mode(diagnostic_manifest,reference,suite_name,replicas,stop_on_failed_group)
     if not diagnostic and stop_on_failed_group and (reference!='teachers' or suite_name not in ('A','B') or replicas!=20):
         raise ValueError('early stopping only applies to teacher admission A/B')
@@ -88,7 +94,7 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
         env=metrics=traces=obs=info=rows=action=trace_action=done=None
         memory_stage('before_environment',offset)
         try:
-            env=V10Env(num_envs=len(batch),course=course,seed=spec.SEED,device=device,cases=batch,auto_reset=False)
+            env=V10Env(num_envs=len(batch),course=course,seed=spec.SEED,device=device,cases=batch,auto_reset=False,**(dict(setup_enabled=True) if setup_certificate else {}))
             memory_stage('environment_ready',offset)
             contract=physical_contract(env)
             if physical_sha is None:
@@ -96,7 +102,7 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
             if physical_sha!=contract['sha256']:raise RuntimeError('physics changed within suite')
             if state is not None:
                 checkpoint_validate(state,num_envs=state['num_envs'],physical_sha256=physical_sha)
-            key=cases.digest(dict(model=model_sha,cases=cases.digest(batch),protocol=spec.SDS_SHA256,code=code_sha,rulings=rulings_sha,physics=physical_sha))
+            key=cases.digest(dict(model=model_sha,cases=cases.digest(batch),protocol=spec.SDS_SHA256,code=code_sha,rulings=rulings_sha,physics=physical_sha,setup=setup_sha))
             cache=out.parent/'cache'/f'{key}.json'
             if not diagnostic and cache.exists():
                 cached=json.loads(cache.read_text())
@@ -108,7 +114,7 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
                     if stop_on_failed_group and teacher_group_failed(cached['results']):
                         aborted=True;break
                     continue
-            metrics=[EpisodeMetrics(c) for c in batch];first={};traces=TraceBatchV2(len(batch),[c['max_steps'] for c in batch])
+            metrics=[EpisodeMetrics(c) for c in (env.current_cases if setup_certificate else batch)];first={};traces=TraceBatchV2(len(batch),[c['max_steps'] for c in batch])
             obs=env.observe()
             while account.active:
                 active=set(account.active)
@@ -158,7 +164,7 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
                 release_host_memory()
                 memory_stage('after_collection',offset)
     result=dict(sds_sha256=spec.SDS_SHA256,code_sha256=code_sha,rulings_sha256=rulings_sha,suite_sha256=suite_sha,model_sha256=model_sha,
-                physical_sha256=physical_sha,course=course,suite=suite_name,replicas=replicas,reference=reference,
+                setup_certificate_sha256=setup_sha,physical_sha256=physical_sha,course=course,suite=suite_name,replicas=replicas,reference=reference,
                 results=results,groups=group_results,aborted_for_teacher_failure=aborted,complete=not aborted,diagnostic_only=diagnostic,
                 tested_case_count=len(results),planned_case_count=len(manifest),physical_samples=executed,effective_samples=effective,padding_samples=padding,
                 ledger_before=before,ledger_after=ledger.report(),elapsed_seconds=time.monotonic()-start,_new_caches=new_caches)
@@ -181,6 +187,7 @@ def main():
     p.add_argument('--suite',choices=('A','B','DAGGER_FINAL','PPO_FINAL'),required=True)
     p.add_argument('--replicas',type=int,choices=(20,100),required=True)
     p.add_argument('--model-path',default=None)
+    p.add_argument('--setup-certificate',default=None)
     p.add_argument('--stop-on-failed-group',action='store_true')
     p.add_argument('--reference',choices=('candidate','teachers','dagger'),required=True)
     p.add_argument('--output-dir',required=True);p.add_argument('--ledger',required=True)
@@ -192,7 +199,7 @@ def main():
         with ResourceMonitor(a.device) as monitor:
             torch.cuda.reset_peak_memory_stats()
             result=run_suite(course=a.course,suite_name=a.suite,replicas=a.replicas,model_path=a.model_path,reference=a.reference,
-                      output_dir=a.output_dir,ledger_path=a.ledger,eval_limit=a.eval_limit,device=a.device,stop_on_failed_group=a.stop_on_failed_group)
+                      output_dir=a.output_dir,ledger_path=a.ledger,eval_limit=a.eval_limit,device=a.device,stop_on_failed_group=a.stop_on_failed_group,setup_certificate=a.setup_certificate)
             torch.cuda.synchronize()
         summary=monitor.summary()
         report=Path(a.output_dir).resolve()/'resource_report.json'

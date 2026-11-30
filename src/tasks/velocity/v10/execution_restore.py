@@ -20,6 +20,8 @@ def provenance(profile):
 
 
 def authorize_checkpoint(state,path,profile,*,num_envs,physical_sha256):
+    if profile['document'].get('transition'):
+        validate_admission(profile,state.get('extra',{}).get('controller_state',{}))
     if (num_envs!=profile['num_envs'] or physical_sha256!=profile['document']['physical_sha256'] or state.get('schema')!=SCHEMA
         or state.get('sds_sha256')!=spec.SDS_SHA256 or state.get('recipe')!=spec.RECIPE or state.get('teachers')!=teacher_identity()
         or state.get('physical_sha256')!=physical_sha256):raise ValueError('execution migration checkpoint identity differs')
@@ -39,6 +41,18 @@ def bind_profile(state,profile):
 
 
 def validate_admission(profile,snapshot):
+    if profile['document'].get('transition'):
+        from .setup_execution import validate_extension,checked
+        from .setup_policy import validate_certificate
+        validate_extension(profile['document'])
+        if (snapshot.get('teacher_reuse_authorized') is not True or snapshot.get('execution_profile_sha256')!=profile['sha256']
+            or not snapshot.get('worker_operation_id') or snapshot.get('teacher_reuse_evidence')!=profile['document']['transition']['evidence']):
+            raise ValueError('transition worker requires matching reuse authorization')
+        cert=checked(snapshot['setup_certificate'])
+        if str(cert)!=profile['document']['transition']['certificate']:raise ValueError('setup certificate path changed')
+        result=validate_certificate(cert)
+        if snapshot.get('setup_checkpoint')!=result['checkpoint']:raise ValueError('setup weights changed')
+        return
     if (snapshot.get('teacher_admitted') is not True or snapshot.get('execution_profile_sha256')!=profile['sha256']
         or not isinstance(snapshot.get('worker_operation_id'),str) or not snapshot['worker_operation_id']):
         raise ValueError('dynamic execution requires matching admitted controller operation')

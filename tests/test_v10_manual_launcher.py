@@ -8,9 +8,9 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def launcher(monkeypatch):
     calls=[]
-    fake=types.ModuleType('src.tasks.velocity.v10.dynamic_execution')
+    fake=types.ModuleType('src.tasks.velocity.v10.setup_execution')
     def run(**kwargs):calls.append(kwargs);return {'passed':True,'executed':False}
-    fake.run_dynamic_execution=run
+    fake.run_setup_execution=run
     monkeypatch.setitem(sys.modules,fake.__name__,fake)
     spec=importlib.util.spec_from_file_location('manual_launcher',ROOT/'scripts/run_a2_v10_formal.py')
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
@@ -19,15 +19,13 @@ def launcher(monkeypatch):
 def test_check_is_explicit_no_training(monkeypatch):
     module,calls=launcher(monkeypatch)
     assert module.main(['--mode','check','--num-envs','2048'])==0
-    assert calls[0]['check_only'] is True and calls[0]['num_envs']==2048
+    assert calls[0]['mode']=='check' and calls[0]['num_envs']==2048
 
 def test_all_passes_configurable_env_count_and_fresh_root(monkeypatch):
     module,calls=launcher(monkeypatch)
     assert module.main(['--mode','all','--num-envs','2048'])==0
     assert calls[0]['run_dir']==ROOT/'logs/a2_v10/server_fresh'
-    assert calls[0]['profile_path'].name=='execution_profile_N2048.json'
-    assert calls[0]['teachers_only'] is False
-    assert calls[0]['fresh'] is True
+    assert calls[0]['mode']=='all'
 
 def test_too_small_env_count_rejected(monkeypatch):
     module,calls=launcher(monkeypatch)
@@ -36,18 +34,22 @@ def test_too_small_env_count_rejected(monkeypatch):
 
 
 @pytest.mark.parametrize('mode', ['check', 'all', 'teachers'])
-def test_explicit_teacher_reevaluation_is_forwarded(monkeypatch,mode):
+def test_explicit_teacher_reevaluation_is_rejected(monkeypatch,mode):
     module,calls=launcher(monkeypatch)
-    assert module.main(['--mode',mode,'--reevaluate-teachers','--num-envs','8096'])==0
-    assert calls[0]['reevaluate_teachers'] is True
-    assert calls[0]['check_only'] is (mode=='check')
-    assert calls[0]['teachers_only'] is (mode=='teachers')
+    with pytest.raises(SystemExit):module.main(['--mode',mode,'--reevaluate-teachers','--num-envs','8096'])
+    assert not calls
 
 
 def test_resume_reason_does_not_request_reevaluation(monkeypatch):
     module,calls=launcher(monkeypatch)
     module.main(['--resume-reason','retry after failure'])
-    assert calls[0]['reevaluate_teachers'] is False
+    assert calls[0]['mode']=='all' and calls[0]['num_envs']==8096
+
+
+def test_setup_entry_stops_before_student(monkeypatch):
+    module,calls=launcher(monkeypatch)
+    module.main(['--mode','setup'])
+    assert calls[0]['mode']=='setup' and calls[0]['num_envs']==8096
 
 
 def test_live_log_starts_at_zero_after_reevaluation_recreates_path(tmp_path):

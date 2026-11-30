@@ -48,7 +48,12 @@ def main():
         with gpu_execution_lock():result=smoke(**args)
     elif command=='worker':
         from src.tasks.velocity.v10.runtime import worker
-        with gpu_execution_lock():result=worker(**args)
+        from src.tasks.velocity.v10.resources import ResourceMonitor
+        from src.tasks.velocity.v10.checkpoint import atomic_json
+        with gpu_execution_lock():
+            with ResourceMonitor(args['device']) as monitor:
+                try:result=worker(**args,resource_monitor=monitor)
+                finally:atomic_json(Path(args['output_dir'])/'resource_report.json',monitor.summary())
     elif command=='probe':
         from src.tasks.velocity.v10.resources import run_probes
         result=run_probes(**args)

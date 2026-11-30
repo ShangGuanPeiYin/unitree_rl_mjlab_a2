@@ -3,8 +3,8 @@ import math
 from . import cases
 ROLES=('F_WALK','F_STAND','F_STOP','P_WALK','P_STOP','S_ROUTE')
 WEIGHTS=(.20,.10,.15,.15,.10,.30)
-PHASES=('WALK','STAND','CLIMB','POST_WALK','DECEL','HOLD','RESTART')
-CRUISE=('WALK','CLIMB','POST_WALK','RESTART')
+PHASES=('WALK','STAND','CLIMB','POST_WALK','DECEL','HOLD','RESTART','SETUP')
+CRUISE=('WALK','CLIMB','POST_WALK','RESTART','SETUP')
 
 def allocate_roles(n):
     raw=[n*w for w in WEIGHTS];base=[math.floor(x) for x in raw]
@@ -15,7 +15,7 @@ def combinations(role,course):
     return [dict(x) for x in cases.groups('D3' if course in ('P0','P1') else course) if x['task']==role]
 
 class TaskState:
-    def __init__(self,row,course,x):
+    def __init__(self,row,course,x,setup_enabled=False,setup_tail_only=False):
         self.row=dict(row);self.task=row['task'];self.course=course
         self.speed=float(row.get('speed',0));self.mode=row.get('stop_mode',row.get('route','none'))
         self.N=int(row.get('stairs',row.get('N',0)))
@@ -25,6 +25,8 @@ class TaskState:
         self.g_level=0. if self.task=='S_ROUTE' else 1.
         self.step=0;self.phase_steps=0;self.start_x=x;self.segment_x=x;self.top_x=None
         self.top_count=0;self.top_latched=False;self.done=False
+        self.setup_enabled=setup_enabled and course not in ('D1','D2') and self.mode!='top'
+        self.setup_tail_only=setup_tail_only;self.ready_count=0;self.handoff_x=None
         self.max_steps=int(row.get('max_steps',self._max_steps()))
     def _max_steps(self):
         row=dict(self.row)
@@ -35,24 +37,34 @@ class TaskState:
         self.command=0. if phase in ('HOLD','STAND') else self.speed
     def _stop(self,x):
         self._enter('DECEL' if self.mode in ('ramp','ramp_2s') else 'HOLD',x)
-    def advance(self,x,top_condition,failure,platform_projection=True,approach_level=False):
+    def advance(self,x,top_condition,failure,platform_projection=True,approach_level=False,setup_ready=False):
         if self.done:raise RuntimeError('task must reset after terminal')
         self.step+=1;self.phase_steps+=1
-        top=False;finished=False;timeout=False
+        top=False;finished=False;timeout=False;handoff=False
         if self.task=='S_ROUTE':
             if self.top_latched:
-                self.g_level=min(1.,self.g_level+1/25) if platform_projection else 0.
+                self.g_level=1. if self.phase=='SETUP' else min(1.,self.g_level+1/25) if platform_projection else 0.
             else:
                 self.g_level=1. if approach_level else 0.
                 self.top_count=self.top_count+1 if top_condition else 0
                 if self.top_count>=2 and not failure:
                     self.top_latched=True;self.teacher='blind';self.top_x=x;self.g_level=0.;top=True
                     if self.course in ('D1','D2') or self.mode=='top':finished=True
+                    elif self.setup_enabled:
+                        self.teacher='setup';self.g_level=1.;self._enter('SETUP',x)
                     else:self._enter('POST_WALK',x)
                 if x>.2*self.N+1 and not self.top_latched:failure=True
         if not top and not failure:
             p=self.phase
-            if self.task in ('F_WALK','F_STAND'):
+            if p=='SETUP':
+                self.ready_count=self.ready_count+1 if setup_ready else 0
+                if self.ready_count>=5:
+                    self.teacher='blind';self.handoff_x=x;handoff=True
+                    # Original route distance and stopping position remain relative to top.
+                    self._enter('POST_WALK',self.top_x)
+                elif self.phase_steps>=50:timeout=True
+            elif self.setup_tail_only and p=='POST_WALK':finished=self.phase_steps>=100
+            elif self.task in ('F_WALK','F_STAND'):
                 finished=self.step>=1000
             elif p=='WALK' and self.task=='F_STOP' and self.phase_steps>=400:self._stop(x)
             elif p in ('WALK','POST_WALK') and self.task in ('P_WALK','P_STOP','S_ROUTE'):
@@ -75,5 +87,5 @@ class TaskState:
         failure=bool(failure or timeout)
         if failure:top=False;finished=False
         self.done=failure or finished
-        return dict(top=top,finished=finished,failure=failure,timeout=timeout,done=self.done)
+        return dict(top=top,handoff=handoff,finished=finished,failure=failure,timeout=timeout,done=self.done)
     def state_dict(self):return dict(self.__dict__)

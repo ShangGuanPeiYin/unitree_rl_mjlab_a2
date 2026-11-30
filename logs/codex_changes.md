@@ -5540,3 +5540,14 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 用户授权：main 使用 GPU0、新分支使用 GPU1，仅检查各自实际运行卡，主机内存继续整机检查。
 - 修改：新增 v10/gpu_resources.py，通过 torch CUDA 设备 UUID 对照 nvidia-smi，正确处理 CUDA_VISIBLE_DEVICES 的逻辑编号；显存遥测错误拒绝通过。main 的评估、诊断与资源准入按进程实际 CUDA UUID 采样；记录物理编号、UUID、失败项。总显存7680MiB、本进程7168MiB、全机可用内存4GiB门槛保持。
 - 验证：main 相关CPU回归25 passed、1 skipped；覆盖另一张卡高占用、同PID跨卡、目标UUID错误、遥测未知和各项资源门槛；修正原冻结教师测试错误地以S2学生初始化权重作S1教师基准。真实 nvidia-smi 读取 GPU0 286MiB、GPU1 13424MiB；未启动GPU仿真/资源试跑。S1共享解析回归另行执行。
+
+## 2026-11-30 main 接入独立 setup 过渡策略及教师证据复用
+- 用户批准：保留原S1/ETH教师，楼梯→setup→盲走；直接GPU0/8096正式运行，不小规模试训或资源探针；setup采样、优化、A/B验收合计两小时，恢复不重置；所有原教师重评停止。版本化授权见doc/sds/reviews/v10_setup_user_override_20261130.md。
+- 实现：新增setup_policy/setup_training/setup_budget/setup_execution；残差actor273→256→128→12、零末层、ETH+tanh残差，critic309→256→128→1，仅新参数PPO更新，lr3e-5、gamma.99、lambda.95、clip.2、5epochs/4minibatches/microbatch256、std.05限制[.02,.15]。真实楼梯前缀连续采样、登顶不重置；独立TRAIN随机序列，宽.8/1.2/4、10/20/40级、速度.3/.5/.6。只保存/更新完成的setup动作，爬楼/ETH尾段/padding按实际全量计费，2秒真实ETH折扣尾段回报归入最后setup动作，不使用旧critic值。
+- 状态与评分：SETUP最多50帧，速度/姿态/角速度/脚部位置和≥2足平台支撑连续5帧达标才单向切换，失败不强制handoff。setup立即g_level=1；连续奖励及失败惩罚、残差平方惩罚.01×dt。D1/D2登顶结束不变；D3/PPO连续路线接入setup。原20列轨迹保持，setup使用22列/v3附加handoff与ready；盲走首米从实际交接点起计分，原总路程/停止位置/后段阈值不变。
+- 准入：每5次更新执行A，81组×20/逐组≥18；A通过后固定同一checkpoint执行B，B失败/打开后中断禁止继续调参或自动重测。证书绑定源代码、物理、原教师、checkpoint和完整A/B分母；学生最终仍每组100、≥95，PPO保留对已接纳DAgger学生的相对保持检查。
+- 恢复：保存新网络、Adam、RNG、环境随机游标、累计时间/实际成本；明确env.state_dict不是物理快照，恢复重新连续爬楼。持久化时钟包括采样、优化及验收，异常未关闭的活动时间保守计费，达到7200秒保存停止，绝不重置。禁止通过切N重置setup预算，拒绝源身份/权重校验改变。
+- 主流程：formal默认8096，增加--mode setup；--mode all复用证据→setup训练/恢复→A/B通过→DAgger/PPO。--mode teachers仅读历史证据，--reevaluate-teachers明确拒绝。学习前旧profile/控制器/失败结果完整移入transition_migrations，原学习/评估台账原地保留。旧339d5526来源仅批准读取同教师同物理同案例的兼容行为组，D3楼梯旧评分不兼容不复用，缺失参考明确unavailable并保留绝对门槛；不设置旧六套teacher_admitted为true，不继承旧资源结论。学生worker与评估绑定setup证书，三源label路由与来源计数显式记录stairs/setup/blind。
+- 资源：正式setup和学生worker均检查实际选卡显存及共享主机内存，不新增probe或N自动回退；资源限额保持7680MiB整卡/7168MiB本进程/4GiB可用主存。新协议和命令写入docs/server_training.md，未上传权重/视频/运行产物。
+- 验证：17个相关CPU测试文件合计200 passed、1 skipped（需实际CUDA物理测试的既有项），覆盖新策略/冻结权重、真实命令适配、5帧稳定条件、超时/物理失败、原距离与新首米、尾段回报/学习掩码、微批PPO、时间恢复、历史归档/费用/缺失参考、B失败后不可重调及原有课程/调度/恢复。首轮发现旧教师测试硬编码另一台机器权重路径及跨batch大小浮点逐位比较，已改用spec路径和同批量输入，仍保留严格张量等值断言。Python编译、git diff --check、shell语法检查通过。
+- 实际只读检查：--mode check --num-envs 8096返回passed=true/executed=false、teacher_sampling=disabled、7200秒累计限额。沙箱无法访问CUDA，按权限流程在沙箱外只读确认cuda:0映射物理GPU0 UUID GPU-ed686d22-3aaa-f007-b72e-4ba103336d04；nvidia-smi显示GPU0约286MiB、GPU1约13.1GiB。到本条记录时未运行任何GPU仿真、试训或原教师重评；正式启动与实测结果另记。
