@@ -11,6 +11,7 @@ import pytest
 from src.tasks.velocity.multiskill import cases
 from src.tasks.velocity.multiskill.evaluation import (
     EpisodeMetrics,grade_case,summarize_group,support_bands,wilson_interval,run_evaluation,
+    load_policy,
 )
 
 
@@ -255,4 +256,47 @@ def test_worker_recovery_never_resamples_a_recorded_failure(tmp_path):
     result=run_evaluation(None,output,**args)
     assert attempts==[[c['case_sha256'] for c in manifest],[manifest[1]['case_sha256']]]
     assert result['denominator']==2 and result['successes']==1 and not result['passed']
-    assert result['accounting']==dict(charged_samples=1040,executed_samples=1038,uncertain_samples=2)
+    assert {k:result['accounting'][k] for k in ('charged_samples','executed_samples','uncertain_samples')}==dict(
+        charged_samples=1040,executed_samples=1038,uncertain_samples=2)
+
+
+def test_r4_evaluation_configures_the_frozen_perception_pair_before_observation(tmp_path):
+    import torch
+    case=find_case('STAND',suite='dev')
+    pair=dict(arm='fpm',alpha=1.,version=7,fpm_hash='a'*64,contract='b'*64)
+    configured=[]
+    class Policy:
+        def perception_state(self):return pair
+        def __call__(self,obs):return torch.zeros(len(obs['proprio']),12)
+    class Env:
+        def __init__(self,*,perception,cases,num_envs,**kwargs):
+            assert perception=='fpm' and num_envs==1
+            self.configured=False
+        def configure_perception(self,state):
+            assert state==pair;self.configured=True;configured.append(state)
+        def observe(self):
+            assert self.configured
+            return dict(proprio=torch.zeros(1,45))
+        def step(self,action):
+            row=frame(failure=True)
+            return self.observe(),torch.zeros(1),torch.ones(1,dtype=torch.bool),dict(frame={k:[v] for k,v in row.items()})
+        def close(self):pass
+    result=run_evaluation(None,tmp_path/'paired',suite='dev',device='cpu',code_sha256='a'*64,
+        manifest=[case],policy=Policy(),policy_identity=pair,env_factory=Env)
+    assert configured==[pair] and result['denominator']==1
+    assert result['accounting']['charged_samples']==1
+
+
+def test_r4_checkpoint_loader_rejects_torn_pair_and_legacy_state(tmp_path):
+    import torch
+    from src.tasks.velocity.multiskill.model import MultiskillActorCritic
+    model=MultiskillActorCritic('fpm').eval()
+    state=dict(model=model.state_dict(),perception=model.checkpoint_metadata())
+    path=tmp_path/'paired.pt';torch.save(state,path)
+    loaded=load_policy(path)
+    assert loaded.checkpoint_metadata()==model.checkpoint_metadata()
+    state['perception']['alpha']=1.
+    torch.save(state,path)
+    with pytest.raises(ValueError,match='paired'):load_policy(path)
+    torch.save(dict(model=model.state_dict()),path)
+    with pytest.raises(ValueError,match='paired'):load_policy(path)

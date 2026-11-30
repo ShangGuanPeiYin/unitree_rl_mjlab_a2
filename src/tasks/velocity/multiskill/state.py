@@ -5,14 +5,54 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import random
 import tempfile
 
+import numpy as np
 import torch
 
 from src.tasks.velocity.v10.checkpoint import (
-    atomic_json, rng_state, sha256, verify_checkpoint_file,
+    atomic_json, sha256, verify_checkpoint_file,
 )
 from .spec import ROOT, RECIPE, SCHEMA, S1_PATH, S1_SHA256, ETH_PATH, ETH_SHA256
+
+
+def seed_selected(seed, device):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.random.default_generator.manual_seed(seed)
+    with torch.cuda.device(device):
+        torch.cuda.manual_seed(seed)
+
+
+def rng_state(device=None):
+    """A CPU-only snapshot must not initialize unrelated CUDA contexts."""
+    cuda_device, cuda_state = None, None
+    if torch.cuda.is_initialized():
+        selected = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
+        if selected.type != 'cuda' or selected.index is None:
+            raise ValueError('R4 RNG requires an explicit selected CUDA index')
+        cuda_device = selected.index
+        cuda_state = torch.cuda.get_rng_state(cuda_device)
+    return dict(schema='a2-r4-selected-rng-v1', python=random.getstate(), numpy=np.random.get_state(),
+                torch=torch.get_rng_state(), cuda_device=cuda_device, cuda_state=cuda_state)
+
+
+def restore_rng(state, device=None):
+    if state.get('schema') != 'a2-r4-selected-rng-v1':
+        raise ValueError('R4 selected-device RNG snapshot required')
+    selected = state.get('cuda_device')
+    if selected is not None:
+        expected = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
+        if expected.type != 'cuda' or expected.index != selected:
+            raise ValueError('saved RNG belongs to a different CUDA device')
+    elif state.get('cuda_state') is not None:
+        raise ValueError('CUDA RNG state is missing its device identity')
+    random.setstate(state['python'])
+    np.random.set_state(state['numpy'])
+    torch.set_rng_state(state['torch'])
+    if selected is not None:
+        torch.cuda.set_rng_state(state['cuda_state'], selected)
 
 
 def code_fingerprint(root=ROOT):
@@ -75,8 +115,11 @@ def save_checkpoint(output, *, model, learner, env, curriculum, identity, ledger
     destination = output / f'round_{completed:06d}_{serial:03d}.pt'
     state = dict(**identity, model=model.state_dict(), learner=learner.state_dict(),
         env=env.state_dict(), curriculum=curriculum.state_dict(), completed_rounds=completed,
-        rng=rng_state(), accounting=ledger.report(), qualification=qualification,
+        rng=rng_state(identity.get('config', {}).get('device')), accounting=ledger.report(), qualification=qualification,
         note=note, resume_mode='new_physical_episodes_preserve_sampler_and_cost')
+    if hasattr(model, 'checkpoint_metadata'):
+        state['perception'] = model.checkpoint_metadata()
+    state['supervision_resume'] = 'discard_pending_ring_and_shadow_recollect_new_episode'
     fd, temporary = tempfile.mkstemp(dir=output, prefix='.checkpoint_')
     try:
         with os.fdopen(fd, 'wb') as handle:

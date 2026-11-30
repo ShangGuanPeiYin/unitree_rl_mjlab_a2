@@ -1,4 +1,4 @@
-"""R3 immutable cases, independent geometry streams and bounded curricula.
+"""R4 immutable cases, independent geometry streams and bounded curricula.
 
 Case seeds identify initial state; terrain seeds independently identify actual
 collision geometry.  The original S1 upstairs cases are embedded verbatim.
@@ -12,7 +12,7 @@ import math
 import random
 from collections import Counter
 
-PROTOCOL = 'a2-multiskill-r3-cases-v1'
+PROTOCOL = 'a2-multiskill-r4-cases-v1'
 DT = .02
 WIDTHS = (.8, 1.2, 4.)
 FINAL_UP_WIDTHS = (.8, 1., 1.2, 1.6, 2.4, 3.2, 4.)
@@ -23,7 +23,8 @@ COMMANDS = ((.3,0.,0.),(.6,0.,0.),(-.15,0.,0.),(-.5,0.,0.),
             (.3,.2,.3),(.3,-.2,-.3),(-.3,.2,-.3),(-.3,-.2,.3))
 FREE_STOP_COMMANDS = ((.6,0.,0.),(-.5,0.,0.),(0.,.25,0.),(0.,0.,.5))
 STAGES = ('A','B','C')
-STREAMS = {'train': 1, 'dev': 2, 'final': 3, 'qualification': 4, 'diagnostic': 5}
+STREAMS = {'train': 1, 'dev': 2, 'final': 3, 'qualification': 4, 'diagnostic': 5,
+           'quick': 6, 'sentinel': 7, 'pressure_dev': 8, 'pressure_final': 9}
 
 
 def digest(value):
@@ -220,7 +221,7 @@ def case_from_group(group, index=0, *, suite='dev', seed=42):
                       t['N']*t['run']+1.+rng.uniform(-.05,.05) if task == 'DOWN' else
                       -12.+rng.uniform(-.05,.05) if task == 'CHAIN' else
                       1.+rng.uniform(-.05,.05) if t['kind']=='platform' else rng.uniform(-.1,.1))
-    if task == 'UP':
+    if task == 'UP' and 'legacy_group' in group:
         legacy = legacy_up_case(group, 'final' if suite=='final' else 'dev',index,seed)
         row.update(legacy_case=legacy,spawn_x=legacy['spawn_x'],
                    initial_joint_offsets=legacy['initial_joint_offsets'])
@@ -235,8 +236,13 @@ def case_from_group(group, index=0, *, suite='dev', seed=42):
         row['stop_mode'] = 'instant' if index % 2 == 0 else 'ramp_2s'
         row['stratum_id'] = row['stop_mode']
     row['max_steps'] = max_steps(row)
-    if task == 'UP':
+    if task == 'UP' and 'legacy_case' in row:
         row['max_steps'] = row['legacy_case']['max_steps']
+    if suite != 'train':
+        # Evaluation never derives corruption from a checkpoint's training
+        # round.  Pressure suites override these frozen, ideal defaults.
+        row['perception'] = dict(delay_control_steps=0,xy_drift=[0.,0.],z_drift=0.,
+                                 dropout=0.,map_seed=t['terrain_seed'])
     row['case_sha256'] = digest(row)
     return row
 

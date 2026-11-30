@@ -13,9 +13,10 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from src.tasks.velocity.rl.ideal_heightmap_actor_critic import CriticNormalizer
+from src.tasks.velocity.rl.ideal_heightmap_actor_critic import CriticNormalizer, map_encoder
 from src.tasks.velocity.v10.model import V10ActorCritic
 from . import spec
+from .fpm import FootPredictor, CONTRACT_SHA256, tensor_digest
 
 CALIBRATION_ROUNDS = 5
 CRITIC_WARMUP_ROUNDS = 50
@@ -139,27 +140,154 @@ class CalibratingCriticNormalizer(CriticNormalizer):
             raise ValueError('model moments disagree with saved calibration statistics')
 
 
-class MultiskillActorCritic(V10ActorCritic):
-    architecture_version = 'a2-multiskill-r3-native40x30'
+ARMS = ('full','heuristic','fpm')
 
+
+class LocalPerception(nn.Module):
     def __init__(self):
         super().__init__()
+        self.future=nn.Sequential(nn.Linear(149,64),nn.ELU(),nn.Linear(64,32),nn.ELU())
+        self.support=nn.Sequential(nn.Linear(77,32),nn.ELU(),nn.Linear(32,16),nn.ELU())
+        self.fusion=nn.Sequential(nn.Linear(196,128),nn.ELU(),nn.Linear(128,64),nn.ELU())
+
+    def forward(self,obs):
+        score=obs['event_score']
+        future=torch.cat((obs['future_xy'],obs['future_patches'].flatten(2)),-1)
+        support=torch.cat((obs['support_xy'],obs['support_patches'].flatten(2)),-1)
+        a=self.future(future)*score[...,None]
+        b=self.support(support)
+        return self.fusion(torch.cat((a.flatten(1),b.flatten(1),score),-1))
+
+
+class MultiskillActorCritic(V10ActorCritic):
+    architecture_version = 'a2-multiskill-r4-perfoot-local-v1'
+
+    def __init__(self,perception_arm='fpm'):
+        if perception_arm not in ARMS:
+            raise ValueError('unknown R4 perception arm')
+        super().__init__()
+        self.actor.new_perception = map_encoder() if perception_arm=='full' else LocalPerception()
+        self.critic_map_encoder = map_encoder()
         self.critic_normalizer = CalibratingCriticNormalizer()
+        self.fpm = FootPredictor().eval().requires_grad_(False)
+        self.register_buffer('perception_alpha',torch.tensor(0.))
+        self.register_buffer('perception_version',torch.tensor(0,dtype=torch.long))
+        self.register_buffer('perception_arm_code',torch.tensor(ARMS.index(perception_arm),dtype=torch.long))
+        self.register_buffer('feature_mean',torch.zeros(64,dtype=torch.float64))
+        self.register_buffer('feature_m2',torch.zeros(64,dtype=torch.float64))
+        self.register_buffer('feature_count',torch.tensor(0,dtype=torch.long))
         self.training_round = 1
         self.learning_phase = 'CALIBRATE'
         self.source_std = self.std.detach().cpu().clone()
         self.set_training_round(1)
 
+    @property
+    def perception_arm(self):
+        return ARMS[int(self.perception_arm_code)]
+
+    @property
+    def alpha(self):
+        return float(self.perception_alpha)
+
+    def checkpoint_metadata(self):
+        return dict(architecture=self.architecture_version,arm=self.perception_arm,
+                    alpha=self.alpha,version=int(self.perception_version),
+                    fpm_hash=tensor_digest(self.fpm.state_dict()),contract=CONTRACT_SHA256)
+
+    def perception_state(self):
+        return dict(self.checkpoint_metadata(),fpm=self.fpm if int(self.perception_version)>0 else None,
+                    training_round=self.training_round)
+
+    @torch.no_grad()
+    def publish_perception(self, *, predictor=None, alpha=None):
+        if predictor is not None:
+            self.fpm.load_state_dict(predictor.state_dict(),strict=True)
+            self.perception_version.add_(1)
+            self.fpm.eval().requires_grad_(False)
+        if alpha is not None:
+            if not 0.<=alpha<=1.:
+                raise ValueError('invalid perception interpolation')
+            self.perception_alpha.fill_(alpha)
+
+    def new_features(self,obs):
+        value=obs['published_heightmap'] if self.perception_arm=='full' else obs
+        return self.actor.new_perception(value)
+
+    def source_features(self,obs):
+        with torch.no_grad():
+            return self.actor.map_encoder(obs['heightmap'])
+
+    @torch.no_grad()
+    def calibrate_features(self,obs):
+        if self.learning_phase!='CALIBRATE':
+            raise RuntimeError('source feature scales are frozen after calibration')
+        z=self.source_features(obs).double()
+        n=len(z);mean=z.mean(0);delta=mean-self.feature_mean
+        count=int(self.feature_count);total=count+n
+        self.feature_m2.add_(((z-mean).square()).sum(0)+delta.square()*(count*n/total))
+        self.feature_mean.add_(delta*(n/total));self.feature_count.fill_(total)
+
+    def feature_scale(self):
+        return (self.feature_m2/self.feature_count.clamp_min(1)).sqrt().clamp_min(.1).float()
+
+    def train(self,mode=True):
+        super().train(mode)
+        self.actor.map_encoder.eval()
+        if hasattr(self,'fpm'):self.fpm.eval()
+        return self
+
+    def _mean_with_feature(self,obs,z,*,frozen_common=False):
+        actor=self.actor
+        p=actor.normalizer(obs['proprio'])
+        if frozen_common:
+            with torch.no_grad():
+                history=actor.history_encoder(actor.normalizer(obs['history']))
+            linear=lambda layer,x:nn.functional.linear(x,layer.weight.detach(),
+                                                       layer.bias.detach() if layer.bias is not None else None)
+            hidden=linear(actor.mlp[0],p)+linear(actor.fusion,torch.cat((z,history),-1))
+            hidden=hidden+linear(actor.route_fusion,obs['route_error'])
+            for layer in actor.mlp[1:]:
+                hidden=linear(layer,hidden) if isinstance(layer,nn.Linear) else layer(hidden)
+            return hidden
+        history=actor.history_encoder(actor.normalizer(obs['history']))
+        hidden=actor.mlp[0](p)+actor.fusion(torch.cat((z,history),-1))+actor.route_fusion(obs['route_error'])
+        return actor.mlp[2:](actor.mlp[1](hidden))
+
+    def forward(self,obs):
+        # No full-map validation or lookup is allowed on a local alpha=1 actor.
+        if self.alpha==0.:
+            z=self.source_features(obs)
+        elif self.alpha==1.:
+            z=self.new_features(obs)
+        else:
+            z=(1-self.perception_alpha)*self.source_features(obs)+self.perception_alpha*self.new_features(obs)
+        return self._mean_with_feature(obs,z)
+
+    def act(self,obs,deterministic=False):
+        return self(obs) if deterministic else self.action_distribution(obs).sample()
+
+    def shadow_action(self,obs):
+        return self._mean_with_feature(obs,self.new_features(obs),frozen_common=True)
+
+    def evaluate(self,obs):
+        raw=self.critic_normalizer(torch.cat((obs['proprio'],obs['privileged']),-1))
+        history=((obs['history']-self.critic_normalizer.mean[:45])/
+                 self.critic_normalizer.var[:45].sqrt().clamp_min(1e-5)).clamp(-5,5)
+        return self.critic(torch.cat((raw,self.critic_map_encoder(obs['full_heightmap']),
+            self.critic_history_encoder(history),obs['route_error']),-1))
+
     def set_training_round(self, number):
         phase = phase_for_round(number)
         for name, parameter in self.named_parameters():
-            parameter.requires_grad_((phase == 'PPO' and (name.startswith('actor.') or name == 'std'))
-                                     or (phase in ('CRITIC', 'PPO') and name.startswith('critic')))
+            trainable=((phase=='PPO' and (name.startswith('actor.') or name=='std')) or
+                       (phase in ('CRITIC','PPO') and name.startswith(('critic','actor.new_perception.'))))
+            parameter.requires_grad_(trainable and not name.startswith(('fpm.','actor.map_encoder.')))
         self.training_round = number
         self.learning_phase = phase
         self.phase = phase
         self.actor.normalizer.eval()
         self.critic_normalizer.eval()
+        self.fpm.eval()
 
     def update_critic_statistics(self, obs):
         raise RuntimeError('use explicit calibrate_critic in the calibration phase')
@@ -171,7 +299,7 @@ class MultiskillActorCritic(V10ActorCritic):
         self.critic_normalizer.calibrate(raw)
 
 
-def create_models(checkpoint=None, device='cpu'):
+def create_models(checkpoint=None, device='cpu',perception_arm='fpm'):
     """Return a strict S1 transfer and its immutable, unmodified source teacher."""
     path = Path(spec.S1_PATH if checkpoint is None else checkpoint)
     with path.open('rb') as f:
@@ -184,10 +312,16 @@ def create_models(checkpoint=None, device='cpu'):
             or not torch.isfinite(value).all() for value in state.values()):
         raise ValueError('S1 checkpoint requires a complete finite model state')
     with torch.random.fork_rng(devices=[]):
-        model = MultiskillActorCritic()
-    model.load_state_dict(state, strict=True)
+        model = MultiskillActorCritic(perception_arm)
+        teacher = V10ActorCritic()
+    teacher.load_state_dict(state,strict=True)
+    target=model.state_dict()
+    copied={key:value for key,value in state.items() if key in target and value.shape==target[key].shape}
+    if set(state)-set(copied) != {'critic_map_encoder.7.weight'}:
+        raise ValueError('unexpected incompatible source layers in R4 transfer')
+    target.update(copied);model.load_state_dict(target,strict=True)
     model.source_std = model.std.detach().cpu().clone()
-    teacher = copy.deepcopy(model).eval().requires_grad_(False)
+    teacher.eval().requires_grad_(False)
     head = model.critic[-1]
     if not isinstance(head, nn.Linear) or head.out_features != 1:
         raise ValueError('unexpected S1 critic value head')
@@ -198,3 +332,21 @@ def create_models(checkpoint=None, device='cpu'):
     model.set_training_round(1)
     model.train()
     return model.to(device), teacher.to(device)
+
+
+def load_inference_policy(state,device='cpu'):
+    metadata=state.get('perception')
+    if not isinstance(metadata,dict) or metadata.get('architecture')!=MultiskillActorCritic.architecture_version:
+        raise ValueError('checkpoint is not a paired R4 perception policy')
+    if metadata.get('contract')!=CONTRACT_SHA256 or metadata.get('arm') not in ARMS:
+        raise ValueError('R4 perception sampling contract mismatch')
+    with torch.random.fork_rng(devices=[]):
+        model=MultiskillActorCritic(metadata['arm'])
+    model.load_state_dict(state['model'],strict=True)
+    if any(not torch.isfinite(value).all() for value in model.state_dict().values()):
+        raise ValueError('nonfinite paired R4 checkpoint')
+    if (model.fpm.input_std<=0).any() or (model.std<=0).any():
+        raise ValueError('invalid paired R4 normalization/distribution')
+    if model.checkpoint_metadata()!=metadata:
+        raise ValueError('paired FPM/alpha/arm metadata disagrees with model state')
+    return model.to(device).eval().requires_grad_(False)

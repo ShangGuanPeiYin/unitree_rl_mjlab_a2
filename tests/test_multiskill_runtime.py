@@ -84,3 +84,46 @@ def test_uuid_binding_does_not_assume_cuda_ordinal_is_nvml_ordinal():
          patch('subprocess.check_output', return_value=output):
         gpu = resolve_gpu('cuda:0')
     assert gpu['logical'] == 'cuda:0' and gpu['index'] == 1 and gpu['uuid'] == uuid
+
+
+def test_selected_rng_never_reads_or_restores_other_cuda_devices():
+    from src.tasks.velocity.multiskill.state import rng_state, restore_rng
+    with patch('torch.cuda.is_initialized', return_value=True), \
+         patch('torch.cuda.get_rng_state', return_value=torch.tensor([1,2], dtype=torch.uint8)) as get, \
+         patch('torch.cuda.set_rng_state') as put, \
+         patch('torch.cuda.get_rng_state_all', side_effect=AssertionError('all-device read')), \
+         patch('torch.cuda.set_rng_state_all', side_effect=AssertionError('all-device write')):
+        state = rng_state('cuda:1')
+        get.assert_called_once_with(1)
+        restore_rng(state, 'cuda:1')
+        put.assert_called_once_with(state['cuda_state'], 1)
+        with patch('random.setstate') as python_rng, patch('numpy.random.set_state') as numpy_rng, \
+             patch('torch.set_rng_state') as cpu_rng:
+            with pytest.raises(ValueError, match='different CUDA'):
+                restore_rng(state, 'cuda:0')
+            python_rng.assert_not_called(); numpy_rng.assert_not_called(); cpu_rng.assert_not_called()
+        assert put.call_count == 1
+
+
+def test_cpu_rng_snapshot_does_not_initialize_cuda_or_accept_old_all_device_state():
+    from src.tasks.velocity.multiskill.state import rng_state, restore_rng
+    with patch('torch.cuda.is_initialized', return_value=False), \
+         patch('torch.cuda.get_rng_state', side_effect=AssertionError('CUDA initialized')), \
+         patch('torch.cuda.current_device', side_effect=AssertionError('CUDA initialized')):
+        state = rng_state('cuda:1')
+        assert state['cuda_device'] is None and state['cuda_state'] is None
+        restore_rng(state, 'cuda:1')
+        with pytest.raises(ValueError, match='selected-device'):
+            restore_rng(dict(cuda=[]), 'cuda:1')
+
+
+def test_training_seed_selects_one_cuda_generator_without_global_reseeding():
+    from contextlib import nullcontext
+    from src.tasks.velocity.multiskill.state import seed_selected
+    with patch('torch.cuda.device', return_value=nullcontext()) as device, \
+         patch('torch.cuda.manual_seed') as selected, \
+         patch('torch.cuda.manual_seed_all', side_effect=AssertionError('all-device seed')), \
+         patch('torch.manual_seed', side_effect=AssertionError('global device seed')):
+        seed_selected(42, 'cuda:1')
+        device.assert_called_once_with('cuda:1')
+        selected.assert_called_once_with(42)

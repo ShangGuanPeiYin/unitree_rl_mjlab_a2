@@ -5533,3 +5533,15 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 实际验证：本次统一 CPU 测试 54 passed（26.04秒）；此前 GPU 1 七类任务各200控制步有限值 smoke 通过。24环境C3诊断完成38轮后按用户暂停要求中断，charged43896、executed43872、uncertain24；尚未到联合PPO阶段，未完成55轮恢复和8096资源验证。
 - 限制：没有正式多技能训练、最终任务验收或R4能力证明。权重、运行产物和诊断日志不提交。
 
+## 2026-11-30 实施并独立复核 R4 四足落脚预测/多技能对照方案
+- 用户授权：Implement the plan。仅修改 train/a2-multiskill-stairs worktree；R3已保存为d628a01并推送，main与主任务权重不改。
+- 文件：src/tasks/velocity/multiskill/、scripts/train_a2_multiskill.py、tests/test_multiskill_*.py；新增docs/multiskill_r4_spec.md、multiskill_r4_run.md、multiskill_r4_validation.md。
+- 实现：48×30独立发布地图，raw height/sample pose/time、迟延/漂移/dropout，clean40教师兼容裁剪；四足未来7×7和支撑5×5局部patch；独立200Hz真实触地、因果2秒标签、CPU16轮ring、每域逐足holdout、FPM拟合与联合shadow发布；S1起点alpha桥接、shadow适配、qualified BC、PPO及配对恢复。保留G-only任务/几何/奖励，不引入人形运行依赖。
+- 编排：Full→Heuristic→FPM各300轮、8096/48/42，固定250/300 A0门槛和压力排名，冻结胜者从其300轮进入B1，C候选五时点同checkpoint core+pressure；冻结best只做一次终验。共享learning阶段/臂/项目预算和evaluation500m、engineering2m限额，uncertain不退款；固定case清单预估上界458155160。
+- 独立审核修复并复核通过：共享教师资格时间不偏置Full排名；resource使用实际采样alpha、同轮满ring拟合+shadow；checkpoint先于metrics提交并绑定SHA，latest attempt先去重，first_alpha_one_round持久化；恢复gate仅取checkpoint audit；开发/终验完整seed映射避免dropout复用；手动/自动终验同目录防重采样；仅选定GPU RNG，FPM拟合仅CPU播种且不干扰策略CUDA随机流。
+- CPU验证：最终全部multiskill tests 130 passed（44.33秒）；独立审核额外9个定向回归通过。真实CPU check通过三臂alpha0精确S1/alpha1有限值、234最终组和完整预算；git diff --check通过。一次中间CPU恢复测试因新增GPU seed未mock而失败，补齐物理替身的seed隔离后最终全套通过；没有遗留失败。
+- GPU1工程验证：N24控制器6轮真实6912步样本，校准/adapter更新/逐轮保存通过；16轮满ring实际25epoch拟合，三臂alpha1各联合PPO和model/FPM/Adam/独立RNG恢复通过；RNG修复后再次真实拟合400更新，CUDA RNG指纹不变。N8096 C3实际rollout48=388608物理样本、20联合PPO更新、配对恢复通过；显存峰值13544MiB，主机可用最低95721279488字节。最后代码N24停第5轮→恢复第6轮，selected RNG=GPU1，charged=executed6912通过。
+- 录像：无DISPLAY/EGL实际生成1280×720/25fps、43.4秒MP4，已看关键帧，足点与patch叠层可见，ffprobe通过；用alpha0/S1桥接的DOWN案例超时失败，不称为训练成果。工程强制alpha1/阶段设置仅用于路径和内存检查，不计作自然迁移/资源准入/技能成功。
+- 费用：本次共享evaluation账本charged=executed445922、uncertain0，其中engineering443904、play2018；默认r4_N8096仅预置身份/预算并链接承接该账本，没有清零费用、资格采样或正式训练。GPU0原任务继续，未动主main权重。
+- 尚未执行：正式三臂300轮、正常迁移后的8096连续5轮资源准入、8096满ring+拟合并存资源证明、完整多技能训练及最终验收。权重、运行产物、视频不入Git；详细本机证据路径见验证文档。
+

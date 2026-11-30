@@ -1,4 +1,4 @@
-"""Independent, constant-memory physical graders and immutable R3 evaluation.
+"""Independent, constant-memory physical graders and immutable R4 evaluation.
 
 The scorer consumes action-time commands and post-action measurements.  It
 does not trust a training episode's success bit, discard failed episodes, or
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import copy
+import fcntl
 import hashlib
 from importlib.metadata import version
 import json
@@ -21,7 +22,7 @@ import numpy as np
 
 from . import cases
 
-PROTOCOL = 'a2-multiskill-r3-grader-v1'
+PROTOCOL = 'a2-multiskill-r4-grader-v1'
 DT = .02
 PHASES = ('WALK','STAND','CLIMB','APPROACH','POST_WALK','DECEL','HOLD',
           'DOWN','RETURN','RESTART')
@@ -311,7 +312,8 @@ def summarize_group(results, *, suite='final', task=None, expected_cases=None,re
         geometry_count=len(observed)
     invalid=len(invalid_ids)
     task=task or results[0]['task']
-    threshold=.98 if suite=='final' else .95 if suite=='qualification' or task=='UP' else .90
+    threshold=(.98 if suite=='final' else .90 if suite.startswith('pressure_') else
+               .95 if suite=='qualification' or task=='UP' else .90)
     strata=defaultdict(list)
     for row in results:
         if row.get('stratum_id') is not None:strata[row['stratum_id']].append(row)
@@ -337,33 +339,67 @@ def frame_rows(frame,n):
 
 
 class EvaluationCosts:
-    """Durable append-only reserve/execute records; uncertainty never refunds."""
-    def __init__(self,path):
+    """Shared hard ceiling; append-only charges and no uncertainty refunds.
+
+    Pending IDs alone stay resident: completed evaluations may contain millions
+    of control steps.  A file lock serializes reservations across GPU workers.
+    """
+    def __init__(self,path,limit=500_000_000):
+        if type(limit) is not int or not 0<limit<=500_000_000:
+            raise ValueError('evaluation ceiling must be 1..500000000')
         self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
-        self.reserved={};self.executed=set()
-        if self.path.exists():
-            for line in self.path.read_text().splitlines():
-                row=json.loads(line);uid=row['id']
-                if row['event']=='reserve':
-                    if uid in self.reserved or row['samples']<=0:raise ValueError('invalid evaluation ledger')
-                    self.reserved[uid]=row['samples']
-                elif row['event']=='executed':
-                    if uid not in self.reserved or uid in self.executed:raise ValueError('invalid execution receipt')
-                    self.executed.add(uid)
-                else:raise ValueError('unknown ledger event')
-    def _append(self,row):
-        with self.path.open('a') as f:
-            f.write(json.dumps(row,sort_keys=True)+'\n');f.flush();os.fsync(f.fileno())
+        self.limit=limit;self.pending={};self.charged=0;self.executed=0;self.offset=0;self.sequence=0
+        self.engineering_charged=0;self.engineering_executed=0
+        self.report()
+    def _read(self,f):
+        f.seek(0,os.SEEK_END)
+        if f.tell()<self.offset:raise ValueError('evaluation ledger was truncated')
+        f.seek(self.offset)
+        for line in f:
+            row=json.loads(line);uid=row['id']
+            if row.get('sequence',self.sequence+1)!=self.sequence+1:raise ValueError('evaluation ledger sequence mismatch')
+            self.sequence+=1
+            if row['event']=='reserve':
+                if uid in self.pending or type(row['samples']) is not int or row['samples']<=0:
+                    raise ValueError('invalid evaluation ledger')
+                engineering=row.get('details',{}).get('kind')=='engineering'
+                self.pending[uid]=(row['samples'],engineering);self.charged+=row['samples']
+                if engineering:self.engineering_charged+=row['samples']
+            elif row['event']=='executed':
+                if uid not in self.pending:raise ValueError('invalid execution receipt')
+                count,engineering=self.pending.pop(uid);self.executed+=count
+                if engineering:self.engineering_executed+=count
+            else:raise ValueError('unknown ledger event')
+        self.offset=f.tell()
+        if self.charged>self.limit:raise RuntimeError('evaluation physical budget already exceeded')
+        if self.engineering_charged>2_000_000:raise RuntimeError('engineering physical budget already exceeded')
+    def _write(self,f,row):
+        row['sequence']=self.sequence+1
+        f.seek(0,os.SEEK_END);f.write(json.dumps(row,sort_keys=True)+'\n');f.flush();os.fsync(f.fileno())
+        self._read(f)
     def reserve(self,samples,details):
-        uid=uuid.uuid4().hex
-        self._append(dict(id=uid,event='reserve',samples=int(samples),details=details,time=time.time()))
-        self.reserved[uid]=int(samples);return uid
+        if type(samples) is not int or samples<=0:raise ValueError('positive integer physical sample count required')
+        with self.path.open('a+') as f:
+            fcntl.flock(f,fcntl.LOCK_EX);self._read(f)
+            if self.charged+samples>self.limit:raise RuntimeError('evaluation physical budget exhausted')
+            if details.get('kind')=='engineering' and self.engineering_charged+samples>2_000_000:
+                raise RuntimeError('engineering physical budget exhausted')
+            uid=uuid.uuid4().hex
+            self._write(f,dict(id=uid,event='reserve',samples=samples,details=details,time=time.time()))
+            return uid
     def commit(self,uid):
-        if uid not in self.reserved or uid in self.executed:raise ValueError('invalid evaluation receipt')
-        self._append(dict(id=uid,event='executed',time=time.time()));self.executed.add(uid)
+        with self.path.open('a+') as f:
+            fcntl.flock(f,fcntl.LOCK_EX);self._read(f)
+            if uid not in self.pending:raise ValueError('invalid evaluation receipt')
+            self._write(f,dict(id=uid,event='executed',time=time.time()))
     def report(self):
-        return dict(charged_samples=sum(self.reserved.values()),executed_samples=sum(self.reserved[k] for k in self.executed),
-                    uncertain_samples=sum(v for k,v in self.reserved.items() if k not in self.executed))
+        with self.path.open('a+') as f:
+            fcntl.flock(f,fcntl.LOCK_SH);self._read(f)
+        return dict(charged_samples=self.charged,executed_samples=self.executed,
+                    uncertain_samples=self.charged-self.executed,
+                    engineering_charged_samples=self.engineering_charged,
+                    engineering_executed_samples=self.engineering_executed,
+                    engineering_uncertain_samples=self.engineering_charged-self.engineering_executed)
 
 
 def _file_sha(path):
@@ -384,12 +420,9 @@ def evaluation_identity(checkpoint,manifest,code_sha256,device,*,policy_identity
 
 def load_policy(checkpoint,device='cpu'):
     import torch
-    from ..v10.model import V10ActorCritic
+    from .model import load_inference_policy
     state=torch.load(checkpoint,map_location='cpu',weights_only=False)
-    if not isinstance(state,dict) or not isinstance(state.get('model'),dict):
-        raise ValueError('checkpoint has no model state')
-    model=V10ActorCritic();model.load_state_dict(state['model'],strict=True)
-    return model.to(device).eval().requires_grad_(False)
+    return load_inference_policy(state,device=device)
 
 
 def verify_geometry_evidence(evidence,batch):
@@ -417,7 +450,7 @@ def verify_geometry_evidence(evidence,batch):
 
 def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cuda:1',
                    code_sha256,manifest=None,batch_size=20,policy=None,policy_identity=None,
-                   ledger_path=None,env_factory=None,progress=None,seed=42):
+                   ledger_path=None,env_factory=None,progress=None,seed=42,budget_limit=500_000_000):
     """Run fixed groups in bounded real environments; resumable matching identity.
 
     Every actual control step, including finished-lane padding, is charged.
@@ -427,9 +460,14 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
     from ..v10.checkpoint import atomic_json
     if batch_size<1 or batch_size>20:raise ValueError('evaluation batch size must be 1..20')
     if policy is not None and policy_identity is None:raise ValueError('external policy identity required')
-    manifest=copy.deepcopy(manifest if manifest is not None else cases.build_manifest(suite,stage=stage,level=level,seed=seed))
+    if suite in ('quick','sentinel','pressure_dev','pressure_final'):
+        from .experiments import build_manifest
+        expected_manifest=build_manifest('pressure' if suite.startswith('pressure_') else suite,
+                                        split='final' if suite=='pressure_final' else 'dev',seed=seed)
+    else:expected_manifest=cases.build_manifest(suite,stage=stage,level=level,seed=seed)
+    manifest=copy.deepcopy(manifest if manifest is not None else expected_manifest)
     if not manifest:raise ValueError('empty evaluation manifest')
-    complete_suite=cases.digest(manifest)==cases.digest(cases.build_manifest(suite,stage=stage,level=level,seed=seed))
+    complete_suite=cases.digest(manifest)==cases.digest(expected_manifest)
     identity=evaluation_identity(checkpoint,manifest,code_sha256,device,policy_identity=policy_identity)
     identity['worker_batch_size']=batch_size
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
@@ -443,7 +481,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
         result=json.loads((output/'result.json').read_text())
         if result.get('identity')!=identity:raise ValueError('cached result identity mismatch')
         return result
-    ledger=EvaluationCosts(ledger_path or output.parent/'evaluation_costs.jsonl')
+    ledger=EvaluationCosts(ledger_path or output.parent/'evaluation_costs.jsonl',limit=budget_limit)
     grouped=defaultdict(list)
     for row in manifest:grouped[row['group_id']].append(row)
     model=policy if policy is not None else load_policy(checkpoint,device)
@@ -482,7 +520,10 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                     atomic_json(partial_path,dict(identity=identity,case_ids=case_ids,results=finished))
                 env=None;metrics=[EpisodeMetrics(c) for c in batch];done=np.zeros(len(batch),dtype=bool)
                 try:
-                    env=env_factory(num_envs=len(batch),device=device,seed=seed,cases=batch,auto_reset=False)
+                    perception_state=model.perception_state() if hasattr(model,'perception_state') else None
+                    arm=perception_state['arm'] if perception_state is not None else 'legacy'
+                    env=env_factory(num_envs=len(batch),device=device,seed=seed,cases=batch,auto_reset=False,perception=arm)
+                    if perception_state is not None:env.configure_perception(perception_state)
                     hashes=getattr(env,'terrain_hashes',None)
                     geometry_ids=verify_geometry_evidence(hashes,batch)
                     if hashes is not None:
@@ -535,7 +576,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
         atomic_json(output/'progress.json',event)
         if progress is not None:progress(event)
     result=dict(identity=identity,protocol=PROTOCOL,suite=suite,stage=stage,level=level,
-                passed=all(s['passed'] for s in summaries.values()) and (suite!='final' or complete_suite),summaries=summaries,
+                passed=all(s['passed'] for s in summaries.values()) and (suite not in ('final','pressure_final') or complete_suite),summaries=summaries,
                 complete_suite=complete_suite,formal_eligible=bool(suite=='final' and complete_suite),
                 invalid_count=sum(s['invalid_count'] for s in summaries.values()),
                 manifest_sha256=identity['manifest_sha256'],checkpoint_sha256=identity['checkpoint_sha256'],

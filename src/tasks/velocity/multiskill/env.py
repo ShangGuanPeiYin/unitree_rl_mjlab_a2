@@ -1,4 +1,4 @@
-"""Real MuJoCo/Warp environment for the isolated R3 multi-skill recipe."""
+"""Real MuJoCo/Warp environment for the isolated R4 multi-skill recipe."""
 from __future__ import annotations
 
 import copy
@@ -12,7 +12,9 @@ import torch
 
 from . import cases as case_module
 from . import geometry
-from .contacts import ActualContacts, FOOT_ORDER
+from .contacts import ActualContacts, FOOT_ORDER, TouchdownEvents
+from .map import (PerceptionMap, NATIVE_KEYS, grid, sample_cells, fk_in_yaw,
+                  local_perception_for as build_local_perception)
 from .spec import DT, PHYSICS_DT, role_counts
 from .tasks import TaskState, MOVING_PHASES
 from .rewards import AirtimeTracker, compute_reward, contact_severity, world_to_yaw, yaw_to_world
@@ -112,7 +114,7 @@ def _generator(terrains, origins, seed):
 
 class MultiskillEnv:
     def __init__(self, num_envs=8096, device='cuda:1', seed=42, curriculum=None,
-                 cases=None, auto_reset=True):
+                 cases=None, auto_reset=True, perception='legacy', training_round=0):
         from mjlab.envs import ManagerBasedRlEnv
         from src.tasks.velocity.v07.env_cfg import env_cfg
         from src.tasks.velocity.v09.map import ProprioHistory
@@ -124,10 +126,18 @@ class MultiskillEnv:
         if cases is not None and len(cases) != self.num_envs:
             raise ValueError('fixed cases must match environment count')
         self.auto_reset = bool(auto_reset)
+        if perception not in ('legacy', 'full', 'heuristic', 'fpm'):
+            raise ValueError('unknown perception architecture')
+        self.perception, self.training_round = perception, int(training_round)
+        if self.training_round < 0:
+            raise ValueError('negative training round')
+        self._perception_state = dict(arm=perception, alpha=0., version='bootstrap', fpm_hash='', contract='r4')
+        self._fpm_model = None
         self.rng = random.Random(seed)
         self.episode_ids = [-1]*self.num_envs
         self.role_cursors = {r: 0 for r in role_counts(self.num_envs)}
         self.control_steps = 0
+        self.physics_step_id = 0
         self._allocate_roles()
         self.terrains = terrain_catalog(self.fixed_cases)
         self._terrain_ids = {t: i for i, t in enumerate(self.terrains)}
@@ -148,6 +158,11 @@ class MultiskillEnv:
         self._bind_geometry()
         self.sim.expand_model_fields(('geom_size', 'geom_rbound', 'geom_aabb'))
         self.filter = ContactFilter(self.num_envs, self.device)
+        self.touchdowns = TouchdownEvents(self.num_envs, self.device)
+        self.episode_tensor = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
+        self._initial_seeds = torch.zeros_like(self.episode_tensor)
+        self._terrain_seeds = torch.zeros_like(self.episode_tensor)
+        self._terrain_pool_indices = torch.full_like(self.episode_tensor, -1)
         self.airtime = AirtimeTracker(self.num_envs, self.device)
         self.widths = torch.full((self.num_envs,), .8, device=self.device)
         self.tile_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -161,7 +176,12 @@ class MultiskillEnv:
         self.contact_state = {k: torch.zeros(self.num_envs, 4, device=self.device, dtype=torch.bool)
                               for k in ('contact_raw', 'reward_contact', 'safe_support')}
         self.history_cache = ProprioHistory(self.num_envs, self.device)
-        self.map_cache = EnvironmentHeightMap(self.num_envs, self.device, self.query_surface)
+        self.map_cache = (EnvironmentHeightMap(self.num_envs, self.device, self.query_surface)
+                          if perception == 'legacy' else None)
+        self.perception_map = (None if perception == 'legacy' else
+                               PerceptionMap(self.num_envs, self.device, self.query_surface))
+        if self.perception_map is not None:
+            self.perception_map.set_training_round(self.training_round)
         self._observation = None
         self._closed = False
         self.reset()
@@ -248,6 +268,7 @@ class MultiskillEnv:
         root[:, 3:] = 0.; root[:, 3] = 1.
         joint = self.robot.data.default_joint_pos[ids].clone()
         tids, widths, xy, clearances, yaws, offsets, commands, requests = ([] for _ in range(8))
+        initial_seeds, terrain_seeds, pool_indices = [], [], []
         for j, i in enumerate(ids.tolist()):
             case = self._new_case(i)
             terrain = geometry.terrain_from_case(case, canonical_width=True)
@@ -256,6 +277,12 @@ class MultiskillEnv:
             tid = self._terrain_ids[terrain]
             tids.append(tid)
             self.current_cases[i] = case
+            seed = int(case.get('seed', 0))
+            initial_seeds.append(seed if seed < 2**63 else seed-2**64)
+            terrain_seeds.append(int(case['terrain']['terrain_seed']))
+            pool = (case_module.training_seed_pool(case['terrain'])
+                    if terrain.kind in ('rough', 'chain') else ())
+            pool_indices.append(pool.index(terrain_seeds[-1]) if terrain_seeds[-1] in pool else -1)
             self.episode_ids[i] += 1
             widths.append(float(case['terrain'].get('width', .8)))
             x, y = float(case.get('spawn_x', 0.)), float(case.get('spawn_y', 0.))
@@ -268,6 +295,10 @@ class MultiskillEnv:
             self.terminal_records.pop(i, None)
         tids = torch.tensor(tids, dtype=torch.long, device=self.device)
         self.tile_ids[ids] = tids
+        self._initial_seeds[ids] = torch.tensor(initial_seeds, device=self.device)
+        self._terrain_seeds[ids] = torch.tensor(terrain_seeds, device=self.device)
+        self._terrain_pool_indices[ids] = torch.tensor(pool_indices, device=self.device)
+        self.episode_tensor[ids] = torch.tensor([self.episode_ids[i] for i in ids.tolist()], device=self.device)
         self.widths[ids] = torch.tensor(widths, device=self.device)
         points = torch.tensor(xy, device=self.device)+self.origins[tids, :2]
         z, valid = self.query_surface(points, tids, env_ids=ids)
@@ -287,6 +318,7 @@ class MultiskillEnv:
         self.robot.write_root_state_to_sim(root, ids)
         self.robot.write_joint_state_to_sim(joint, torch.zeros_like(joint), env_ids=ids)
         self.contacts.reset(ids); self.filter.reset(ids); self.airtime.reset(ids)
+        self.touchdowns.reset(ids)
         for value in self.contact_state.values():
             value[ids] = 0
         self.previous_qdot[ids] = 0
@@ -294,7 +326,13 @@ class MultiskillEnv:
         self.scene.write_data_to_sim(); self.sim.forward(); self.sim.sense()
         self.history_cache.reset(self._proprio(), ids)
         yaw = euler_heading(self.robot.data.root_link_quat_w)[2]
-        self.map_cache.reset(self.robot.data.root_link_pos_w, yaw, self.tile_ids, ids)
+        if self.perception_map is None:
+            self.map_cache.reset(self.robot.data.root_link_pos_w, yaw, self.tile_ids, ids)
+        else:
+            indices = ids.tolist()
+            self.perception_map.reset(ids, [self.current_cases[i] for i in indices],
+                [self.episode_ids[i] for i in indices], self.robot.data.root_link_pos_w, yaw,
+                self.tile_ids, self.control_steps)
         feet = self.robot.data.site_pos_w[:, self.foot_ids]-self.origins[self.tile_ids, None]
         self.g_level[ids] = ((feet[ids, :, 0] < 0).all(-1) & (feet[ids, :, 0] >= -2).all(-1) &
                              (feet[ids, :, 1].abs() <= 2).all(-1)).float()
@@ -337,7 +375,10 @@ class MultiskillEnv:
         yaw = euler_heading(d.root_link_quat_w)[2]
         if advance:
             self.history_cache.update(prop)
-            self.map_cache.update(d.root_link_pos_w, yaw, self.tile_ids)
+            if self.perception_map is None:
+                self.map_cache.update(d.root_link_pos_w, yaw, self.tile_ids)
+            else:
+                self.perception_map.update(d.root_link_pos_w, yaw, self.tile_ids, self.control_steps)
         feet = d.site_pos_w[:, self.foot_ids]
         h, valid = self.query_surface(feet[..., :2], self.tile_ids)
         clearance = torch.where(valid, feet[..., 2]-.032-h, 1.5).clamp(-.05, 1.5)
@@ -349,13 +390,104 @@ class MultiskillEnv:
         route = torch.stack(((local[:, 1]/.2).clamp(-4, 4), yaw.sin(), yaw.cos()), -1)
         neutral = torch.zeros_like(route); neutral[:, 2] = 1.
         route = torch.where(self._route_enabled()[:, None], route, neutral)
+        native_map = (self.map_cache.map if self.perception_map is None else
+                      self.perception_map.clean_observation(legacy=True))
         self._observation = dict(proprio=prop, history=self.history_cache.history,
-                                heightmap=self.map_cache.map, route_error=route, privileged=privileged)
+                                heightmap=native_map, route_error=route, privileged=privileged)
+        if self.perception_map is not None:
+            self._observation['full_heightmap'] = self.perception_map.clean_observation()
+            snapshot = dict(self._observation, support_xy=self._support_xy(),
+                base_position=d.root_link_pos_w, yaw=yaw, map_frame=self.perception_map.snapshot())
+            full, _ = sample_cells(snapshot['map_frame'], snapshot['base_position'], yaw,
+                                    self.perception_map.grid[None].expand(self.num_envs, -1, -1, -1))
+            self._observation['published_heightmap'] = full.permute(0, 3, 1, 2).contiguous()
+            self._observation.update(build_local_perception(snapshot, self._fpm_model, self.perception))
         if not all(torch.isfinite(x).all() for x in self._observation.values()):
             raise FloatingPointError('nonfinite observation')
 
     def observe(self):
         return {k: v.detach().clone() for k, v in self._observation.items()}
+
+    def teacher_observe(self):
+        return {k: self._observation[k].detach().clone() for k in NATIVE_KEYS}
+
+    def _support_xy(self):
+        from src.tasks.velocity.v07.events import euler_heading
+        from mjlab.utils.lab_api.math import quat_apply_inverse
+        d = self.robot.data
+        relative_world = d.site_pos_w[:, self.foot_ids]-d.root_link_pos_w[:, None]
+        q = d.root_link_quat_w
+        feet_body = quat_apply_inverse(q[:, None].expand(-1, 4, -1).reshape(-1, 4),
+                                      relative_world.reshape(-1, 3)).reshape(self.num_envs, 4, 3)
+        return fk_in_yaw(feet_body, q, euler_heading(q)[2])
+
+    def set_training_round(self, number):
+        self.training_round = int(number)
+        if self.training_round < 0:
+            raise ValueError('negative training round')
+        if self.perception_map is not None:
+            self.perception_map.set_training_round(self.training_round)
+
+    def configure_perception(self, state):
+        arm = state['arm']
+        if arm not in ('legacy', 'full', 'heuristic', 'fpm'):
+            raise ValueError('unknown perception architecture')
+        if arm == 'legacy' and self.perception_map is not None:
+            raise ValueError('cannot change an R4 environment back to legacy mid-session')
+        if self.perception_map is None and arm != 'legacy':
+            if self.control_steps:
+                raise ValueError('configure R4 perception before the first physical control step')
+            from src.tasks.velocity.v07.events import euler_heading
+            self.perception_map = PerceptionMap(self.num_envs, self.device, self.query_surface)
+            self.perception_map.set_training_round(self.training_round)
+            ids = torch.arange(self.num_envs, device=self.device)
+            self.perception_map.reset(ids, self.current_cases, self.episode_ids,
+                self.robot.data.root_link_pos_w, euler_heading(self.robot.data.root_link_quat_w)[2],
+                self.tile_ids, self.control_steps)
+            self.map_cache = None
+        self.perception = arm
+        self._fpm_model = state.get('fpm')
+        self._perception_state = {k: state.get(k) for k in ('arm', 'alpha', 'version', 'fpm_hash', 'contract')}
+        if 'training_round' in state:
+            self.set_training_round(state['training_round'])
+        self._build_observation(False)
+
+    def set_fpm(self, predictor, version, fpm_hash='', contract='r4'):
+        self.configure_perception(dict(self._perception_state, arm='fpm', fpm=predictor,
+                                       version=version, fpm_hash=fpm_hash, contract=contract))
+
+    def fpm_snapshot(self):
+        from src.tasks.velocity.v07.events import euler_heading
+        def tensor(values):
+            return torch.tensor(values, dtype=torch.long, device=self.device)
+        identity = case_module.digest(dict(perception=self._perception_state, curriculum=self.curriculum))
+        return dict(proprio=self._observation['proprio'].detach().clone(),
+            history=self._observation['history'].detach().clone(),
+            base_position=self.robot.data.root_link_pos_w.detach().clone(),
+            yaw=euler_heading(self.robot.data.root_link_quat_w)[2].detach().clone(),
+            support_xy=(self._observation['support_xy'] if 'support_xy' in self._observation
+                        else self._support_xy()).detach().clone(), episode_id=self.episode_tensor.clone(),
+            physics_step_id=torch.full_like(self.episode_tensor, self.physics_step_id),
+            request=self.request.detach().clone(), task=[c['task'] for c in self.current_cases],
+            phase=[s.phase for s in self.states], terrain_kind=[c['terrain']['kind'] for c in self.current_cases],
+            terrain_seed=self._terrain_seeds.clone(),
+            terrain_pool_index=self._terrain_pool_indices.clone(), initial_seed=self._initial_seeds.clone(),
+            history_steps=tensor([s.step for s in self.states]), perception_version=identity)
+
+    def shadow_snapshot(self, env_ids=None):
+        from src.tasks.velocity.v07.events import euler_heading
+        if self.perception_map is None:
+            raise ValueError('shadow snapshots require explicit R4 perception')
+        ids = torch.arange(self.num_envs, device=self.device) if env_ids is None else torch.as_tensor(env_ids, device=self.device)
+        result = {k: v[ids].detach().clone() for k, v in self._observation.items()}
+        result.update(base_position=self.robot.data.root_link_pos_w[ids].detach().clone(),
+            yaw=euler_heading(self.robot.data.root_link_quat_w)[2][ids].detach().clone(),
+            support_xy=self._observation['support_xy'][ids].detach().clone(), map_frame=self.perception_map.snapshot(ids))
+        return result
+
+    @staticmethod
+    def local_perception_for(snapshot, fpm=None, arm='fpm'):
+        return build_local_perception(snapshot, fpm, arm)
 
     def teacher_cases(self):
         return [dict(c, phase=s.phase, teacher_domain=None if c['task'] == 'CHAIN' else
@@ -389,6 +521,8 @@ class MultiskillEnv:
         return dict(schema='a2-multiskill-environment-v1', rng=self.rng.getstate(),
                     curriculum=dict(self.curriculum), role_cursors=dict(self.role_cursors),
                     episode_ids=list(self.episode_ids), control_steps=self.control_steps,
+                    physics_step_id=self.physics_step_id, perception=self.perception,
+                    training_round=self.training_round,
                     reset_geometry='eight-frozen-training-seeds-reset-fixed-width-v1')
 
     def load_state_dict(self, state):
@@ -400,6 +534,11 @@ class MultiskillEnv:
         self.role_cursors = dict(state['role_cursors'])
         self.episode_ids = list(state['episode_ids'])
         self.control_steps = int(state['control_steps'])
+        self.physics_step_id = int(state.get('physics_step_id', self.control_steps*4))
+        self.touchdowns.last_physics_step = self.physics_step_id
+        if state.get('perception', 'legacy') != self.perception:
+            raise ValueError('environment perception differs from resume identity')
+        self.set_training_round(state.get('training_round', 0))
         return self.reset()
 
     def configure_render_model(self, model, env_id=0):
@@ -453,11 +592,15 @@ class MultiskillEnv:
         body_hit = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         long_hit = torch.zeros_like(body_hit)
         density = torch.zeros(self.num_envs, device=self.device)
+        touchdown_events = []
         for _ in range(4):
             self.physics._sim_step_counter += 1
             self.action_manager.apply_action(); self.scene.write_data_to_sim()
             self.sim.step(); self.sim.forward(); self.scene.update(dt=PHYSICS_DT)
             self.contacts.sample(self.tile_ids, physics_dt=PHYSICS_DT)
+            self.physics_step_id += 1
+            touchdown_events.append(self.touchdowns.update(self.contacts.touchdown_sample,
+                                                           self.physics_step_id, self.episode_tensor))
             body_hit |= (self.contacts.link_force[:, self.contacts.body_link_mask].norm(dim=-1) > 0).any(-1)
             long_hit |= (self.contacts.nonfoot_duration >= .1-1e-6).any(-1)
             density += contact_severity(self.contacts.link_force, self.contacts.nonfoot_duration)/4
@@ -619,6 +762,9 @@ class MultiskillEnv:
         info = dict(frame=frame, episodes=episodes, terminal_observation=terminal, metadata=metadata,
                     success=success, failure=failure, timeout=tensor(timeouts), physical_samples=self.num_envs,
                     reward_terms=terms)
+        info['touchdown_events'] = {key: torch.cat([event[key] for event in touchdown_events])
+                                    for key in touchdown_events[0]}
+        info['fpm_done'] = done.clone()
         if self.auto_reset and bool(done.any()):
             self._reset_ids(done.nonzero().flatten())
             self._build_observation(False)

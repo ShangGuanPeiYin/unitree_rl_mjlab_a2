@@ -1,17 +1,26 @@
-"""Frozen R3 defaults; no mutable V10/S1 run state is imported."""
+"""Reviewed R4 defaults; no mutable V10/S1 run state is imported."""
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import math
 
 ROOT = Path(__file__).resolve().parents[4]
-RECIPE = 'a2-multiskill-r3-grounded-v1'
-SCHEMA = 'a2-multiskill-checkpoint-v1'
+RECIPE = 'a2-multiskill-r4-anticipated-grounded-v1'
+SCHEMA = 'a2-multiskill-checkpoint-v2'
+REFERENCE_COMMIT = '20009c33639a55c100c21e0c4747bec13b22f161'
+PERCEPTIONS = ('full', 'heuristic', 'fpm')
+PILOT_ROUNDS = 300
+PILOT_SAMPLE_CAP = 116_582_400
+WINNER_SAMPLE_CAP = 1_554_432_000
+PROJECT_SAMPLE_CAP = 1_787_596_800
+EVALUATION_SAMPLE_CAP = 500_000_000
+ENGINEERING_SAMPLE_CAP = 2_000_000
 S1_PATH = ROOT / 'weights/a2_v10/s1_stairs_round000400_96ba85a5.pt'
 S1_SHA256 = '96ba85a5885dbadf407f5d16af56b0b162e688f9c322bd984eae2d2d784098e6'
 ETH_PATH = ROOT / 'weights/a2_v10/model_2000.pt'
 ETH_SHA256 = '8ee1ee1d3513e57c4348eb3b23977d21f380701fd17ac08c073f8a311a4d6722'
 DT, PHYSICS_DT = .02, .005
 MAP_SHAPE = (3, 40, 30)
+FULL_MAP_SHAPE = (3, 48, 30)
 ROLES = ('UP', 'DOWN', 'FLAT', 'ROUGH', 'STOP', 'CHAIN')
 ROLE_WEIGHTS = {'A': (.30, .10, .35, .10, .15, 0.),
                 'B': (.25, .25, .20, .15, .15, 0.),
@@ -44,16 +53,19 @@ class TrainConfig:
     device: str = 'cuda:1'
     microbatch: int = 256
     diagnostic: bool = False
+    perception: str = 'fpm'
 
     def validate(self):
         if type(self.num_envs) is not int or self.num_envs < 6:
             raise ValueError('at least six environments are required')
         if self.rollout != 48 or self.microbatch != 256 or self.seed != 42 or self.rounds < 1:
-            raise ValueError('R3 requires rollout=48, microbatch=256, seed=42, positive rounds')
+            raise ValueError('R4 requires rollout=48, microbatch=256, seed=42, positive rounds')
+        if self.perception not in PERCEPTIONS:
+            raise ValueError('unknown R4 perception mode')
         if not self.device.startswith('cuda:') or not self.device[5:].isdigit():
             raise ValueError('select an explicit CUDA logical device')
         if not self.diagnostic and (self.num_envs != 8096 or self.rounds != 4000):
-            raise ValueError('formal R3 requires 8096 environments and a 4000-round ceiling')
+            raise ValueError('formal R4 requires 8096 environments and a 4000-round ceiling')
         return self
 
     @property

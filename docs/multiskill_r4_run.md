@@ -1,0 +1,100 @@
+# A2 R4 使用说明
+
+实现合同见 [multiskill_r4_spec.md](multiskill_r4_spec.md)。本分支为
+`train/a2-multiskill-stairs`，工作目录 `~/research/unitree_rl_mjlab_a2_multiskill`。
+独立使用 GPU 1；不改 main 的教师或训练状态。参考论文与官方仓库：
+[Watch Your Step](https://arxiv.org/html/2610.29612v1)、
+[foothold-prediction-model](https://github.com/leggedrobotics/foothold-prediction-model/tree/20009c33639a55c100c21e0c4747bec13b22f161)。
+
+## 启动
+
+```bash
+conda activate a2
+cd ~/research/unitree_rl_mjlab_a2_multiskill
+env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py --mode check
+```
+
+`check` 仅检查文件、模型、预算与固定案例，不采样、不签发资源或技能合格证明。
+两个源权重必须已经在本机 `weights/a2_v10/`，入口核验完整 SHA256；Git 不传权重。
+
+正式流程使用同一个命令启动或恢复：
+
+本服务器的默认输出目录已预置实验身份，并承接本次工程检查的共享费用；尚未开始正式采样。
+
+```bash
+env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
+  --mode pilot --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
+  --output logs/a2_multiskill/r4_N8096
+```
+
+它依次运行 Full、Heuristic、FPM 各 300 轮 A0 对照。只有满足迁移、真实资源、
+第 250/300 轮 A0 全量开发集门槛的候选可以入选；按冻结规则选择后只继续一个模型。
+添加 `--pilot-only` 会在三路比较和选择完成后停止。无合格候选则退出，不自动降低门槛。
+两次 A0 证据绑定不同 checkpoint；胜者从自己的第 300 轮模型进入 B1，剩余 A 额度作废。
+正式身份始终保持 `rounds=4000`，不能为了短运行改成 `--rounds 300`。
+
+已有 `pilot_selection.json` 后也可专门恢复胜者：
+
+```bash
+env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
+  --mode train --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
+  --output logs/a2_multiskill/r4_N8096
+```
+
+`--stop-after` 指全局完成轮数，不改变实验身份。恢复物理环境时新开 episode，
+丢弃尚未完成的 FPM 未来标签和 shadow 样本，重新采集；不会退款或假装精确恢复物理轨迹。
+代码、依赖、源权重、GPU UUID、配置被绑定到运行目录；变更后不能混入旧实验。
+
+## 进度与结果
+
+- `evaluation_budget.json`：预先冻结全部评估调用上界 458155160，硬上限 500000000。
+- `learning_costs.jsonl`、`evaluation_costs.jsonl`：项目共享费用，包含 padding、崩溃不确定步。
+- `teacher_qualification/`：三路共用资格；失败只关闭对应教师辅助项。
+- `arms/<arm>/progress.json`、`metrics.jsonl`：当前课程、物理采样、损失、FPM 标签数量、发布门槛、alpha、资源。
+- `arms/<arm>/round_*.pt`：每轮不可变快照；`latest.pt` 指最新恢复点。
+- `arms/<arm>/resource_admission_*.json`：该难度实测证明；必须 alpha=1 后实际执行 5 轮联合 PPO 并完成恢复检查。FPM 另需完整 ring、拟合和 shadow 路径。
+- `pilot_candidates.json`、`pilot_selection.json`：三路证据、排序和固定胜者。single-seed 对照不解释为统计显著优势。
+- `arms/<winner>/best.json`：C 内部 400/800/1200/1600/2000 时点，连续 core 过门且同 checkpoint 压力测试合格的最佳候选。
+- `arms/<winner>/final_acceptance.json`：固定模型的 core234×100 与独立 pressure20×20；必须两者通过。
+
+alpha=0 表示仍使用源 S1 地图特征桥接，alpha=1 才是新感知路径。
+`fit_requested` 不是已完成拟合，`fit_executed` 不是发布成功；`evidence_ready`、
+`fpm_version`、coverage、Brier 和 shadow 的联合门槛共同决定发布。样本不足会保持旧版本。
+正式通过资源准入之前，不把小批诊断当作 8096 容量证明；资源超限会停止，不自动降 N。
+
+## 播放与正式终验
+
+```bash
+env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
+  --mode play --device cuda:1 --output logs/a2_multiskill/r4_N8096 \
+  --checkpoint /完整路径/round_XXXXXX_XXX.pt --video /完整路径/play.mp4
+```
+
+可加 `--case-json` 重放固定失败案例。视频叠加预测触地点、动作后足点及局部 patch 范围；
+实际触地仅用于显示和监督，不输入 actor。策略和 FPM 始终来自同一个 checkpoint。
+视频、trace、模型描述与物理费用均可追溯；下载示例（在本机执行）：
+
+```bash
+scp xingshenxu@192.168.1.140:/完整路径/play.mp4 ./
+```
+
+训练完成会自动对冻结 best 做两套终验；手动恢复中断的终验：
+
+```bash
+env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
+  --mode eval --suite final --device cuda:1 --output logs/a2_multiskill/r4_N8096
+```
+
+终验结果不能反过来选择另一个模型。手动评估和播放继续消耗同一项目评价预算。
+
+## 工程检查
+
+```bash
+python -m pytest tests/test_multiskill_*.py -q
+env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
+  --mode train --diagnostic --perception fpm --num-envs 24 --rounds 6 \
+  --device cuda:1 --output logs/a2_multiskill/r4_engineering_example
+```
+
+诊断必须使用独立目录，不具有正式准入资格。已实现不等于已训练达标；新教师替换 main
+仍需对应技能验收，本实现不会自动替换主分支权重。

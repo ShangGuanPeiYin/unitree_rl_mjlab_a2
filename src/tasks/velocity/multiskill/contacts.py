@@ -12,6 +12,94 @@ import torch
 FOOT_ORDER = ('FL', 'FR', 'RL', 'RR')
 
 
+def touchdown_contacts(geom, world, point, normal, force, foot_lookup,
+                       geom_scene, assigned_scenes):
+    """Independent raw 200 Hz contact channel; no safe/top-face filter.
+
+    Maximum positive vertical force selects a real contact point.  Exact ties
+    choose the smallest terrain geom id and then lexicographically smallest xyz.
+    """
+    n, device = len(assigned_scenes)*4, force.device
+    total = torch.zeros(n, device=device)
+    load = torch.zeros_like(total)
+    pieces = []
+    for side in (0, 1):
+        robot, ground = geom[:, side], geom[:, 1-side]
+        sign = 1. if side == 1 else -1.
+        foot = foot_lookup[robot]
+        use = (foot >= 0) & (geom_scene[ground] >= 0) & (geom_scene[ground] == assigned_scenes[world])
+        index = world[use]*4+foot[use]
+        upward = (force[use, 2]*sign).clamp_min(0)
+        total.index_add_(0, index, upward)
+        support = (normal[use, 2]*sign > .5) & (upward > 0)
+        index, upward = index[support], upward[support]
+        load.index_add_(0, index, upward)
+        pieces.append((index, upward, ground[use][support], point[use][support]))
+    index = torch.cat([p[0] for p in pieces])
+    upward = torch.cat([p[1] for p in pieces])
+    geom_id = torch.cat([p[2] for p in pieces])
+    positions = torch.cat([p[3] for p in pieces])
+    maximum = torch.zeros(n, device=device)
+    maximum.scatter_reduce_(0, index, upward, reduce='amax', include_self=True)
+    selected = upward == maximum[index]
+    sentinel = torch.iinfo(torch.long).max
+    best_geom = torch.full((n,), sentinel, dtype=torch.long, device=device)
+    best_geom.scatter_reduce_(0, index, torch.where(selected, geom_id, sentinel), reduce='amin', include_self=True)
+    selected &= geom_id == best_geom[index]
+    coordinate = []
+    for axis in range(3):
+        best = torch.full((n,), torch.inf, device=device)
+        best.scatter_reduce_(0, index, torch.where(selected, positions[:, axis], torch.inf), reduce='amin', include_self=True)
+        selected &= positions[:, axis] == best[index]
+        coordinate.append(torch.where(torch.isfinite(best), best, 0.))
+    return dict(total_upward=total.reshape(-1, 4), load_upward=load.reshape(-1, 4),
+                point=torch.stack(coordinate, -1).reshape(-1, 4, 3),
+                geom=torch.where(best_geom == sentinel, -1, best_geom).reshape(-1, 4))
+
+
+class TouchdownEvents:
+    """Four airborne physics steps arm; two loaded steps confirm first contact."""
+    def __init__(self, num_envs, device='cpu'):
+        self.device = torch.device(device)
+        shape = (num_envs, 4)
+        self.air = torch.zeros(shape, dtype=torch.long, device=device)
+        self.loaded = torch.zeros_like(self.air)
+        self.armed = torch.zeros(shape, dtype=torch.bool, device=device)
+        self.first_step = torch.zeros_like(self.air)
+        self.first_point = torch.zeros(*shape, 3, device=device)
+        self.last_physics_step = -1
+
+    def reset(self, ids):
+        self.air[ids] = 0
+        self.loaded[ids] = 0
+        self.armed[ids] = False
+        self.first_step[ids] = 0
+        self.first_point[ids] = 0
+
+    def update(self, sample, physics_step_id, episode_ids):
+        if physics_step_id <= self.last_physics_step:
+            raise RuntimeError('touchdown detector may update only once per new physics step')
+        self.last_physics_step = int(physics_step_id)
+        airborne = sample['total_upward'] < 2.
+        self.air = torch.where(airborne, self.air+1, 0)
+        self.armed |= self.air >= 4
+        loaded = (sample['load_upward'] > 5.) & self.armed
+        start = loaded & (self.loaded == 0)
+        self.first_step[start] = int(physics_step_id)
+        self.first_point[start] = sample['point'][start]
+        self.loaded = torch.where(loaded, self.loaded+1, 0)
+        fired = self.loaded >= 2
+        world, foot = fired.nonzero(as_tuple=True)
+        result = dict(world=world, foot=foot, position=self.first_point[world, foot].clone(),
+                      first_step=self.first_step[world, foot].clone(),
+                      confirmed_step=torch.full_like(world, int(physics_step_id)),
+                      episode_id=episode_ids[world].clone())
+        self.armed[fired] = False
+        self.air[fired] = 0
+        self.loaded[fired] = 0
+        return result
+
+
 def reduce_contacts(geom, world, point, normal, force, foot_lookup, nonfoot_lookup,
                     geom_scene, geom_top, geom_hfield, geom_tread, geom_platform,
                     assigned_scenes, num_links):
@@ -127,14 +215,17 @@ class ActualContacts:
         mjw.contact_force(self.sim.wp_model, data, self.ids, True, self.forces)
         valid = ((torch.arange(self.ids.size, device=self.device) < count) &
                  ((wp.to_torch(data.contact.type) & 1) != 0))
-        result = reduce_contacts(wp.to_torch(data.contact.geom)[valid].long(),
-            wp.to_torch(data.contact.worldid)[valid].long(), wp.to_torch(data.contact.pos)[valid],
-            wp.to_torch(data.contact.frame)[valid, 0], wp.to_torch(self.forces)[valid, :3],
+        raw = (wp.to_torch(data.contact.geom)[valid].long(),
+               wp.to_torch(data.contact.worldid)[valid].long(), wp.to_torch(data.contact.pos)[valid],
+               wp.to_torch(data.contact.frame)[valid, 0], wp.to_torch(self.forces)[valid, :3])
+        result = reduce_contacts(*raw,
             self.foot_lookup, self.nonfoot_lookup, self.geom_scene, self.geom_top,
             self.geom_hfield, self.geom_tread, self.geom_platform, assigned_scenes, len(self.link_names))
         for key, value in result.items():
             setattr(self, key, value)
         if physics_dt is not None:
+            self.touchdown_sample = touchdown_contacts(*raw, self.foot_lookup,
+                                                       self.geom_scene, assigned_scenes)
             hit = self.link_force.norm(dim=-1) > 10.
             self.nonfoot_duration = torch.where(hit, self.nonfoot_duration+physics_dt, 0.)
         return self

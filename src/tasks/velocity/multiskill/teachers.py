@@ -18,10 +18,10 @@ from .evaluation import PROTOCOL as GRADER_PROTOCOL
 from ..v10.teachers import BlindTeacher, blind_adapter_configuration
 from ..v10.checkpoint import atomic_json, sha256
 
-PROTOCOL = 'a2-multiskill-r3-teacher-qualification-v1'
+PROTOCOL = 'a2-multiskill-r4-teacher-qualification-v1'
 OBSERVATION_CONTRACT = dict(proprio=45,history=[5,45],heightmap=[3,40,30],route_error=3,
     free_route='neutral_0_0_1',platform_route='external_fixed_reference_odometry',
-    map='native_cell_center_yaw_frame_highest_surface',chain_labels='disabled',
+    map='clean_legacy_crop_48x30_x8_to48_native_encoding',chain_labels='disabled',
     private_eth_command='v10-positive-forward-yaw-adapter',
     zero_scope='isolated_static_start_or_qualified_positive_straight_stop_only')
 
@@ -34,7 +34,7 @@ def qualification_identity(code_sha256, seed=42):
                 s1_sha256=spec.S1_SHA256,eth_sha256=spec.ETH_SHA256,
                 manifest_sha256=cases.digest(manifest),grader_protocol=GRADER_PROTOCOL,
                 observation_contract=copy.deepcopy(OBSERVATION_CONTRACT),
-                adapter=blind_adapter_configuration(),geometry_contract='r3-rise-run-scene-contact-heightfield-v1')
+                adapter=blind_adapter_configuration(),geometry_contract='r4-rise-run-scene-contact-heightfield-v1')
 
 
 def load_stairs(device='cpu'):

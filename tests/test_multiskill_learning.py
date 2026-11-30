@@ -34,8 +34,12 @@ def observations(n=24):
     terrain = torch.rand(n, 3, 40, 30)
     terrain[:, 1] = 1.
     terrain[:, 2] = 0.
+    full=torch.rand(n,3,48,30)
     return dict(proprio=p, history=p[:, None].repeat(1, 5, 1), heightmap=terrain,
-                route_error=torch.tensor([0., 0., 1.]).expand(n, 3).clone(), privileged=privileged)
+                route_error=torch.tensor([0., 0., 1.]).expand(n, 3).clone(), privileged=privileged,
+                full_heightmap=full,published_heightmap=full.clone(),
+                future_patches=torch.rand(n,4,3,7,7),support_patches=torch.rand(n,4,3,5,5),
+                future_xy=torch.zeros(n,4,2),support_xy=torch.zeros(n,4,2),event_score=torch.ones(n,4))
 
 
 class TinyActor(nn.Module):
@@ -119,7 +123,7 @@ def test_round400_loader_preserves_actor_and_source_identity():
     model, teacher = create_models(device='cpu')
     assert torch.equal(rng, torch.get_rng_state())
     source = torch.load(spec.S1_PATH, map_location='cpu', weights_only=False)['model']
-    assert set(model.state_dict()) == set(source)
+    assert set(source)<set(model.state_dict())
     for key, value in source.items():
         assert torch.equal(value, teacher.state_dict()[key]), key
         if key.startswith('actor.') or key == 'std':
@@ -128,6 +132,8 @@ def test_round400_loader_preserves_actor_and_source_identity():
             continue
         elif key in ('critic.6.weight', 'critic.6.bias'):
             assert torch.count_nonzero(model.state_dict()[key]) == 0
+        elif key=='critic_map_encoder.7.weight':
+            assert model.state_dict()[key].shape==(64,768)
         else:
             assert torch.equal(value, model.state_dict()[key]), key
     obs = observations(4)
@@ -148,7 +154,7 @@ def test_real_calibration_updates_critic_and_uses_same_history_statistics():
     raw = torch.cat((obs['proprio'], obs['privileged']), -1)
     for number in range(1, 6):
         result = learner.update(dict(phase='CALIBRATE', round=number,
-            physical_samples=len(raw), calibration_raw=raw), number)
+            physical_samples=len(raw), calibration_raw=raw,perception=model.checkpoint_metadata()), number)
         assert result['updates'] == 0
         assert result['calibration_samples'] == number*len(raw)
     norm = model.critic_normalizer

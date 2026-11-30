@@ -8,11 +8,12 @@ import torch
 
 from .model import (CALIBRATION_ROUNDS, CRITIC_WARMUP_ROUNDS,
                     create_models, phase_for_round)
+from .fpm_supervision import PerceptionSupervisor
 
 PPO_SETTINGS = dict(learning_rate=3e-5, epochs=5, minibatches=4,
                     gamma=.99, gae_lambda=.95, clip=.2, value_clip=.2,
                     value_coefficient=1., entropy_coefficient=.003,
-                    s1_bc_coefficient=.05, eth_bc_coefficient=.1,
+                    s1_bc_coefficient=.02, eth_bc_coefficient=.05,
                     max_grad_norm=1., max_kl=.02,
                     adam_betas=(.9, .999), adam_eps=1e-8, weight_decay=0.)
 DOMAIN_NAMES = {0: 'none', 1: 'S1', 2: 'ETH'}
@@ -88,7 +89,7 @@ def _current_cases(env):
 def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
                     before_step: Callable[[int, int], None] | None = None,
                     on_step: Callable[[int, int], None] | None = None,
-                    round_number=None):
+                    round_number=None,fpm_collector=None):
     """Sample the current policy in *every* lane; teacher targets are auxiliary.
 
     Call ``learner.prepare_round(number)`` first. During calibration, only raw
@@ -109,6 +110,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     total = n*horizon
     calibration = phase == 'CALIBRATE'
     rollout = dict(phase=phase, round=number, physical_samples=total, horizon=horizon, num_envs=n)
+    if hasattr(model,'checkpoint_metadata'):
+        rollout['perception']=model.checkpoint_metadata()
     if calibration:
         rollout['calibration_raw'] = torch.empty(total, 80)
     else:
@@ -127,6 +130,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     completed = successful = 0
     for control in range(horizon):
         obs = env.observe()
+        recorded=fpm_collector.capture_before_step(env) if fpm_collector is not None else None
+        teacher_obs=env.teacher_observe() if teachers is not None and hasattr(env,'teacher_observe') else obs
         start = control*n
         cases = _current_cases(env)
         roles = [str(c.get('task', 'unknown')) for c in cases]
@@ -151,13 +156,15 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
         for part in ids.split(microbatch):
             batch = _obs_at(obs, part, device)
             distribution = model.action_distribution(batch)
+            if calibration and hasattr(model,'calibrate_features'):
+                model.calibrate_features(batch)
             sampled = distribution.sample()
             action[part.to(device)] = sampled
             if not calibration:
                 values[control, part] = model.evaluate(batch).flatten().cpu()
                 log_probs[control, part] = distribution.log_prob(sampled).sum(-1).cpu()
-            if phase == 'PPO' and teachers is not None:
-                labels, domains = teachers.label_batch(batch, [cases[i] for i in part.tolist()])
+            if not calibration and teachers is not None:
+                labels, domains = teachers.label_batch(_obs_at(teacher_obs,part,device), [cases[i] for i in part.tolist()])
                 if labels.shape != (len(part), 12) or domains.shape != (len(part),):
                     raise ValueError('teacher labels/domain batch shape mismatch')
                 domains = domains.detach().long().cpu()
@@ -175,6 +182,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
         if before_step is not None:
             before_step(control, n)
         _, reward, done, info = env.step(action)
+        if fpm_collector is not None:
+            fpm_collector.record_step(recorded,info,number)
         if on_step is not None:
             on_step(control, n)
         if reward.shape != (n,) or done.shape != (n,) or done.dtype != torch.bool:
@@ -214,7 +223,7 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
         selected = role_ids == key
         per_task[role]['mean_reward'] = float(flat_rewards[selected].mean())
     bc_counts = {name: int(domain_counts.get(key, 0)) for key, name in DOMAIN_NAMES.items()}
-    if phase != 'PPO' or teachers is None:
+    if calibration or teachers is None:
         bc_counts['none'] = total
     saturation = {}
     if hasattr(model, 'normalizer_saturation'):
@@ -223,7 +232,7 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     stats = dict(physical_samples=total, on_policy_samples=total, phase=phase,
                  completed_episodes=completed, successful_episodes=successful, per_task=per_task,
                  bc_counts=bc_counts, empty_bc_domains=[name for name in ('S1', 'ETH') if not bc_counts[name]],
-                 teacher_labels_enabled=phase == 'PPO' and teachers is not None,
+                 teacher_labels_enabled=not calibration and teachers is not None,
                  normalizer_saturation=saturation)
     return rollout, stats
 
@@ -243,8 +252,25 @@ class MultiskillLearner:
         self.policy_updates = 0
         self.value_updates = 0
         self.source_std = getattr(model, 'source_std', model.std).detach().float().cpu().clone()
+        self.supervisor=PerceptionSupervisor(model,seed) if hasattr(model,'perception_state') else None
         if self.source_std.shape != (12,) or not torch.isfinite(self.source_std).all() or (self.source_std <= 0).any():
             raise ValueError('invalid immutable source action standard deviation')
+
+    def before_rollout(self,env,number):
+        self.prepare_round(number)
+        if self.supervisor is not None:self.supervisor.before_rollout(env,number)
+
+    def capture_before_step(self,env):
+        return self.supervisor.capture(env) if self.supervisor is not None else None
+
+    def record_step(self,snapshot,info,number):
+        if self.supervisor is not None:self.supervisor.record(snapshot,info,number)
+
+    def after_round(self,env,number):
+        return self.supervisor.after_round(env,number) if self.supervisor is not None else {}
+
+    def clear_perception_evidence(self,reason):
+        if self.supervisor is not None:self.supervisor.clear(reason)
 
     def prepare_round(self, number):
         phase_for_round(number)
@@ -259,6 +285,8 @@ class MultiskillLearner:
         phase = self.prepare_round(round_number)
         if rollout.get('round') != round_number or rollout.get('phase') != phase:
             raise ValueError('rollout phase/round differs from prepared learning phase')
+        if hasattr(self.model,'checkpoint_metadata') and rollout.get('perception')!=self.model.checkpoint_metadata():
+            raise ValueError('rollout perception version changed before PPO update')
         if phase == 'CALIBRATE':
             raw = rollout['calibration_raw']
             if raw.shape != (rollout['physical_samples'], 80):
@@ -285,7 +313,8 @@ class MultiskillLearner:
         adv = rollout['advantages']
         adv_mean, adv_std = adv.mean(), adv.std(unbiased=False)
         joint = phase == 'PPO'
-        totals = dict(policy=0., value=0., entropy=0., s1_bc=0., eth_bc=0., kl=0., grad_norm=0.)
+        totals = dict(policy=0., value=0., entropy=0., s1_bc=0., eth_bc=0., kl=0., grad_norm=0.,
+                      feature=0.,shadow=0.)
         updates = 0
         stop_kl = None
         sigma = self.source_std.to(device)
@@ -304,6 +333,10 @@ class MultiskillLearner:
                     clipped = old_value+(prediction-old_value).clamp(-PPO_SETTINGS['value_clip'], PPO_SETTINGS['value_clip'])
                     value_loss = torch.maximum((prediction-target).square(), (clipped-target).square()).sum()/count
                     loss = value_loss*PPO_SETTINGS['value_coefficient']
+                    if hasattr(self.model,'new_features') and self.model.alpha<1.:
+                        znew=self.model.new_features(obs);zold=self.model.source_features(obs)
+                        feature=.1*(1-self.model.alpha)*((znew-zold)/self.model.feature_scale()).square().sum()/(count*64)
+                        loss=loss+feature;batch['feature']+=float(feature.detach())
                     batch['value'] += float(value_loss.detach())
                     if joint:
                         dist = self.model.action_distribution(obs)
@@ -324,21 +357,27 @@ class MultiskillLearner:
                     self.optimizer.zero_grad(set_to_none=True)
                     stop_kl = batch['kl']
                     break
-                if joint:
+                if joint or hasattr(self.model,'shadow_action'):
                     # Query labels were frozen during collection. Each qualified
                     # domain has its own denominator and can never bypass KL stop.
                     for domain, key, coefficient in ((1, 's1_bc', PPO_SETTINGS['s1_bc_coefficient']),
                                                       (2, 'eth_bc', PPO_SETTINGS['eth_bc_coefficient'])):
+                        coefficient*=max(0.,(500-round_number)/449) if joint else 1.
+                        if coefficient==0.:continue
                         selected = ids[domains[ids] == domain]
                         for part in selected.split(self.microbatch):
                             if not len(part):
                                 continue
-                            prediction = self.model(_obs_at(rollout['obs'], part, device))
+                            obs=_obs_at(rollout['obs'],part,device)
                             target = rollout['bc_targets'][part].to(device)
-                            bc = coefficient*((prediction-target).square()/(2*sigma.square())).sum()/(12*len(selected))
-                            _finite(bc, 'teacher BC loss')
-                            bc.backward()
-                            batch[key] += float(bc.detach())
+                            if joint:
+                                prediction=self.model(obs)
+                                bc=coefficient*((prediction-target).square()/(2*sigma.square())).sum()/(12*len(selected))
+                                _finite(bc,'teacher BC loss');bc.backward();batch[key]+=float(bc.detach())
+                            if hasattr(self.model,'shadow_action') and self.model.alpha<1.:
+                                prediction=self.model.shadow_action(obs)
+                                shadow=coefficient*((prediction-target).square()/(2*sigma.square())).sum()/(12*len(selected))
+                                _finite(shadow,'shadow migration loss');shadow.backward();batch['shadow']+=float(shadow.detach())
                 grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
                 self.optimizer.step()
                 if joint:
@@ -368,15 +407,16 @@ class MultiskillLearner:
         return metrics
 
     def state_dict(self):
-        return dict(schema='a2-multiskill-learner-v1', settings=dict(PPO_SETTINGS),
+        return dict(schema='a2-multiskill-learner-r4-v1', settings=dict(PPO_SETTINGS),
                     optimizer=self.optimizer.state_dict(), rng=self.rng.get_state(),
                     last_round=self.last_round, microbatch=self.microbatch,
                     policy_updates=self.policy_updates, value_updates=self.value_updates,
                     source_std=self.source_std.clone(),
-                    calibration=self.model.critic_normalizer.calibration_state_dict())
+                    calibration=self.model.critic_normalizer.calibration_state_dict(),
+                    perception_supervisor=self.supervisor.state_dict() if self.supervisor is not None else None)
 
     def load_state_dict(self, state):
-        if (state.get('schema') != 'a2-multiskill-learner-v1' or state.get('settings') != PPO_SETTINGS
+        if (state.get('schema') != 'a2-multiskill-learner-r4-v1' or state.get('settings') != PPO_SETTINGS
                 or state.get('microbatch') != self.microbatch):
             raise ValueError('learner identity/settings differ from checkpoint')
         for key in ('last_round', 'policy_updates', 'value_updates'):
@@ -405,3 +445,5 @@ class MultiskillLearner:
         self.policy_updates = state['policy_updates']
         self.value_updates = state['value_updates']
         self.model.set_training_round(max(1, self.last_round))
+        if self.supervisor is not None:
+            self.supervisor.load_state_dict(state['perception_supervisor'])
