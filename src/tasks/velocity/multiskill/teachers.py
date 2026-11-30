@@ -1,4 +1,4 @@
-"""Frozen teachers with explicit, current-environment domain qualifications.
+"""Frozen teachers enabled by measured qualifications or explicit user trust.
 
 No legacy V10 admission file is consulted.  Labels are auxiliary targets on
 the learner's actual observations and never control a PPO sampling lane.
@@ -19,6 +19,7 @@ from ..v10.teachers import BlindTeacher, blind_adapter_configuration
 from ..v10.checkpoint import atomic_json, sha256
 
 PROTOCOL = 'a2-multiskill-r4-teacher-qualification-v1'
+TRUST_PROTOCOL = 'a2-multiskill-r4-user-trusted-teachers-v1'
 OBSERVATION_CONTRACT = dict(proprio=45,history=[5,45],heightmap=[3,40,30],route_error=3,
     free_route='neutral_0_0_1',platform_route='external_fixed_reference_odometry',
     map='clean_legacy_crop_48x30_x8_to48_native_encoding',chain_labels='disabled',
@@ -46,7 +47,7 @@ def load_stairs(device='cpu'):
 
 
 def _check_receipt(receipt,identity=None):
-    if not isinstance(receipt,dict) or receipt.get('protocol')!=PROTOCOL:
+    if not isinstance(receipt,dict) or receipt.get('protocol') not in (PROTOCOL,TRUST_PROTOCOL):
         raise ValueError('no current multiskill qualification receipt')
     binding=receipt.get('binding')
     if not isinstance(binding,dict) or binding.get('protocol')!=PROTOCOL:
@@ -57,10 +58,18 @@ def _check_receipt(receipt,identity=None):
     payload={k:v for k,v in receipt.items() if k!='receipt_sha256'}
     if receipt.get('receipt_sha256')!=cases.digest(payload):
         raise ValueError('qualification receipt digest mismatch')
-    domains=receipt.get('domains',{})
     expected_groups=defaultdict(set)
     for group in cases.qualification_groups():
         expected_groups[cases.qualification_domain(group)].add(group['group_id'])
+    if receipt['protocol']==TRUST_PROTOCOL:
+        allowed={'protocol','source','evaluated','binding','enabled_domains',
+                 'evaluation_physical_samples','receipt_sha256'}
+        if (set(receipt)!=allowed or receipt.get('source')!='user_assertion'
+            or receipt.get('evaluated') is not False or receipt.get('evaluation_physical_samples')!=0
+            or receipt.get('enabled_domains')!=sorted(expected_groups)):
+            raise ValueError('invalid user-trusted teacher receipt; it cannot claim evaluation evidence')
+        return set(receipt['enabled_domains'])
+    domains=receipt.get('domains',{})
     if set(domains)!=set(expected_groups):raise ValueError('missing qualification domains')
     actual=sorted(key for key,row in domains.items() if row.get('passed',False))
     if sorted(receipt.get('qualified_domains',[]))!=actual:
@@ -73,6 +82,34 @@ def _check_receipt(receipt,identity=None):
     if receipt.get('s1_passed')!=domains['S1/up']['passed']:
         raise ValueError('S1 qualification status differs from evidence')
     return set(actual)
+
+
+def trust_teachers(output,*,code_sha256,seed=42):
+    """Enable existing teacher domains at the user's request without sampling.
+
+    The receipt records an explicit assumption, never synthetic qualification
+    scores. Existing measured and partial evaluation artifacts are preserved.
+    """
+    for name,path,expected in (('S1',spec.S1_PATH,spec.S1_SHA256),
+                               ('ETH',spec.ETH_PATH,spec.ETH_SHA256)):
+        if not Path(path).is_file() or sha256(path)!=expected:
+            raise ValueError(f'{name} source identity mismatch')
+    binding=qualification_identity(code_sha256,seed)
+    output=Path(output)
+    path=output/'trusted_teachers.json'
+    if path.exists():
+        receipt=json.loads(path.read_text())
+        if receipt.get('protocol')!=TRUST_PROTOCOL:
+            raise ValueError('trusted teacher cache has a different source')
+        _check_receipt(receipt,binding)
+        return receipt
+    receipt=dict(protocol=TRUST_PROTOCOL,source='user_assertion',evaluated=False,
+                 binding=binding,enabled_domains=sorted({cases.qualification_domain(group)
+                     for group in cases.qualification_groups()}),evaluation_physical_samples=0)
+    receipt['receipt_sha256']=cases.digest(receipt)
+    _check_receipt(receipt,binding)
+    atomic_json(path,receipt)
+    return receipt
 
 
 class TeacherBank(nn.Module):

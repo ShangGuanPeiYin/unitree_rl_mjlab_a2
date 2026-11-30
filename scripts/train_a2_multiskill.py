@@ -17,6 +17,8 @@ def parser():
     p.add_argument('--mode', choices=('check', 'pilot', 'train', 'eval', 'play'), default='check')
     p.add_argument('--perception', choices=ARMS, help='Diagnostic arm, or assert the frozen selected/checkpoint arm')
     p.add_argument('--pilot-only', action='store_true', help='Finish the three-arm pilot and selection without continuing the winner')
+    p.add_argument('--skip-teacher-evaluation', action='store_true',
+        help='Trust the fixed teachers as requested by the user; enable their existing auxiliary domains without qualification sampling')
     p.add_argument('--device', default='cuda:1')
     p.add_argument('--num-envs', type=int, default=8096)
     p.add_argument('--rollout', type=int, default=48)
@@ -43,6 +45,8 @@ def validate_arguments(args):
         raise ValueError('positive thread count and nonnegative stop-after required')
     if args.pilot_only and args.mode != 'pilot':
         raise ValueError('--pilot-only requires --mode pilot')
+    if args.skip_teacher_evaluation and args.mode not in ('check', 'pilot', 'train'):
+        raise ValueError('--skip-teacher-evaluation belongs to check/pilot/train')
     if args.mode == 'pilot' and (args.diagnostic or args.perception is not None or args.stop_after is not None):
         raise ValueError('the formal pilot always runs full/heuristic/fpm in order to round 300')
     if args.checkpoint is not None and args.mode not in ('eval', 'play'):
@@ -220,7 +224,7 @@ def main(argv=None):
     from src.tasks.velocity.multiskill.state import identity
     config = TrainConfig(num_envs=args.num_envs, rollout=args.rollout, seed=args.seed,
         rounds=args.rounds, device=args.device, diagnostic=args.diagnostic,
-        perception=args.perception or 'fpm').validate()
+        perception=args.perception or 'fpm', skip_teacher_evaluation=args.skip_teacher_evaluation).validate()
     if args.mode == 'check':
         print(json.dumps(check_report(config, project), indent=2))
         return 0

@@ -39,6 +39,21 @@ def test_default_cli_is_cpu_check_and_shared_r4_project():
     assert args.mode == 'check' and args.perception is None
     assert args.output == ROOT/'logs/a2_multiskill/r4_N8096'
     assert (args.num_envs,args.rollout,args.rounds,args.seed,args.device) == (8096,48,4000,42,'cuda:1')
+    assert args.skip_teacher_evaluation is False
+
+
+def test_explicit_teacher_trust_reaches_config_and_is_not_an_eval_override(monkeypatch,capsys):
+    seen=[]
+    def check(config, project):
+        seen.append(config)
+        return dict(passed=True, teacher_evaluation_skipped=config.skip_teacher_evaluation)
+    monkeypatch.setattr(cli,'check_report',check)
+    assert cli.main(['--mode','check','--skip-teacher-evaluation']) == 0
+    assert seen[0].skip_teacher_evaluation is True
+    assert json.loads(capsys.readouterr().out)['teacher_evaluation_skipped']
+    for mode in ('eval','play'):
+        with pytest.raises(ValueError,match='check/pilot/train'):
+            cli.validate_arguments(cli.parser().parse_args(['--mode',mode,'--skip-teacher-evaluation']))
 
 
 @pytest.mark.parametrize('argv', [

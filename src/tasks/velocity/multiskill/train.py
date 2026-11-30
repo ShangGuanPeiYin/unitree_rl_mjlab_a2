@@ -199,7 +199,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
           selection=None, diagnostic_stage='A', diagnostic_level=0):
     from .env import MultiskillEnv
     from .learning import MultiskillLearner, collect_rollout, create_models
-    from .teachers import TeacherBank, qualify_teachers
+    from .teachers import TeacherBank, qualify_teachers, trust_teachers
     from .evaluation import run_evaluation, EvaluationCosts
     from .experiments import pilot_schedule, pressure_due, candidate_eligible, pilot_rank
 
@@ -325,7 +325,13 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
 
     try:
         with monitor:
-            if not config.diagnostic:
+            if config.skip_teacher_evaluation:
+                qualification = trust_teachers(project / 'teacher_qualification',
+                    code_sha256=expected['code_sha256'], seed=config.seed)
+                atomic_json(output / 'status.json', emit('teacher_evaluation_skipped',
+                    source='user_assertion', evaluated=False,
+                    enabled_domains=qualification['enabled_domains'], physical_samples=0))
+            elif not config.diagnostic:
                 def progress(row):
                     atomic_json(output / 'status.json', emit('teacher_qualification_progress', **row))
                     monitor.check()

@@ -5,6 +5,10 @@
 运行依赖。保留 G-only、8096/cuda:1/rollout48/seed42；不替换 main 教师。
 R3 工程基线 d628a01，54 CPU tests pass；小批 GPU 验证不构成 R4 资源或技能证据。
 
+2026-11-30 用户后续明确取消教师资格评估：新增 `--skip-teacher-evaluation`，信任当前固定权重并启用
+原有窄范围辅助域，保存独立 `source=user_assertion/evaluated=false` 记录，不伪造评估通过。
+学生开发/压力/终验、资源检查与既有费用保留；该选项写入实验身份，不能在恢复时默默切换。
+
 ## 任务、课程、预算
 
 - 沿用既有真实几何、任务、奖励、234 final groups / 198 C dev groups、每组100/20及98%/90%

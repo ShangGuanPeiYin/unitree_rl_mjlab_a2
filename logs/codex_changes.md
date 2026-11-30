@@ -5545,3 +5545,11 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 费用：本次共享evaluation账本charged=executed445922、uncertain0，其中engineering443904、play2018；默认r4_N8096仅预置身份/预算并链接承接该账本，没有清零费用、资格采样或正式训练。GPU0原任务继续，未动主main权重。
 - 尚未执行：正式三臂300轮、正常迁移后的8096连续5轮资源准入、8096满ring+拟合并存资源证明、完整多技能训练及最终验收。权重、运行产物、视频不入Git；详细本机证据路径见验证文档。
 
+## 2026-11-30 按用户要求跳过 R4 教师资格评估
+- 用户明确要求：教师没有问题，不需要评估，已手动中断。确认服务器无Python训练进程；r4_N8096学习费用为0、无checkpoint，状态KeyboardInterrupt，S1已完成27组、ETH停在40/100组。
+- 文件：multiskill/spec.py、teachers.py、train.py、scripts/train_a2_multiskill.py；相应teacher/CLI/skip-teachers测试；R4使用说明与实现合同。
+- 修改：新增--skip-teacher-evaluation及绑定到实验身份的布尔字段。明确选择后直接记录用户信任并进入训练初始化，不调用教师资格物理评估。TeacherBank保留原S1上楼与ETH窄域辅助；不扩大到DOWN/ROUGH/CHAIN/侧向/倒走/转向。单独trusted_teachers.json使用source=user_assertion、evaluated=false、evaluation_physical_samples=0，校验两权重SHA与缓存绑定，不生成虚假的通过、组分数或评估报告。
+- 继续执行学生开发/压力/最终评估、PPO、FPM与原预算；不修改main流程，也不重启用户中断的任务。
+- 服务器准备：创建r4_N8096_trusted身份和用户信任记录，评价账本链接原r4_N8096实际共享账本，continuation.json记录来源；charged2039542、executed2039522、uncertain20原样保留，不退款、不清零。原教师评估目录保留，学习从第0轮开始，正式训练尚未启动。
+- 验证：31项相关CPU测试通过（31.58秒），包括三臂禁止任何teacher eval仍到达学习初始化、信任记录/权重/域边界、CLI和恢复身份；独立审核10项定向测试通过，代码复核无阻断项。git diff --check通过。本次未运行GPU或新增教师采样，未重跑未受影响的物理/PPO测试。
+

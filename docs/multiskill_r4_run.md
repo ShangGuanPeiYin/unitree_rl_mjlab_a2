@@ -11,7 +11,7 @@
 ```bash
 conda activate a2
 cd ~/research/unitree_rl_mjlab_a2_multiskill
-env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py --mode check
+env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py --mode check --skip-teacher-evaluation
 ```
 
 `check` 仅检查文件、模型、预算与固定案例，不采样、不签发资源或技能合格证明。
@@ -19,12 +19,18 @@ env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py --mode check
 
 正式流程使用同一个命令启动或恢复：
 
-本服务器的默认输出目录已预置实验身份，并承接本次工程检查的共享费用；尚未开始正式采样。
+用户已要求信任现有教师、跳过教师资格采样。使用 `--skip-teacher-evaluation` 保留原有教师辅助域，
+直接进入训练初始化；记录来源为用户确认，不生成教师评估通过分数。学生开发/压力/最终评估继续按原方案执行。
+该选项属于实验身份，启动和恢复都需保持一致。
+
+本服务器的 `r4_N8096_trusted` 目录承接原 `r4_N8096` 的评价账本，保留此前已花费及中断不确定费用。
+旧目录的教师测试和中断状态保留；中断时正式学习费用为0、没有训练checkpoint，新目录从第0轮开始。
 
 ```bash
 env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
-  --mode pilot --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
-  --output logs/a2_multiskill/r4_N8096
+  --mode pilot --skip-teacher-evaluation \
+  --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
+  --output logs/a2_multiskill/r4_N8096_trusted
 ```
 
 它依次运行 Full、Heuristic、FPM 各 300 轮 A0 对照。只有满足迁移、真实资源、
@@ -37,8 +43,9 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
 
 ```bash
 env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
-  --mode train --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
-  --output logs/a2_multiskill/r4_N8096
+  --mode train --skip-teacher-evaluation \
+  --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
+  --output logs/a2_multiskill/r4_N8096_trusted
 ```
 
 `--stop-after` 指全局完成轮数，不改变实验身份。恢复物理环境时新开 episode，
@@ -49,7 +56,8 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
 
 - `evaluation_budget.json`：预先冻结全部评估调用上界 458155160，硬上限 500000000。
 - `learning_costs.jsonl`、`evaluation_costs.jsonl`：项目共享费用，包含 padding、崩溃不确定步。
-- `teacher_qualification/`：三路共用资格；失败只关闭对应教师辅助项。
+- `teacher_qualification/trusted_teachers.json`：跳过教师评估时三路共用的用户确认记录，`evaluated=false`，含权重与代码绑定；不声称测量通过。
+- 不带跳过选项的新实验仍可执行原有教师资格流程，失败只关闭对应教师辅助项。
 - `arms/<arm>/progress.json`、`metrics.jsonl`：当前课程、物理采样、损失、FPM 标签数量、发布门槛、alpha、资源。
 - `arms/<arm>/round_*.pt`：每轮不可变快照；`latest.pt` 指最新恢复点。
 - `arms/<arm>/resource_admission_*.json`：该难度实测证明；必须 alpha=1 后实际执行 5 轮联合 PPO 并完成恢复检查。FPM 另需完整 ring、拟合和 shadow 路径。
@@ -66,7 +74,7 @@ alpha=0 表示仍使用源 S1 地图特征桥接，alpha=1 才是新感知路径
 
 ```bash
 env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
-  --mode play --device cuda:1 --output logs/a2_multiskill/r4_N8096 \
+  --mode play --device cuda:1 --output logs/a2_multiskill/r4_N8096_trusted \
   --checkpoint /完整路径/round_XXXXXX_XXX.pt --video /完整路径/play.mp4
 ```
 
@@ -82,7 +90,7 @@ scp xingshenxu@192.168.1.140:/完整路径/play.mp4 ./
 
 ```bash
 env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
-  --mode eval --suite final --device cuda:1 --output logs/a2_multiskill/r4_N8096
+  --mode eval --suite final --device cuda:1 --output logs/a2_multiskill/r4_N8096_trusted
 ```
 
 终验结果不能反过来选择另一个模型。手动评估和播放继续消耗同一项目评价预算。

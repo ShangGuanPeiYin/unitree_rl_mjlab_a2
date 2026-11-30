@@ -54,6 +54,7 @@ class TrainConfig:
     microbatch: int = 256
     diagnostic: bool = False
     perception: str = 'fpm'
+    skip_teacher_evaluation: bool = False
 
     def validate(self):
         if type(self.num_envs) is not int or self.num_envs < 6:
@@ -62,6 +63,8 @@ class TrainConfig:
             raise ValueError('R4 requires rollout=48, microbatch=256, seed=42, positive rounds')
         if self.perception not in PERCEPTIONS:
             raise ValueError('unknown R4 perception mode')
+        if type(self.skip_teacher_evaluation) is not bool:
+            raise ValueError('skip_teacher_evaluation must be a boolean')
         if not self.device.startswith('cuda:') or not self.device[5:].isdigit():
             raise ValueError('select an explicit CUDA logical device')
         if not self.diagnostic and (self.num_envs != 8096 or self.rounds != 4000):
