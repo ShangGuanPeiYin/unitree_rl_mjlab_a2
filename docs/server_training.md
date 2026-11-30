@@ -29,9 +29,26 @@ python -m pip install --editable .
 python scripts/restore_server_bundle.py --root "$PWD"
 ```
 
-公开fork不支持Git LFS上传，因此所需权重通过同仓库Release附件提供，main包含SHA256清单与校验还原脚本。
+公开fork不支持Git LFS上传。上述历史 Release 提供 ETH、S2 及费用台账，main 包含校验还原脚本；2026-11-30 晋升的新楼梯教师是服务器本地文件，不包含在该 Release 或 Git 中，新机器还需单独传入下节指定文件。
 
-保留ETH盲走教师（4.5MiB）、S1楼梯教师（约15MiB，logs/good/s1_latest.pt随git pull下载）与S2学生初始化权重（8.5MiB），以及压缩的历史学习/评估费用台账。第50轮学生checkpoint及其2940MiB replay按用户要求移除，不再上传、下载或恢复。中间评估轨迹、视频、调试缓存和其他历史模型不包含在迁移包中。
+保留 ETH 盲走教师（4.5MiB）、S2 学生初始化权重（8.5MiB），以及压缩的历史学习/评估费用台账。原始 S1 `logs/good/s1_latest.pt` 随 Git 保留，作为历史来源；当前楼梯教师使用下节专项训练产物。第50轮学生checkpoint及其2940MiB replay按用户要求移除，不再上传、下载或恢复。中间评估轨迹、视频、调试缓存和其他历史模型不包含在迁移包中。
+
+## 当前楼梯教师：S1 专项训练第 400 轮
+
+2026-11-30 按用户“楼梯达标后替换 main 教师”的要求，使用独立 worktree 中第 400 轮 checkpoint 的原始字节。当前服务器已复制到 `weights/a2_v10/s1_stairs_round000400_96ba85a5.pt`（8,683,967 字节）；该路径受 `.gitignore` 排除，`git pull` 不会下载这份新权重。
+
+```text
+STAIRS_SHA256
+96ba85a5885dbadf407f5d16af56b0b162e688f9c322bd984eae2d2d784098e6
+```
+
+来源：`~/research/unitree_rl_mjlab_a2_s1_stairs/logs/s1_stairs/s1_width_8096/round_000400.pt`。同目录 `manual_final/paired_result.json` 的 SHA256 为 `ca82f10fb218b9f3c5c89ea9181a4396ee935b674189c5256c845b28379ea0d9`：平台宽度 0.8/1.0/1.2/1.6/2.4/3.2/4.0 m × 10/20/40 级 × 0.3/0.5/0.6 m/s，共 63 组，每组 100/100，总计 6300/6300，达到每组至少 98/100 的楼梯终验标准。
+
+这份终验只证明上楼梯及登顶，不声明新 S1 的平台行走、停车能力。main 的 `S_ROUTE` 在登顶前使用新 S1；平地、独立平台及登顶后的行走/停车仍由 ETH 盲走教师负责。学生仍从 S2 `logs/good/s2_1_latest.pt` 初始化（SHA256 `b3f31d1e7197654984a513ec6d9c38030a92852a09061aa748c9615670684831`）。原始 S1 文件、ETH 权重、S2 权重均未覆盖。
+
+新服务器需将上述原始 checkpoint 单独复制到指定 `weights/a2_v10/` 路径，再用 `sha256sum weights/a2_v10/s1_stairs_round000400_96ba85a5.pt` 对照完整 SHA256。不要重新序列化或导出替代原文件；入口会拒绝 SHA 不一致的权重。
+
+专项楼梯终验不替代 main 双教师准入。尚未学习的旧 main 运行需使用下节 `--reevaluate-teachers` 重新采样 D1/D2/D3 的 A/B 六套门禁；历史费用保留。main 的 8096 环境资源仍未验证，不能沿用专项 worktree 的资源结果。
 
 ## 从第0轮开始训练
 
@@ -59,7 +76,7 @@ A2_PYTHON=python bash scripts/run_sds_manual.sh --mode check --device cuda:0 --n
 
 恢复脚本拒绝覆盖不同内容的现有文件。已下载旧版本的用户可删除 server_bundle/resume50.pt.part000、part001、part002；请勿覆盖已有更新的费用台账。
 
-楼梯教师已按用户要求由S2切换为S1；学生仍用S2初始化。旧源码/教师身份的执行配置或评估结果不会直接复用。已启动旧S2 run的机器需明确迁移其运行状态，本次修改不自动丢弃已有学习进度。
+楼梯教师使用上述 S1 专项训练第 400 轮，学生仍用 S2 初始化。旧源码/教师身份的执行配置或评估结果不会直接复用。已产生学习进度的旧运行需明确迁移，本次换教师不自动丢弃已有学习进度。
 
 ## 教师评估失败后重新采样
 
@@ -74,11 +91,11 @@ conda activate a2
 cd ~/research/unitree_rl_mjlab_a2
 env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=python bash scripts/run_sds_manual.sh \
   --mode check --reevaluate-teachers --device cuda:0 --num-envs 8096 \
-  --rollout 48 --seed 42 --resume-reason "移除U场景后检查G场景重评配置"
+  --rollout 48 --seed 42 --resume-reason "S1楼梯第400轮终验通过，检查新教师重评配置"
 
 env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=python bash scripts/run_sds_manual.sh \
   --mode all --reevaluate-teachers --device cuda:0 --num-envs 8096 \
-  --rollout 48 --seed 42 --resume-reason "移除U场景，仅评估G场景教师，通过后开始训练"
+  --rollout 48 --seed 42 --resume-reason "采用S1楼梯第400轮教师，重新准入后开始双教师训练"
 ```
 
 `--mode check --reevaluate-teachers` 只检查和显示归档计划，不移动文件、不启动物理采样。正式重评通过后才会进入学习；失败仍会停止，不放宽门槛。后续正常恢复请去掉 `--reevaluate-teachers`，避免重新执行教师评估；如归档过程被中断，按提示带此参数继续完成归档。

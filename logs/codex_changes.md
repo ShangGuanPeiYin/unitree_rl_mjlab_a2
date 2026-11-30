@@ -5518,3 +5518,12 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 验证：运行完整 tests/test_v10*.py，263 passed、6 skipped、7 failed、7 errors（68.97秒）。本次新增/修改测试全部通过，覆盖所有训练角色/课程只含G、冻结评估清单、原G子集SHA保持、旧U和旧recipe拒绝、旧运行重评归档/费用保留。14个失败/报错在临时隔离的修改前9351f92工作树逐项复跑，仍为完全相同的7 failed、7 errors；原因是旧机器绝对权重路径、缺失历史资源/源码证据、旧S2教师断言及精确浮点相等断言，不是此次场景改动引入。未伪造旧资源证据或放宽生产校验；临时工作树已删除。
 - 实际入口：现有N8096目录执行 env -u DISPLAY MUJOCO_GL=egl A2_PYTHON=<a2/python> bash scripts/run_sds_manual.sh --mode check --reevaluate-teachers --device cuda:0 --num-envs 8096 --rollout 48 --seed 42，返回passed=true/executed=false、scenario_encodings=[G]和82/118/172/172组。旧run计划归档，evaluation:ALL=14181660费用保留；没有实际归档、采样或训练。bash -n、git diff --check通过。
 - 限制：未运行真实GPU教师门禁、物理采样或8096并行学习，G教师是否全部通过须以用户启动后的实际评估结果为准。完整历史测试套件存在上述已复现的14项原有失败，未宣称全量测试全绿。
+
+
+## 2026-11-30 S1 楼梯终验6300/6300，晋升worktree第400轮为main楼梯教师
+- 用户最新范围：暂不需要worktree的平台行走/停车训练，上楼梯达标即可，之后更换main教师用于双教师训练。按此范围执行仅G楼梯独立最终配对验收，没有恢复worktree PPO或平台任务训练。
+- 实测：63组（W0.8/1.0/1.2/1.6/2.4/3.2/4.0 × N10/20/40 × v0.3/0.5/0.6），每组100次。第400轮6300/6300、逐组100/100，达到逐组≥98/100；无失败标签、超时、遗漏。原S1同案例2667/6300，按宽度900/896/871/0/0/0/0（每宽900）。独立复核实际两模型SHA、每个case内容SHA、manifest、全部分母、配对、无开发集重叠；物理评估总10305100、uncertain0。原S1耗时1361.32秒、候选1205.88秒。该结论只覆盖已定义的仿真登顶门槛，不声明全过程零短暂接触或平台走停能力。
+- 来源：worktree `logs/s1_stairs/s1_width_8096/round_000400.pt`，SHA256 `96ba85a5885dbadf407f5d16af56b0b162e688f9c322bd984eae2d2d784098e6`；`manual_final/paired_result.json` SHA256 `ca82f10fb218b9f3c5c89ea9181a4396ee935b674189c5256c845b28379ea0d9`；manifest SHA256 `376888f8474e55417c6910d574eb3742762eaad2eb355e2438216657bdd7d936`。新增版本化轻量验收记录 `doc/sds/reviews/v10_s1_stairs_round400_acceptance_20261130.json`。
+- main修改：仅替换spec.py的STAIRS_PATH/STAIRS_SHA256，权重原字节复制到Git忽略的 `weights/a2_v10/s1_stairs_round000400_96ba85a5.pt`（8683967字节）。更新真实教师身份测试、server_training文档和execution_rulings。原S1、S2初始化、ETH文件SHA保持，学生初始化/盲走纠偏/奖励/物理/任务路由/门禁/预算不变。权重未加入Git或上传，当前服务器可直接使用；其他机器需单独复制并校验。
+- 验证：`tests/test_v10_s1_teacher.py` 与 `tests/test_v10_teacher_reevaluation.py` 合计15 passed（13.56秒），覆盖新教师精确加载、冻结、S2不受污染、ETH身份、坏权重拒绝及重评历史成本保护。git diff --check通过。完整历史套件未重跑，不宣称历史失败消失。
+- 实际main入口 `--mode check --reevaluate-teachers --num-envs 8096 --rollout 48 --seed 42` 通过，executed=false；重评计划保留evaluation:ALL=16659800历史费用、learning未开始。没有实际归档、main GPU准入或学生训练。main仍需真实双教师准入，8096资源仍是unverified_for_requested_N，不沿用专项worktree的容量证书；后续启动使用文档中的 --mode all --reevaluate-teachers。
