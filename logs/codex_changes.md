@@ -5527,3 +5527,11 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - main修改：仅替换spec.py的STAIRS_PATH/STAIRS_SHA256，权重原字节复制到Git忽略的 `weights/a2_v10/s1_stairs_round000400_96ba85a5.pt`（8683967字节）。更新真实教师身份测试、server_training文档和execution_rulings。原S1、S2初始化、ETH文件SHA保持，学生初始化/盲走纠偏/奖励/物理/任务路由/门禁/预算不变。权重未加入Git或上传，当前服务器可直接使用；其他机器需单独复制并校验。
 - 验证：`tests/test_v10_s1_teacher.py` 与 `tests/test_v10_teacher_reevaluation.py` 合计15 passed（13.56秒），覆盖新教师精确加载、冻结、S2不受污染、ETH身份、坏权重拒绝及重评历史成本保护。git diff --check通过。完整历史套件未重跑，不宣称历史失败消失。
 - 实际main入口 `--mode check --reevaluate-teachers --num-envs 8096 --rollout 48 --seed 42` 通过，executed=false；重评计划保留evaluation:ALL=16659800历史费用、learning未开始。没有实际归档、main GPU准入或学生训练。main仍需真实双教师准入，8096资源仍是unverified_for_requested_N，不沿用专项worktree的容量证书；后续启动使用文档中的 --mode all --reevaluate-teachers。
+
+## 2026-11-30 录制 D3 A 第92组教师准入失败视频
+- 用户授权：录制本次失败场景的视频，并提供通过SSH下载到本地的命令。
+- 文件：新增 `scripts/record_v10_teacher_failure.py` 及本日志。独立录制入口校验原源码、SDS、执行裁定、教师、案例及物理身份，使用原20个固定案例、seed42、双教师路由与首次终止冻结。采集逐帧qpos/qvel及评分轨迹；独立MuJoCo渲染数据不推进物理，支持仅重渲染。未修改训练、评估、教师或任何门槛，原评估源码指纹仍为339d552679a0846fdee2dd77e5331e406aa6c9c5481888438558f4e39a6fe1f6。
+- 实测：在物理GPU0复现 `teacher_admission_D3_A` 第92组（G/S_ROUTE、10级、平台宽0.8m、0.3m/s、walk），20例仍为0/20通过，失败原因均与原记录相同：terminal_failure、walk_quality:first_meter；所有物理失败/超时掩码均为false。通过原GPU锁、evaluation_capacity与BudgetLedger追加44860物理样本，累计evaluation:ALL从33520040至33564900，pending/uncertain均为0，无学习更新。
+- 真实性：录制case0仍为2232步/44.64秒，9.42秒登顶、12.18秒走完首米。重录首米RMSE0.273518m/s、pitch P99 11.646996°；原记录为0.270683m/s、11.779056°。逐帧数组并非完全一致，recording.json明确exact_reproduction=false，视频标明case replay，不冒充原运行逐帧录像。原采集脚本快照与SHA保存在视频目录；后续只重渲染，未再次采样。
+- 产物：`logs/a2_v10/videos/D3_A_group092_20261130/teacher_failure_D3_A_group092_hd.mp4`，1280×720、25fps、1845帧、73.8秒、3553874字节，包含完整过程、终点停留及登顶过渡0.25倍慢放。标注当前教师、速度、俯仰角和首米指标；金色线仅为渲染标注，颜色与隐藏无关地形仅作用于独立渲染模型。视频SHA256为f1b30cb5ff708b983aec35aa087d00c87cc0dca68fb2d5c3002cdff97ba474e1，并复制为 `/home/xingshenxu/a2_D3_A_group092_failure_20261130.mp4` 便于scp下载，复制后SHA相同。视频、权重和运行产物不加入Git。
+- 验证：真实20例端到端复现、原轨迹逐例对照、20例失败掩码核对、ffprobe完整解码计帧/尺寸/帧率/时长验证、登顶及教师切换近景人工视觉检查通过；Python编译与CLI帮助通过。未运行完整训练测试套件，未恢复正式训练，未将诊断重录当作准入通过凭据。
