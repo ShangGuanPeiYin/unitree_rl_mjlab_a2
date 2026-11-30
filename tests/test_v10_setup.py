@@ -288,7 +288,7 @@ def test_setup_stage_saves_stops_on_b_failure_and_cannot_retune(tmp_path,monkeyp
         def __init__(self,*args):self.rows=[dict(sample='cpu-only')]
         def __enter__(self):return self
         def __exit__(self,*args):pass
-        def summary(self):return dict(passed=True,resource_protocol='selected-gpu-uuid-v1')
+        def summary(self):return dict(enforcement='observe_only',telemetry_complete=False,telemetry_errors=['unavailable'],gpu_task_peak_mib=23000,host_available_min_bytes=1)
     def evaluate(policy,stairs,name,root,checkpoint,ident,*args):
         from src.tasks.velocity.v10.checkpoint import atomic_json,sha256
         evaluated.append(name);path=root/f'acceptance_{name}'/'result.json'

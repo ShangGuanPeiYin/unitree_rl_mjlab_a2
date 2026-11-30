@@ -54,12 +54,12 @@ def test_physical_hash_excludes_actual_terrain_mass_but_tracks_robot_change():
  a=physical_contract(make(1));b=physical_contract(make(8));c=physical_contract(make(8,2.))
  assert a['sha256']==b['sha256'];assert a['terrain_sha256']!=b['terrain_sha256'];assert b['sha256']!=c['sha256']
 
-def test_gpu_pid_missing_cannot_pass_resource_admission(monkeypatch):
+def test_gpu_pid_missing_is_recorded_without_resource_admission(monkeypatch):
  from src.tasks.velocity.v10.resources import ResourceMonitor
  monkeypatch.setattr(torch.cuda,'max_memory_allocated',lambda device=None:0)
  monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda device=None:0)
  m=ResourceMonitor();m.rows=[dict(gpu_total_mib=100,gpu_task_mib=0,gpu_task_seen=False,host_available_bytes=8*1024**3)]
- assert not m.summary()['passed']
+ assert m.summary()['gpu_task_valid_samples']==0 and 'passed' not in m.summary()
 
 def test_ledger_incremental_read_catches_other_writer(tmp_path):
  a=BudgetLedger(tmp_path/'l');b=BudgetLedger(tmp_path/'l')

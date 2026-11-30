@@ -269,7 +269,9 @@ class Orchestrator:
         if key.startswith(('teacher_admission_','gate_','final_')):
             try:
                 report=Path(result['resource_report_path'])
-                valid=(result.get('resource_admitted') is True and report.is_absolute() and file_sha(report)==result['resource_report_sha256'] and read_json(report).get('passed') is True)
+                valid=(report.is_absolute() and file_sha(report)==result['resource_report_sha256'] and
+                       ((result.get('resource_monitoring_only') is True and read_json(report).get('enforcement')=='observe_only')
+                        or (result.get('resource_admitted') is True and read_json(report).get('passed') is True)))
             except (KeyError,OSError,ValueError):valid=False
             if not valid:raise StopTraining('evaluation_resource_receipt_invalid:'+key)
         if key.startswith(('entry_','learning_')):
@@ -394,8 +396,7 @@ class Orchestrator:
         if len(runs)!=2 or {r.get('stack') for r in runs}!={'dagger','ppo'}:raise StopTraining('both_complete_resource_stacks_required')
         for row in runs:
             if (row.get('passed') is not True or row.get('restore_checked') is not True or row.get('sds_sha256')!=spec.SDS_SHA256
-                or row.get('code_sha256')!=expected_source or row.get('gpu_total_peak_mib',1e9)>7680
-                or row.get('gpu_task_peak_mib',1e9)>7168 or row.get('host_available_min_bytes',0)<4*1024**3
+                or row.get('code_sha256')!=expected_source
                 or row.get('warmup_rounds')!=expected_warmup or row.get('measurement_rounds')!=expected_measurement
                 or any(row.get('replay_counts',{}).get(role,0)<32768 for role in spec.ROLES)):
                 raise StopTraining('resource_stack_incomplete')

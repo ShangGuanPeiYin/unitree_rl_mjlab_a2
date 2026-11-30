@@ -178,11 +178,10 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
     transition=dynamic['document'].get('transition') if dynamic else None
     env=V10Env(num_envs=num_envs,course=course,seed=spec.SEED,device=device,**(dict(setup_enabled=True) if transition else {}))
     try:
-        def check_resources():
+        def record_resources():
             if resource_monitor is not None:
                 report=resource_monitor.summary();atomic_json(output/'resource_report.json',report)
-                if not report['passed']:raise RuntimeError('worker selected-GPU/host resource limit exceeded')
-        check_resources()
+        record_resources()
         physical=physical_contract(env);atomic_json(output/'physical_contract.json',physical)
         if handoff and physical['sha256']!=handoff['plan_document']['physical_sha256']:raise ValueError('formal handoff physics differs')
         if dynamic and physical['sha256']!=dynamic['document']['physical_sha256']:raise ValueError('execution physics differs')
@@ -261,20 +260,17 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
             # Durable zero-update entry permits explicit crash recovery without a quota reset.
             save_worker(output/'trial_initial.pt',model,learner,reservoir,env,ledger,rounds,physical['sha256'],keep,extra,memory_trace)
         while (retained_round<stop_round and charged+nstep<=cap if dynamic else trial.can_collect(charged) if trial else consumed<stop_round*nstep and charged+nstep<=cap):
-            check_resources()
-            if dynamic and memory_observation('dynamic_guard')['host_available_bytes']<4*1024**3:raise RuntimeError('dynamic training MemAvailable below 4GiB')
+            record_resources()
             trace_memory(memory_trace,'sampling_begin')
             rollout,metrics=collect_rollout(env,model,teachers,phase=course,ledger=ledger,budget_limit=cap)
             trace_memory(memory_trace,'sampling_complete')
-            if dynamic and memory_observation('dynamic_guard')['host_available_bytes']<4*1024**3:raise RuntimeError('dynamic training MemAvailable below 4GiB')
             update=(learner.update(rollout,reservoir,num_envs) if course.startswith('D') else learner.update(rollout,keep,reservoir,course))
             trace_memory(memory_trace,'update_complete')
-            check_resources()
+            record_resources()
             if trial:
                 trial.retained+=1
                 extra=dict(extra,trial=trial.checkpoint_state())
             ledger.record_update(metrics['rollout_id']+':update',budget_key,nstep)
-            if dynamic and memory_observation('dynamic_guard')['host_available_bytes']<4*1024**3:raise RuntimeError('dynamic training MemAvailable below 4GiB')
             charged=ledger.totals().get('learning:'+budget_key,0)
             consumed=ledger.report()['executed'].get('learning:'+budget_key,0)
             retained_round+=1
@@ -308,12 +304,12 @@ def worker(*,course,num_envs,output_dir,stop_round,resume=None,acceptance=None,d
             consumed=consumed,updated_samples=ledger.report()['updated'].get('learning:'+budget_key,0),physical_sha256=physical['sha256'],budget=ledger.report(),gate_reached=consumed>=stop_round*nstep,training_accepted=False)
         if dynamic:
             result.update(round=retained_round,retained_rounds=dict(rounds),gate_reached=retained_round>=stop_round,
-                execution_profile_sha256=dynamic['sha256'],resource_status='unverified_for_requested_N',
+                execution_profile_sha256=dynamic['sha256'],resource_status=dynamic['document']['resource_status'],
                 stop_reason='round_target' if retained_round>=stop_round else 'execution_budget_exhausted')
         if trial:
             result.update(trial.status(),stop_reason=trial.stop_reason,round=trial.retained,confirmed_sample_round=consumed//nstep,updated_samples=trial.retained*nstep,
                 historical_updated_samples=ledger.report()['updated'].get('learning:'+budget_key,0))
-        check_resources()
+        record_resources()
         atomic_json(output/'worker_result.json',result);return result
     finally:env.close()
 

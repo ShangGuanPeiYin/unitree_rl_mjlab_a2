@@ -215,6 +215,6 @@ def test_resource_summary_includes_phase_only_low_available_and_rss_hwm(monkeypa
  monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda device=None:0)
  monitor=ResourceMonitor();monitor.rows=[dict(gpu_total_mib=1000,gpu_task_mib=900,gpu_task_seen=True,host_available_bytes=8*1024**3,process_rss_bytes=1024**3)]
  monitor.memory_stage(dict(stage='instant-peak',host_available_bytes=4*1024**3-1,process_rss_bytes=2*1024**3,process_peak_rss_bytes=5*1024**3))
- summary=monitor.summary();assert not summary['passed']
+ summary=monitor.summary();assert summary['enforcement']=='observe_only' and 'passed' not in summary
  assert summary['host_available_min_bytes']==4*1024**3-1
  assert summary['process_rss_peak_bytes']==5*1024**3

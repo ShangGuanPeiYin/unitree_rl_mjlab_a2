@@ -5556,3 +5556,11 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 用户最新指令：仅写好项目，不启动正式训练；交付后提供手动启动命令。已将此约束补入setup用户说明及server_training文档。
 - 实际状态核对：第一次nohup尝试没有留下进程，日志为空；第二次持续会话启动审批被用户中断。随后pgrep未发现run_a2_v10_formal/setup_training进程，原profile仍无transition扩展，原controller仍stopped/prepare，setup目录及time_budget/result不存在；未启动实际正式仿真、未新增训练/评估采样，不需要停止其他GPU任务。
 - 代码状态：实现5afff6e已推送且远端核对一致；本条只更新说明，既有200 passed、1 skipped验证仍适用，新增setup测试末次16 passed。未执行8096环境物理实测或小规模试训。
+
+## 2026-11-30 按用户明确指令删除 main 资源门槛
+- 用户最新指令：“把门槛机制给我删掉”。范围是此次阻止8096环境运行的GPU/进程显存和主机内存资源门槛；不替换为百分比或新的固定限额。仍只修改项目与恢复兼容，不启动正式训练。
+- 事实：用户手动运行在GPU0整卡9428MiB、本进程9290MiB时被旧7680/7168MiB规则拦停，物理采样/更新均为0，累计19.33186650276184秒。该卡容量24564MiB，旧限制与实际剩余空间不匹配。
+- 修改：ResourceMonitor改为selected-gpu-telemetry-v2/observe_only，只记录UUID绑定的显存、主存、RSS、CUDA峰值及遥测错误，无passed/超限判定。遥测失败不阻断流程。删除setup采样/优化/验收、学生worker三处4GiB主存及资源summary拦停、评估资源准入，以及setup证书对资源passed的依赖；新评估回执记录resource_monitoring_only，不伪造资源通过。保留原科学验收、费用和两小时时限。同步手动入口、文档及诊断/监控调用方。
+- 恢复兼容：新增resource_migration，仅允许原d67c02fd来源、同教师/物理/配方、零采样/零更新/第0轮恢复点迁移。归档原profile、checkpoint、metadata、时间和失败报告，明确绑定新代码与原恢复点SHA；不改模型、优化器、RNG或台账。拒绝任意未知源码、变更权重、已有学习、活动时间台账和切N。下一次正常保存才写入当前代码身份。
+- 验证：19个相关CPU测试文件215 passed、1 skipped；最后针对监控/完整setup流程/迁移复跑32 passed。覆盖本次9428/9290MiB占用、接近整卡容量、低主存、无PID/遥测错误均只记录不拦停，学生worker继续完成CPU替身采样，评估回执无资源准入即可采纳；迁移只读预览、账本/权重逐字节保持、错误来源与已有采样拒绝。未运行GPU仿真或试训。
+- 当前服务器已在控制器/GPU文件锁内仅用CPU完成恢复引用迁移，physical_samples_executed=0/training_started=false。latest.pt、latest.json、time_budget.json及setup/learning/evaluation三个台账共6个文件SHA逐项保持。恢复权重SHA仍5d5a77690e8fe5039c91fff192f9ed085124437cba011833146d153882b01803，累计时间仍19.33186650276184秒。新profile resource_status=monitoring_only，原教师不重评，用户可沿用原启动命令。

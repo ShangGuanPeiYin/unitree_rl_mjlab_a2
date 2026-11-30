@@ -59,8 +59,9 @@ STAIRS_SHA256
 PPO 相对已接纳 DAgger 学生的保持检查继续执行。旧 D3 失败不会改写成教师准入通过。
 
 默认使用8096环境、GPU0，不先运行小规模试训或资源探针。GPU通过实际CUDA UUID绑定，
-正确处理CUDA_VISIBLE_DEVICES；main门槛为所选整卡≤7680MiB、本进程≤7168MiB、
-整机可用内存≥4GiB。GPU1占用不会被算入GPU0。资源仍须以本次正式运行实际结果判断。
+正确处理CUDA_VISIBLE_DEVICES。按用户要求已删除GPU/进程显存和主机可用内存门槛，
+不设固定值或百分比限制；统计只作日志，遥测不可用也不会阻断训练或验收。
+GPU1占用不会被算入GPU0。实际CUDA/仿真错误仍会报告。
 
 只读检查：
 
@@ -84,7 +85,8 @@ CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl OMP_NUM_THREADS=2 A2_PYTHON=python \
   bash scripts/run_sds_manual.sh --mode all --device cuda:0 --num-envs 8096 --rollout 48 --seed 42
 ```
 
-同一命令用于恢复。`--mode teachers`只读取现有教师证据，物理采样为零；
+同一命令用于恢复。已因旧资源门槛停止且尚无采样/更新的setup恢复点会自动完成
+明确的源码兼容迁移，checkpoint原字节和已用时间、费用保留，不需删除目录或重评教师。`--mode teachers`只读取现有教师证据，物理采样为零；
 `--reevaluate-teachers`现已拒绝。不要删除profile、时间台账或费用台账来重置预算。
 
 setup使用独立的残差actor及critic，两个原教师冻结；真实执行完整爬楼前缀，

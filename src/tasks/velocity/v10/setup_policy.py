@@ -91,7 +91,4 @@ def validate_certificate(path,checkpoint=None):
             ids={c['case_sha256'] for c in manifest if c['group_id']==group}
             if {r['case_sha256'] for r in results}!=ids or not grade_absolute_group(results,final=False)['passed']:
                 raise ValueError('setup group did not pass')
-        resource=report['resource_report']
-        if not resource.get('passed') or resource.get('resource_protocol')!='selected-gpu-uuid-v1':
-            raise ValueError('setup resources not admitted')
     return row

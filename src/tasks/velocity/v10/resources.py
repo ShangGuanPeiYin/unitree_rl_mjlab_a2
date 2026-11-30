@@ -23,32 +23,43 @@ def sample_resources(device='cuda:0',gpu=None):
     return sample_gpu(gpu or resolve_gpu(device))
 
 class ResourceMonitor:
+    """Best-effort telemetry only: never admits or stops a training process."""
     def __init__(self,device='cuda:0'):
         self.device=device;self.gpu=None;self.rows=[];self.stop_event=threading.Event();self.errors=[];self.memory_stages=[]
+    def _sample(self):
+        try:
+            if self.gpu is None:
+                from .gpu_resources import resolve_gpu
+                self.gpu=resolve_gpu(self.device)
+            self.rows.append(dict(time=time.time(),**sample_resources(self.device,self.gpu)))
+        except Exception as error:
+            if len(self.errors)<100:self.errors.append(repr(error))
     def _run(self):
-        while not self.stop_event.is_set():
-            try:self.rows.append(dict(time=time.time(),**sample_resources(self.device,self.gpu)))
-            except Exception as e:self.errors.append(repr(e))
-            self.stop_event.wait(.1)
+        while not self.stop_event.wait(.1):self._sample()
     def __enter__(self):
-        from .gpu_resources import resolve_gpu
-        self.gpu=resolve_gpu(self.device)
-        self.rows.append(dict(time=time.time(),**sample_resources(self.device,self.gpu)))
+        self._sample()
         self.thread=threading.Thread(target=self._run,daemon=True);self.thread.start();return self
-    def __exit__(self,*_):self.stop_event.set();self.thread.join()
+    def __exit__(self,*_):self.stop_event.set();self.thread.join(timeout=15)
     def memory_stage(self,row):self.memory_stages.append(row)
     def summary(self):
-        if not self.rows or self.errors:raise RuntimeError('resource telemetry unavailable: '+str(self.errors))
-        peak_total=max(r['gpu_total_mib'] for r in self.rows);peak_own=max(r['gpu_task_mib'] for r in self.rows);host=min(r['host_available_bytes'] for r in self.rows+self.memory_stages)
-        reasons=[]
-        if peak_total>7680:reasons.append('selected_gpu_total_exceeded')
-        if peak_own>7168:reasons.append('selected_gpu_process_exceeded')
-        if peak_own<=0:reasons.append('selected_gpu_process_not_seen')
-        if host<4*1024**3:reasons.append('host_available_below_minimum')
-        return dict(**(self.gpu or {}),resource_protocol='selected-gpu-uuid-v1',failure_reasons=reasons,gpu_total_peak_mib=peak_total,gpu_task_peak_mib=peak_own,host_available_min_bytes=host,
-            cuda_allocated_peak_mib=torch.cuda.max_memory_allocated(self.device)/2**20,cuda_reserved_peak_mib=torch.cuda.max_memory_reserved(self.device)/2**20,
-            process_rss_peak_bytes=max(max(r.get('process_rss_bytes',0),r.get('process_peak_rss_bytes',0)) for r in self.rows+self.memory_stages),
-            resource_samples=len(self.rows),gpu_task_valid_samples=sum(r['gpu_task_seen'] for r in self.rows),passed=peak_own>0 and peak_total<=7680 and peak_own<=7168 and host>=4*1024**3)
+        rows=list(self.rows);stages=list(self.memory_stages);errors=list(self.errors)
+        def maximum(field,source):
+            values=[r[field] for r in source if r.get(field) is not None]
+            return max(values) if values else None
+        def minimum(field,source):
+            values=[r[field] for r in source if r.get(field) is not None]
+            return min(values) if values else None
+        peaks={}
+        for label,method in (('cuda_allocated_peak_mib',torch.cuda.max_memory_allocated),('cuda_reserved_peak_mib',torch.cuda.max_memory_reserved)):
+            try:peaks[label]=method(self.device)/2**20
+            except Exception as error:peaks[label]=None;errors.append(repr(error))
+        rss=[max(r.get('process_rss_bytes',0),r.get('process_peak_rss_bytes',0)) for r in rows+stages]
+        return dict(**(self.gpu or {}),resource_protocol='selected-gpu-telemetry-v2',enforcement='observe_only',
+            telemetry_complete=bool(rows and not errors),telemetry_errors=errors,
+            gpu_total_peak_mib=maximum('gpu_total_mib',rows),gpu_task_peak_mib=maximum('gpu_task_mib',rows),
+            gpu_capacity_mib=maximum('gpu_capacity_mib',rows),host_available_min_bytes=minimum('host_available_bytes',rows+stages),
+            process_rss_peak_bytes=max(rss) if rss else None,resource_samples=len(rows),
+            gpu_task_valid_samples=sum(bool(r.get('gpu_task_seen')) for r in rows),**peaks)
 
 def probe_stack(*,num_envs,stack,output_dir,device='cuda:0',global_probe_ledger=None,probe_budget_authorization=None,probe_sequence_id=None):
     """Original SDS entry: always 1 fill + 5 warm + 20 measured rollouts."""
@@ -89,7 +100,6 @@ def _probe_stack_impl(*,num_envs,stack,output_dir,device='cuda:0',global_probe_l
                 from .headroom import prefill_headroom
                 result['prefill_headroom']=prefill_headroom()
                 trace_memory(monitor.memory_stage,'prefill_headroom_check')
-                if not result['prefill_headroom']['passed']:raise RuntimeError('prefill MemAvailable below 9.5 GiB; zero physical samples')
             trace_memory(monitor.memory_stage,'sampling_initial_begin')
             initial,_=collect_rollout(env,model,teachers,phase='D3',ledger=ledger,kind='probe',budget_limit=limit)
             while min(reservoir.seen.values())<reservoir.capacity:reservoir.add(initial)
@@ -112,7 +122,6 @@ def _probe_stack_impl(*,num_envs,stack,output_dir,device='cuda:0',global_probe_l
                 del rollout,rollout_metrics
                 release_host_memory();trace_memory(monitor.memory_stage,f'rollout_{iteration}_released')
                 torch.cuda.synchronize();durations.append(time.monotonic()-start)
-                if not monitor.summary()['passed']:raise RuntimeError('resource ceiling exceeded during full update')
                 atomic_json(output/'progress.json',dict(iteration=iteration+1,measurement=iteration>=warmup_rounds,metrics=metrics))
             checkpoint=output/'probe_restore.pt'
             expected_replay=reservoir.integrity_manifest();expected_next=reservoir.next_sample_manifest()
@@ -143,7 +152,7 @@ def _probe_stack_impl(*,num_envs,stack,output_dir,device='cuda:0',global_probe_l
                 restored_replay_manifest=expected_replay,next_sample_manifest=expected_next)
             # Unlink only after a successful real restore and equality checks.
             checkpoint.unlink()
-        summary=monitor.summary();result.update(summary)
+        summary=monitor.summary();result.update(summary,passed=True)
     except Exception as error:
         ledger.reconcile_uncertain()
         result.update(error=repr(error),passed=False)

@@ -21,9 +21,6 @@ def training_groups():
 
 def _physical_step(env,action,ledger,budget,monitor,uid,step,*,evaluation=False,details=None):
     budget.check()
-    if step%25==0:
-        report=monitor.summary()
-        if not report['passed']:raise RuntimeError('setup resource ceiling: '+str(report))
     token=f'{uid}:{step}';kind='evaluation' if evaluation else 'setup';course='ALL' if evaluation else 'SETUP'
     if not ledger.reserve(token,course,env.num_envs,limit=spec.EVALUATION_GLOBAL_CAP if evaluation else 2**63-1,kind=kind,details=details):
         raise RuntimeError('setup physical reservation already used')
@@ -155,7 +152,6 @@ def evaluate(policy,stairs,name,root,checkpoint,ident,ledger,budget,monitor,devi
                     suite_sha256=cases.digest(manifest),model_sha256=checkpoint['sha256'],identity=ident,
                     groups=groups,grades=graded,physical_samples=step*len(manifest),effective_samples=effective,
                     padding_samples=step*len(manifest)-effective,resource_report=monitor.summary())
-        report['passed'] &= report['resource_report']['passed']
         atomic_json(out/'result.json',report)
         return report,dict(path=str((out/'result.json').resolve()),sha256=sha256(out/'result.json'))
     finally:
@@ -202,7 +198,8 @@ def train_setup(root,*,num_envs=8096,device='cuda:0',evaluation_ledger=None,expe
                 saved=torch.load(checkpoint,map_location='cpu',weights_only=False) if checkpoint.exists() else None
                 if saved:
                     ident=identity(num_envs,saved['identity']['physical_sha256'])
-                    if saved['identity']!=ident:raise ValueError('setup identity changed on resume')
+                    from .resource_migration import check_recovery_identity
+                    check_recovery_identity(root,checkpoint,saved['identity'],ident)
                     if saved['consumed_seconds']>budget.consumed+1:raise ValueError('setup time ledger went backwards')
                     policy.load_state_dict(saved['model']);optimizer.load_state_dict(saved['optimizer'])
                     ledger.assert_checkpoint_not_ahead(saved['cost']['charged']);round_number=saved['round'];env_rng=saved.get('env_rng');pending_rng=saved['rng']
@@ -214,7 +211,8 @@ def train_setup(root,*,num_envs=8096,device='cuda:0',evaluation_ledger=None,expe
                     physical=physical_contract(env);ident=identity(num_envs,physical['sha256'])
                     if expected_physical and physical['sha256']!=expected_physical:raise ValueError('setup physics differs from main')
                     if checkpoint.exists() and json.loads(checkpoint.with_suffix('.json').read_text())['identity']!=ident:
-                        raise ValueError('setup environment differs from checkpoint')
+                        from .resource_migration import check_recovery_identity
+                        check_recovery_identity(root,checkpoint,json.loads(checkpoint.with_suffix('.json').read_text())['identity'],ident)
                     can_save=True
                     if env_rng is not None:env.load_state_dict(env_rng)
                     if pending_rng is not None:restore_rng(pending_rng);pending_rng=None
@@ -229,7 +227,6 @@ def train_setup(root,*,num_envs=8096,device='cuda:0',evaluation_ledger=None,expe
                     ref=save(checkpoint,policy,optimizer,ident,round_number,budget,ledger,env_rng)
                     row=dict(round=round_number,metrics=metrics,collection=collection,elapsed_seconds=budget.consumed,resource=monitor.summary())
                     append_json(root/'updates.jsonl',row);print(json.dumps(dict(phase='setup',**row)),flush=True)
-                    if not row['resource']['passed']:raise RuntimeError('setup resource limit exceeded')
                     if round_number%CONFIG['acceptance_every_updates']!=0:continue
                     stage=root/f'round_{round_number:06d}';stage.mkdir(exist_ok=True)
                     # Immutable candidate; checkpoint/actor cannot change between A and B.
@@ -254,9 +251,8 @@ def train_setup(root,*,num_envs=8096,device='cuda:0',evaluation_ledger=None,expe
             if env is not None:env_rng=env.state_dict();env.close()
             if can_save:
                 result['recovery_checkpoint']=save(checkpoint,policy,optimizer,ident,round_number,budget,ledger,env_rng)
-            if monitor is not None and monitor.rows:
-                try:atomic_json(root/'resource_report.json',monitor.summary())
-                except RuntimeError as error:atomic_json(root/'resource_report.json',dict(passed=False,error=str(error)))
+            if monitor is not None:
+                atomic_json(root/'resource_report.json',monitor.summary())
                 with (root/'resources.jsonl').open('a') as f:
                     for row in monitor.rows:f.write(json.dumps(row)+'\n')
             budget.close();result.update(elapsed_seconds=budget.row['consumed_seconds'],cost=ledger.report())

@@ -128,7 +128,7 @@ def validate_execution_profile(path,*,ledger_path=None,num_envs=None,physical_sh
         or d.get('rulings_sha256')!=file_sha(RULINGS) or d.get('rollout')!=48 or d.get('seed')!=42
         or d.get('round_budgets')!=ROUND_BUDGETS or d.get('gates')!=GATES or d.get('save_rounds')!=50 or d.get('p0_rounds')!=100
         or d.get('dagger_updates_per_round')!=(10 if n==512 else 20)
-        or d.get('resource_status')!='unverified_for_requested_N' or d.get('resource_probe_requested') is not False
+        or d.get('resource_status')!=('monitoring_only' if d.get('transition',{}).get('resource_enforcement')=='observe_only' else 'unverified_for_requested_N') or d.get('resource_probe_requested') is not False
         or d.get('automatic_N_fallback') is not False or d.get('historical_costs_refunded')!=0):raise ValueError('execution profile identity/recipe mismatch')
     if _bound(d['authorization']).resolve()!=AUTHORIZATION.resolve():raise ValueError('explicit dynamic-N user authorization required')
     if d.get('start_mode')=='fresh':

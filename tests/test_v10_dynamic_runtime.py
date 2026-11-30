@@ -109,11 +109,11 @@ def test_dynamic_worker_rejects_missing_admission_before_sampling(seam):
  assert calls['collect']==0
 
 
-def test_dynamic_low_host_memory_stops_without_new_sampling(seam,monkeypatch):
+def test_dynamic_low_host_memory_does_not_block_worker(seam,monkeypatch):
  er,rt,p,args,calls=seam
  monkeypatch.setattr(rt,'memory_observation',lambda stage:{'host_available_bytes':4*1024**3-1})
- with pytest.raises(RuntimeError,match='below 4GiB'):rt.worker(**args)
- assert calls['collect']==0
+ result=rt.worker(**args)
+ assert calls['collect']==1 and result['gate_reached']
 
 
 def test_fresh_worker_initial_save_then_one_round_and_reload(seam,monkeypatch):

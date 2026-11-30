@@ -32,17 +32,29 @@ def test_wrong_uuid_and_unknown_target_memory_fail_closed():
             sample_gpu(dict(gpu_uuid='GPU-zero'))
 
 
-@pytest.mark.parametrize('total,own,host,reason',[
-    (8000,500,8*1024**3,'selected_gpu_total_exceeded'),
-    (7600,7300,8*1024**3,'selected_gpu_process_exceeded'),
-    (900,568,3*1024**3,'host_available_below_minimum'),
-    (900,0,8*1024**3,'selected_gpu_process_not_seen')])
-def test_summary_reports_specific_limit(total,own,host,reason):
+@pytest.mark.parametrize('total,own,host',[
+    (9428,9290,86610751488),
+    (24000,23800,512*1024**2),
+    (900,0,8*1024**3)])
+def test_resources_are_observed_without_admission_or_limits(total,own,host):
     monitor=ResourceMonitor('cuda:1')
-    monitor.rows=[dict(gpu_total_mib=total,gpu_task_mib=own,host_available_bytes=host,
+    monitor.rows=[dict(gpu_total_mib=total,gpu_task_mib=own,gpu_capacity_mib=24564,host_available_bytes=host,
                        gpu_task_seen=own>0,process_rss_bytes=100)]
     with patch('torch.cuda.max_memory_allocated',return_value=0) as peak, \
          patch('torch.cuda.max_memory_reserved',return_value=0):
         report=monitor.summary()
-    assert not report['passed'] and reason in report['failure_reasons']
+    assert report['enforcement']=='observe_only'
+    assert 'passed' not in report and 'failure_reasons' not in report
+    assert report['gpu_total_peak_mib']==total and report['gpu_task_peak_mib']==own
+    assert report['host_available_min_bytes']==host
     peak.assert_called_once_with('cuda:1')
+
+
+def test_missing_telemetry_never_blocks_context_or_report():
+    with patch('src.tasks.velocity.v10.gpu_resources.resolve_gpu',side_effect=RuntimeError('no telemetry')), \
+         patch('torch.cuda.max_memory_allocated',side_effect=RuntimeError('unavailable')), \
+         patch('torch.cuda.max_memory_reserved',side_effect=RuntimeError('unavailable')):
+        with ResourceMonitor() as monitor:report=monitor.summary()
+    assert report['enforcement']=='observe_only' and not report['telemetry_complete']
+    assert report['telemetry_errors'] and report['gpu_total_peak_mib'] is None
+    assert 'passed' not in report

@@ -59,6 +59,9 @@ def validate_extension(document):
     if (evidence.get('protocol')!=PROTOCOL or evidence.get('teachers')!=teacher_identity()
         or evidence.get('physical_sha256')!=document['physical_sha256']):raise ValueError('teacher reuse evidence identity mismatch')
     for ref in evidence['reports']:checked(ref)
+    if ext.get('resource_source_bridge'):
+        from .resource_migration import validate_bridge
+        validate_bridge(checked(ext['resource_source_bridge']))
     certificate=Path(ext['certificate'])
     if certificate.exists():
         receipt=validate_certificate(certificate)
@@ -76,6 +79,10 @@ def prepare_profile(root,n,*,check_only=False):
         if row.get('transition') and row.get('num_envs')!=n:
             raise StopTraining('setup_N_change_requires_explicit_migration; time and costs cannot reset')
     if profile.exists() and read_json(profile).get('transition'):
+        if read_json(profile)['code_sha256']!=code_fingerprint():
+            from .resource_migration import migrate
+            migration=migrate(root,n,check_only=check_only)
+            if check_only:return migration
         result=validate_execution_profile(profile,num_envs=n);validate_extension(result['document']);return result
     plan=plan_reevaluation(root,profile,n)
     sources,physical=fresh_sources()
@@ -100,7 +107,8 @@ def prepare_profile(root,n,*,check_only=False):
     learning=root/'learning_costs.jsonl';learning.touch(exist_ok=True)
     document=build_execution_profile(profile,num_envs=n,learning_ledger_path=learning,
         evaluation_ledger_path=root/'evaluation_costs.jsonl',fresh=True,write=False)
-    document['transition']=dict(protocol=PROTOCOL,authorization=bound(AUTHORIZATION),evidence=bound(evidence),
+    document['resource_status']='monitoring_only'
+    document['transition']=dict(protocol=PROTOCOL,authorization=bound(AUTHORIZATION),evidence=bound(evidence),resource_enforcement='observe_only',
         original_teacher_sampling='disabled',certificate=str(root/f'dynamic_N{n}'/'setup'/'certificate.json'))
     atomic_json(profile,document)
     return validate_execution_profile(profile,num_envs=n)
@@ -123,6 +131,10 @@ def reused_reference(profile,course,suite):
 
 
 class SetupOrchestrator(DynamicOrchestrator):
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.state['resource_status']='monitoring_only'
+
     def teacher_admission(self):
         evidence=validate_extension(self.profile['document'])
         certificate=self.profile['document']['transition']['certificate'];row=validate_certificate(certificate)
@@ -170,7 +182,7 @@ def run_setup_execution(*,run_dir,num_envs=8096,device='cuda:0',mode='all',resum
         profile=prepare_profile(root,num_envs,check_only=True)
         return dict(passed=True,executed=False,num_envs=num_envs,setup_protocol=PROTOCOL,
                     teacher_sampling='disabled',cumulative_setup_seconds=CONFIG['cumulative_seconds'],
-                    migration_required=profile.get('migration_required',False),resource_status='unverified_for_requested_N')
+                    migration_required=profile.get('migration_required',False),resource_status='monitoring_only')
     root.mkdir(parents=True,exist_ok=True)
     with (root/'controller.lock').open('a+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

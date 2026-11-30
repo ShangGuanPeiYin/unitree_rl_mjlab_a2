@@ -28,7 +28,7 @@ def main(argv=None):
         parser.error('Original teacher reevaluation is disabled by the approved reuse-only plan.')
     base = ROOT / 'logs/a2_v10'
     run = base / 'server_fresh'
-    print(json.dumps(dict(mode=args.mode, num_envs=args.num_envs, rollout=args.rollout, seed=args.seed, device=args.device, save_every_rounds=50, scenario_encodings=list(spec.SCENARIO_ENCODINGS), resource_status='unverified_for_requested_N'), ensure_ascii=False), flush=True)
+    print(json.dumps(dict(mode=args.mode, num_envs=args.num_envs, rollout=args.rollout, seed=args.seed, device=args.device, save_every_rounds=50, scenario_encodings=list(spec.SCENARIO_ENCODINGS), resource_status='monitoring_only'), ensure_ascii=False), flush=True)
     result = run_setup_execution(run_dir=run,num_envs=args.num_envs,device=args.device,
                                 mode=args.mode,resume_reason=args.resume_reason)
     print(json.dumps(result, ensure_ascii=False, default=str), flush=True)

@@ -109,7 +109,7 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
                 if cached.get('key')!=key:raise RuntimeError('damaged reference cache')
                 report=Path(cached.get('resource_report_path','__missing__'))
                 if (report.is_file() and sha256(report)==cached.get('resource_report_sha256')
-                    and json.loads(report.read_text()).get('passed') is True):
+                    and (json.loads(report.read_text()).get('enforcement')=='observe_only' or json.loads(report.read_text()).get('passed') is True)):
                     results+=cached['results'];group_results[batch[0]['group_id']]=cached['results']
                     if stop_on_failed_group and teacher_group_failed(cached['results']):
                         aborted=True;break
@@ -204,8 +204,7 @@ def main():
         summary=monitor.summary()
         report=Path(a.output_dir).resolve()/'resource_report.json'
         atomic_json(report,summary)
-        if not summary['passed']:raise RuntimeError('evaluation GPU/host admission failed')
-        resource=dict(resource_report_path=str(report),resource_report_sha256=sha256(report),resource_admitted=True)
+        resource=dict(resource_report_path=str(report),resource_report_sha256=sha256(report),resource_monitoring_only=True)
         for cache_path in result.pop('_new_caches',[]):
             cache=Path(cache_path);entry=json.loads(cache.read_text());entry.update(resource);atomic_json(cache,entry)
         result.update(resource)

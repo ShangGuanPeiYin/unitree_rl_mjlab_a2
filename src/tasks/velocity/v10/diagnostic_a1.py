@@ -95,8 +95,8 @@ def run_diagnostic(*,output_dir,ledger_path,resource_selection,eval_limit=spec.E
             summary=monitor.summary();report=out/'resource_report.json';atomic_json(report,summary)
             result.pop('_new_caches',None)
             result.update(diagnostic_only=True,diagnostic_protocol=PROTOCOL,
-                resource_report_path=str(report),resource_report_sha256=sha256(report),resource_admitted=summary['passed'],
-                passed=(summary['passed'] and result['complete'] and result['tested_case_count']==112
+                resource_report_path=str(report),resource_report_sha256=sha256(report),resource_monitoring_only=True,
+                passed=(result['complete'] and result['tested_case_count']==112
                         and all(r['passed'] for rows in result['groups'].values() for r in rows)))
             atomic_json(out/'result.json',result)
             return result
