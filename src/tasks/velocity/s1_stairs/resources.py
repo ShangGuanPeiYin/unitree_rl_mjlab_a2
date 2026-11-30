@@ -9,7 +9,9 @@ import torch
 
 class ResourceMonitor:
     def __init__(self, device='cuda:0'):
-        self.index = int(device.split(':')[-1])
+        self.device = device
+        self.gpu = None
+        self.index = torch.device(device).index or 0
         self.samples = 0
         self.peak_gpu = 0
         self.total_gpu = 0
@@ -19,10 +21,11 @@ class ResourceMonitor:
         self.stop = threading.Event()
 
     def sample(self):
-        result = subprocess.check_output(
-            ['nvidia-smi', f'--id={self.index}', '--query-gpu=memory.used,memory.total',
-             '--format=csv,noheader,nounits'], text=True, timeout=10)
-        used, total = (int(x.strip()) for x in result.strip().split(','))
+        from src.tasks.velocity.v10.gpu_resources import resolve_gpu, sample_gpu
+        if self.gpu is None:
+            self.gpu = resolve_gpu(self.device)
+        row = sample_gpu(self.gpu)
+        used, total = row['gpu_total_mib'], row['gpu_capacity_mib']
         self.peak_gpu = max(self.peak_gpu, used)
         self.total_gpu = total
         self.min_available = min(self.min_available, psutil.virtual_memory().available)
@@ -48,7 +51,7 @@ class ResourceMonitor:
         self.thread.join(timeout=15)
 
     def summary(self):
-        return dict(passed=bool(self.samples and not self.errors and
+        return dict(**(self.gpu or {}), resource_protocol='selected-gpu-uuid-v1', passed=bool(self.samples and not self.errors and
                                self.peak_gpu <= .9 * self.total_gpu and
                                self.min_available >= 8 * 1024**3),
                     gpu_total_peak_mib=self.peak_gpu, gpu_capacity_mib=self.total_gpu,

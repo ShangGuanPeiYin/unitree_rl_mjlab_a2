@@ -5538,3 +5538,9 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 正式前5轮全部完成：8096×48×5=1943040 个物理学习样本，charged=executed=updated，无pending/uncertain。每轮完成20个critic优化步骤；耗时24.30、24.08、24.13、26.04、25.76秒。
 - 实测GPU总占用峰值9686MiB（约9.46GiB，容量24564MiB），主机可用最低104.04GiB，进程RSS峰值12.67GiB；满足GPU≤90%、主机可用≥8GiB。round_000005.pt落盘/CRC/SHA校验及实际恢复通过，模型、Adam、随机数状态逐项相等。证据 `logs/s1_stairs/s1_width_8096/resource_admission.json`。
 - 前5轮仍计入2000轮预算，使用相同配置在独立后台进程恢复第6轮；PID2246672，控制台 `logs/s1_stairs/s1_width_8096.console.log`，PID记录 `logs/s1_stairs/s1_width_8096.pid`。源码/依赖/源S1身份不变，原项目工作区保持干净。后续PPO阶段仍持续资源监控，尚未做完整2000轮及最终63×100验收，不能据资源通过宣称成功率已经提高。
+
+## 2026-11-30 修复跨 GPU 显存误判
+- 用户授权：main 使用 GPU0、新分支使用 GPU1，仅检查各自实际运行卡，主机内存继续整机检查。
+- 修改：新增 v10/gpu_resources.py，通过 torch CUDA 设备 UUID 对照 nvidia-smi，正确处理 CUDA_VISIBLE_DEVICES 的逻辑编号；显存遥测错误拒绝通过。S1 资源监控复用 CUDA UUID 解析与定卡采样，保留90%整卡显存、8GiB全机可用内存门槛。
+- 验证：main 相关CPU回归25 passed、1 skipped；覆盖另一张卡高占用、同PID跨卡、目标UUID错误、遥测未知和各项资源门槛；修正原冻结教师测试错误地以S2学生初始化权重作S1教师基准。真实 nvidia-smi 读取 GPU0 286MiB、GPU1 13424MiB；未启动GPU仿真/资源试跑。S1共享解析回归另行执行。
+- S1实测验证：tests/test_s1_gpu_resources.py 与 tests/test_s1_stairs_state.py 合计9 passed（8.92秒），未新增物理采样。
