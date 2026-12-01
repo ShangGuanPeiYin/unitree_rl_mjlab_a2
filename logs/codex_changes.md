@@ -5553,3 +5553,13 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 服务器准备：创建r4_N8096_trusted身份和用户信任记录，评价账本链接原r4_N8096实际共享账本，continuation.json记录来源；charged2039542、executed2039522、uncertain20原样保留，不退款、不清零。原教师评估目录保留，学习从第0轮开始，正式训练尚未启动。
 - 验证：31项相关CPU测试通过（31.58秒），包括三臂禁止任何teacher eval仍到达学习初始化、信任记录/权重/域边界、CLI和恢复身份；独立审核10项定向测试通过，代码复核无阻断项。git diff --check通过。本次未运行GPU或新增教师采样，未重跑未受影响的物理/PPO测试。
 
+
+## 2026-12-01 修复多技能第250轮评估的 CUDA Graph 捕获崩溃
+- 现场：r4_N8096_trusted Full 已完成250轮、learning charged/executed97152000、pending/uncertain均0；checkpoint SHA18473fde2e8a79b1200c364658028fc55ce7b212e2f15d523a1bea2b526470f8完整、参数有限。学生A0第47/120组后，第48组构造环境 expand_model_fields→create_graph 报 Warp901/906，未进入该组控制步。没有持久化最初native错误，不能把后续901当作独立根因。
+- 诊断：已安装mjlab1.2.0缺少上游_suspend_gc保护；Manager与env循环引用可能使旧Warp图在新图捕获时被GC清理。核对上游官方sim.py与发行记录。GPU1最小12次捕获探针：原行为捕获期间GC191次，保护后0次，重放数值一致；探针未复现901本身，区分机制验证与故障复现。
+- 文件：新增scripts/with_safe_cuda_capture.py、tests/test_safe_cuda_capture.py；更新docs/multiskill_r4_run.md、multiskill_r4_validation.md和本日志。启动器核验mjlab版本及sim.py SHA(a7064d…)后，仅在本进程原Simulation.create_graph调用期间暂停自动GC，finally恢复状态，保留图加速；CPU help/check不安装补丁，原CLI参数全部转发。
+- 恢复兼容：不修改既有src、原训练CLI、安装依赖、模型或评分逻辑。原recipe指纹5c54012fd098833154008413bfb82c2043053c3c7f75c4bf5c40634e1533778f不变；启动器/测试是独立runtime组件，启动器SHA、原entrypointSHA、依赖SHA与版本、参数、输出路径另存logs/cuda_capture_guard唯一凭据，不修改旧身份、资格或费用伪造兼容。直接使用旧入口不启用保护；未知依赖版本明确拒绝。
+- 验证：35项相关CPU测试通过(20.76秒)，包含11项新GC/异常/嵌套/disabled/idempotent/源码篡改/CLI/凭据测试；独立agent复核无阻断，另重跑11项通过。真实新入口CPU --mode check通过；安装shim后torch.cuda.is_initialized保持False。未扩大重跑无关整套物理测试。
+- GPU1真实验证：原8096环境构造和第250轮model/Adam/perception恢复成功且精确一致；12轮频繁GC条件下小环境创建/关闭成功。然后使用原checkpoint、原manifest、原代码身份与原账本只补完失败的第48组，并在该组缓存写入后停止。前47组文件SHA、checkpoint SHA和学习账本逐项不变；新增evaluation物理20000，charged5253852、executed5253832、历史uncertain20保持不变。教师评估0，未自动启动长训练，GPU0/main未动。
+- 资源/能力界限：验证总耗时97.06秒、GPU1峰值10764MiB、主机可用最低104325369856字节，无CUDA错误；这不是新的连续PPO容量准入或长期无故障证明。第48组ROUGH倒走0/20、invalid_count0，真实结果保留，说明该技能尚未达标而不是程序再次崩溃。完整A0尚余72组，之后才继续251轮。
+- 本机证据：logs/cuda_capture_guard/gpu_recovery_validation.json；/tmp/a2_cuda_capture_recovery_validation.log；/tmp/a2_safe_capture_check.json。运行数据、权重、诊断脚本及日志不纳入Git。

@@ -11,7 +11,7 @@
 ```bash
 conda activate a2
 cd ~/research/unitree_rl_mjlab_a2_multiskill
-env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py --mode check --skip-teacher-evaluation
+env -u DISPLAY MUJOCO_GL=egl python scripts/with_safe_cuda_capture.py --mode check --skip-teacher-evaluation
 ```
 
 `check` 仅检查文件、模型、预算与固定案例，不采样、不签发资源或技能合格证明。
@@ -24,10 +24,10 @@ env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py --mode check 
 该选项属于实验身份，启动和恢复都需保持一致。
 
 本服务器的 `r4_N8096_trusted` 目录承接原 `r4_N8096` 的评价账本，保留此前已花费及中断不确定费用。
-旧目录的教师测试和中断状态保留；中断时正式学习费用为0、没有训练checkpoint，新目录从第0轮开始。
+旧目录的教师测试和中断状态保留；创建新目录时正式学习费用为0、没有训练checkpoint，因此当时从第0轮开始。当前重新启动会恢复该目录已保存的进度，不会清零。
 
 ```bash
-env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
+env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
   --mode pilot --skip-teacher-evaluation \
   --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
   --output logs/a2_multiskill/r4_N8096_trusted
@@ -42,7 +42,7 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
 已有 `pilot_selection.json` 后也可专门恢复胜者：
 
 ```bash
-env -u DISPLAY MUJOCO_GL=egl python -u scripts/train_a2_multiskill.py \
+env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
   --mode train --skip-teacher-evaluation \
   --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
   --output logs/a2_multiskill/r4_N8096_trusted
@@ -73,7 +73,7 @@ alpha=0 表示仍使用源 S1 地图特征桥接，alpha=1 才是新感知路径
 ## 播放与正式终验
 
 ```bash
-env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
+env -u DISPLAY MUJOCO_GL=egl python scripts/with_safe_cuda_capture.py \
   --mode play --device cuda:1 --output logs/a2_multiskill/r4_N8096_trusted \
   --checkpoint /完整路径/round_XXXXXX_XXX.pt --video /完整路径/play.mp4
 ```
@@ -89,7 +89,7 @@ scp xingshenxu@192.168.1.140:/完整路径/play.mp4 ./
 训练完成会自动对冻结 best 做两套终验；手动恢复中断的终验：
 
 ```bash
-env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
+env -u DISPLAY MUJOCO_GL=egl python scripts/with_safe_cuda_capture.py \
   --mode eval --suite final --device cuda:1 --output logs/a2_multiskill/r4_N8096_trusted
 ```
 
@@ -99,10 +99,37 @@ env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
 
 ```bash
 python -m pytest tests/test_multiskill_*.py -q
-env -u DISPLAY MUJOCO_GL=egl python scripts/train_a2_multiskill.py \
+env -u DISPLAY MUJOCO_GL=egl python scripts/with_safe_cuda_capture.py \
   --mode train --diagnostic --perception fpm --num-envs 24 --rounds 6 \
   --device cuda:1 --output logs/a2_multiskill/r4_engineering_example
 ```
 
 诊断必须使用独立目录，不具有正式准入资格。已实现不等于已训练达标；新教师替换 main
 仍需对应技能验收，本实现不会自动替换主分支权重。
+
+## mjlab 1.2.0 的 CUDA Graph 捕获恢复
+
+2026-12-01，Full 第250轮保存后，在 A0 学生评估第48组创建环境时发生 Warp
+CUDA 901/906。第250轮 checkpoint 完整，前47/120组已缓存；这不是教师准入失败。
+安装的 mjlab 1.2.0 缺少上游的 GC 保护：旧环境的循环引用可能在新 CUDA Graph
+捕获过程中被回收，从而释放 GPU 图对象。原日志没有保存最初的 CUDA 错误，
+因此这是源码、时序与上游修复支持的诊断，不声称已定位最先失败的 native 调用。
+
+`with_safe_cuda_capture.py` 是针对已核验 mjlab 源码的运行时兼容入口，转发原训练
+CLI。它只在 `Simulation.create_graph()` 调用期间暂停自动 GC，并在异常或正常结束后
+恢复原状态，保留 CUDA Graph 加速。上游参考：
+https://github.com/mujocolab/mjlab/blob/main/src/mjlab/sim/sim.py 。
+
+使用上面的 pilot 命令及原 `r4_N8096_trusted` 路径即可恢复；保持
+`--skip-teacher-evaluation`。先恢复未结束的第250轮学生评估，再继续251轮，
+不重新评估教师、不重复已经缓存完成的评估组、不清零任何学习或评估费用。
+出现 CUDA capture 错误后必须退出该 Python 进程，再通过新进程恢复。
+
+此入口没有修改已绑定的训练/评分源码、依赖安装或模型权重。原代码指纹保持不变，
+运行时补丁另以启动器SHA、安装的 sim.py SHA、包版本、代码指纹、参数及输出目录
+记录到 `logs/cuda_capture_guard/`，启动时打印凭据位置。它不会修改旧身份、教师记录
+或缓存来伪造兼容。未知 mjlab 实现拒绝应用，需另行核验，不能盲目升级后沿用旧实验。
+该独立入口和 `tests/test_safe_cuda_capture.py` 不在旧实验的源码指纹范围内；
+新实验同样推荐使用此入口。直接运行旧 `train_a2_multiskill.py` 不会启用保护。
+
+运行时保护测试：`python -m pytest tests/test_safe_cuda_capture.py -q`。

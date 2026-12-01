@@ -48,3 +48,22 @@
 - checkpoint RNG仅访问选定CUDA设备；FPM初始化仅播种CPU，拟合不改变策略CUDA随机流。
 
 独立审核者另外执行9项针对性回归全部通过。代码、文档与修改日志提交；权重、视频和训练产物不入Git。
+
+## 2026-12-01 第250轮 CUDA Graph 恢复验证
+
+通过独立启动器 `scripts/with_safe_cuda_capture.py` 回补 mjlab 上游捕获期间GC保护，
+没有变更旧训练代码身份。35项相关CPU测试通过，独立复核通过；真实CPU check通过。
+GPU1上验证8096环境创建、第250轮模型/Adam精确恢复、12次小环境创建/关闭，
+随后实际补完原崩溃的学生A0第48组。总97.06秒，显存峰值10764MiB，未出现CUDA错误。
+这验证了实际恢复路径，不是全长训练无故障保证。
+
+前47组缓存、原checkpoint、学习费用均不变，教师物理采样为0。
+第48组新增20000评价物理样本，如实记录在原共享账本；累计charged5253852，
+executed5253832，历史uncertain20不退款。该组为ROUGH倒走，真实成功率0/20，
+invalid_count=0；程序完成该组与策略技能达标是两件事。完整120组A0尚未完成。
+本次验证完成后已退出，正式pilot未自动重启。
+
+可查 `logs/cuda_capture_guard/gpu_recovery_validation.json` 以及
+`/tmp/a2_cuda_capture_recovery_validation.log`；原第250轮checkpoint SHA为
+`18473fde2e8a79b1200c364658028fc55ce7b212e2f15d523a1bea2b526470f8`。
+复现入口与恢复命令见 [使用说明](multiskill_r4_run.md)。
