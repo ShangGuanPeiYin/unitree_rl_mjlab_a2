@@ -5576,3 +5576,5 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - GPU0验证：原第200轮模型、原第57组P_STOP G高8m/宽1.2m/速度0.6/instant的20案例，有界240秒单组诊断在223.99秒结束，实际1931控制步、20/20通过，physical38620/effective38475/padding145。使用与最终launcher相同的GC和env心跳实现；GPU验证后仅完善父进程初始化宽限/后代清理，最终CPU tests覆盖这些变更。诊断结果明确diagnostic_only=true/formal_gate_evidence=false，未替代正式B结果。
 - 费用：原最后未确认20样本经既有reconcile计入uncertain20，不退款；诊断38620样本实际追加共享evaluation账本。累计charged53126640/executed53126620/uncertain20/pending空，原learning和模型进度不变。报告logs/main_runtime_guard/step57_recovery_probe/result.json、runtime.json；恢复凭据dynamic_N8096/operations/gate_D1_200_B_candidate/trace_recovery/；诊断stdout /tmp/a2_main_step_recovery_probe.log。
 - 限制：原native卡死的具体操作仍未确定，单组恢复成功不代表完整B验收或长期无故障。main正式训练遵循用户手动启动要求未重启，使用新入口将复用第200轮与A结果及B56组，正式物理采样从第57组开始。此恢复工具只适用于本次原56组，不泛化改写后续中断。权重、运行产物、临时诊断脚本不提交。
+
+- 同日启动说明补充：只读mmap核对第200轮checkpoint含1份CUDA RNG状态，恢复命令显式CUDA_VISIBLE_DEVICES=0，沿用原GPU0单卡可见配置；只改文档，不需重复代码/GPU测试。

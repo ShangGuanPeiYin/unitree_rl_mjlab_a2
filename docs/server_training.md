@@ -124,11 +124,13 @@ mjlab1.2.0缺少的上游CUDA Graph捕获期间GC保护，降低旧GPU图对象�
 ```bash
 conda activate a2
 cd ~/research/unitree_rl_mjlab_a2
-env -u DISPLAY MUJOCO_GL=egl OMP_NUM_THREADS=2 \
+env -u DISPLAY CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl OMP_NUM_THREADS=2 \
   python -u scripts/run_main_with_watchdog.py \
   --mode all --device cuda:0 --num-envs 8096 --rollout 48 --seed 42 \
   --resume-reason "修复评估卡死，保留D1第200轮和已完成B组证据"
 ```
+
+第200轮checkpoint保存了1个可见CUDA设备的RNG状态；上述命令保持GPU0单卡可见，避免恢复时额外初始化GPU1上下文。
 
 此入口原样转发原main参数，并将子评估进程纳入父进程看门狗。每30秒报告环境初始化、
 组ID、控制步、已完成步数和停滞时长；每个实际init/step开始与结束更新心跳。
