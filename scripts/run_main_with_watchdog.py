@@ -7,6 +7,7 @@ Every invocation records its own source, dependency and experiment provenance.
 from __future__ import annotations
 
 import argparse
+import ctypes
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import faulthandler
@@ -279,6 +280,28 @@ def terminate_owned_child(process, *, grace=TERM_GRACE_SECONDS):
                 still_alive=process.poll() is None or process_group_running(process.pid))
 
 
+def allow_parent_debugger():
+    """Linux Yama allows the named parent and its descendants to collect stacks."""
+    if not sys.platform.startswith('linux'):
+        return False
+    libc = ctypes.CDLL(None)
+    return libc.prctl(0x59616D61, os.getppid(), 0, 0, 0) == 0  # PR_SET_PTRACER
+
+
+def collect_native_stack(pid, path):
+    try:
+        with path.open('w') as output:
+            result = subprocess.run(
+                ['/usr/bin/gdb', '-nx', '-nh', '-batch', '-iex', 'set auto-load off',
+                 '-iex', 'set debuginfod enabled off', '-ex', f'attach {pid}',
+                 '-ex', 'thread apply all bt 24', '-ex', 'detach'],
+                stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                timeout=20, check=False)
+        return dict(path=str(path), returncode=result.returncode)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return dict(path=str(path), error=str(exc))
+
+
 def monitor_process(command, *, heartbeat_path, token, diagnostic_path, is_evaluation,
                     run_kwargs=None, stall_seconds=STALL_SECONDS, status_seconds=STATUS_SECONDS,
                     startup_stall_seconds=STARTUP_STALL_SECONDS,
@@ -356,6 +379,10 @@ def monitor_process(command, *, heartbeat_path, token, diagnostic_path, is_evalu
                         time.sleep(trace_grace)
                     except ProcessLookupError:
                         pass
+                if (is_evaluation and latest and latest.get('native_stack_enabled')
+                        and process.poll() is None):
+                    diagnostic['native_stack'] = collect_native_stack(
+                        process.pid, Path(diagnostic_path).with_name('native_stack.log'))
                 diagnostic['termination'] = terminate_owned_child(process, grace=term_grace)
                 atomic_json(diagnostic_path, diagnostic)
                 if not diagnostic['termination']['still_alive']:
@@ -442,7 +469,8 @@ def child_main(argv):
     # Register before heavyweight imports; the parent never signals an unregistered child.
     faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True, chain=False)
     tracker = Heartbeat(args.heartbeat, token=args.token, trace_dump_registered=True)
-    tracker.publish('runtime_initializing')
+    tracker.publish('runtime_initializing', native_stack_enabled=(
+        args.runtime_child == 'eval' and allow_parent_debugger()))
     sys.path.insert(0, str(ROOT))
     dependency = install_capture_guard()
     entrypoint = (ROOT/'src/tasks/velocity/v10/eval_worker.py' if args.runtime_child == 'eval'
