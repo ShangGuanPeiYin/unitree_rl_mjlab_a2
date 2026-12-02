@@ -27,6 +27,8 @@ def parser():
     p.add_argument('--threads', type=int, default=8)
     p.add_argument('--output', type=Path, default=ROOT / 'logs/a2_multiskill/r4_N8096', help='Shared project root; arm runs live under arms/<arm>')
     p.add_argument('--checkpoint', type=Path, help='A paired R4 checkpoint for eval/play; its stored arm and FPM are authoritative')
+    p.add_argument('--continue-from', type=Path,
+        help='Continue one checkpoint in a new project, preserving learning state while changing environment count')
     p.add_argument('--stop-after', type=int, help='Stop training at this completed global round without changing the 4000-round run identity')
     p.add_argument('--diagnostic', action='store_true', help='Separate engineering run, never formal resource or skill admission')
     p.add_argument('--diagnostic-stage', choices=('A', 'B', 'C'), default='A')
@@ -51,6 +53,8 @@ def validate_arguments(args):
         raise ValueError('the formal pilot always runs full/heuristic/fpm in order to round 300')
     if args.checkpoint is not None and args.mode not in ('eval', 'play'):
         raise ValueError('--checkpoint belongs to eval/play; training resumes the bound arm state')
+    if args.continue_from is not None and (args.mode != 'train' or args.diagnostic):
+        raise ValueError('--continue-from requires non-diagnostic --mode train')
     if args.stop_after is not None and args.mode != 'train':
         raise ValueError('--stop-after belongs to --mode train')
     if args.case_json is not None and args.mode != 'play':
@@ -88,6 +92,17 @@ def read_selection(project):
 
 def training_target(args, config):
     project = args.output.expanduser().resolve()
+    from src.tasks.velocity.multiskill.continuation import continuation_source
+    source = continuation_source(project, args.continue_from)
+    if source is not None:
+        if (project / 'pilot_selection.json').exists() or args.diagnostic:
+            raise ValueError('checkpoint continuation requires its own project')
+        local = sorted((project / 'arms' / source.parent.name).glob('round_*_*.pt'))
+        arm = checkpoint_metadata(local[-1] if local else source)['arm']
+        if args.perception is not None and args.perception != arm:
+            raise ValueError('--perception disagrees with the continuation checkpoint')
+        args.continue_from = source
+        return replace(config, perception=arm).validate(), project / 'arms' / arm, None
     if args.diagnostic:
         if (project / 'pilot_selection.json').exists():
             raise ValueError('diagnostic training needs a separate project from the frozen formal selection')
@@ -102,8 +117,12 @@ def training_target(args, config):
 
 def frozen_best(project, checkpoint=None):
     from src.tasks.velocity.v10.checkpoint import sha256
-    selection = read_selection(project)
-    arm_dir = Path(project).resolve() / 'arms' / selection['winner']['arm']
+    from src.tasks.velocity.multiskill.continuation import continuation_source
+    source = continuation_source(project)
+    arm = source.parent.name if source is not None else read_selection(project)['winner']['arm']
+    if arm not in ARMS:
+        raise ValueError('invalid checkpoint continuation arm')
+    arm_dir = Path(project).resolve() / 'arms' / arm
     receipt = arm_dir / 'best.json'
     if not receipt.is_file():
         raise ValueError('final acceptance requires a frozen development-and-pressure-selected best.json')
@@ -256,7 +275,7 @@ def main(argv=None):
             from src.tasks.velocity.multiskill.train import train
             result = train(config, arm_dir, project=project, gpu=gpu, stop_after=args.stop_after,
                 pilot=False, selection=selection, diagnostic_stage=args.diagnostic_stage,
-                diagnostic_level=args.diagnostic_level)
+                diagnostic_level=args.diagnostic_level, continue_from=args.continue_from)
         else:
             metadata = checkpoint_metadata(checkpoint)
             arm = metadata['arm']

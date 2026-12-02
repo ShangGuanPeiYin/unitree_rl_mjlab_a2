@@ -1,4 +1,4 @@
-"""Selected physical GPU leases and continuously measured resource ceilings."""
+"""Physical GPU leases, memory telemetry and the host memory guard."""
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 import hashlib
@@ -103,10 +103,9 @@ class ResourceMonitor:
     def summary(self):
         with self.mutex:
             return dict(passed=bool(self.samples and not self.errors and
-                                   self.peak_gpu <= .9*self.total_gpu and
                                    self.min_available >= 8*1024**3),
                 gpu=dict(self.gpu), gpu_total_peak_mib=self.peak_gpu,
-                gpu_capacity_mib=self.total_gpu, gpu_limit_fraction=.9,
+                gpu_capacity_mib=self.total_gpu, gpu_limit_fraction=None,
                 host_available_min_bytes=self.min_available if self.samples else None,
                 host_minimum_bytes=8*1024**3, process_rss_peak_bytes=self.peak_rss,
                 cuda_allocated_peak_bytes=torch.cuda.max_memory_allocated(self.device),
@@ -117,5 +116,5 @@ class ResourceMonitor:
         self.sample()
         result = self.summary()
         if not result['passed']:
-            raise RuntimeError('resource ceiling/telemetry failure; N is never reduced: ' + str(result))
+            raise RuntimeError('host memory below minimum or resource telemetry failed: ' + str(result))
         return result

@@ -2,7 +2,7 @@
 
 用户批准实施；只改 `train/a2-multiskill-stairs` worktree。参考论文 Watch Your Step
 及官方代码提交 `20009c33639a55c100c21e0c4747bec13b22f161`；借鉴概念，不导入 G1/IsaacLab
-运行依赖。保留 G-only、8096/cuda:1/rollout48/seed42；不替换 main 教师。
+运行依赖。使用 G-only、cuda:1/rollout48/seed42。2026-12-02按用户要求支持4096或8096个环境。
 R3 工程基线 d628a01，54 CPU tests pass；小批 GPU 验证不构成 R4 资源或技能证据。
 
 2026-11-30 用户后续明确取消教师资格评估：新增 `--skip-teacher-evaluation`，信任当前固定权重并启用
@@ -16,8 +16,10 @@ R3 工程基线 d628a01，54 CPU tests pass；小批 GPU 验证不构成 R4 资�
 - A cap500：UP30/DOWN10/FLAT35/ROUGH10/STOP15%；B cap1500：25/25/20/15/15%；
   C cap2000：16/20/16/16/12/CHAIN20%。原DOWN四级、平台宽度随机化及G保持。
 - 正式 config 自始 rounds=4000；pilot是外部事务的 stop_after=300，不改变恢复身份。
-- 每臂 pilot 物理 charged cap=116582400；winner learning cap=1554432000；
+- 8096环境时每臂 pilot 物理 charged cap=116582400；winner learning cap=1554432000；
   三臂项目 learning cap=1787596800（4600轮等价上界）；已执行/不确定/崩溃步不退款。
+  新4096实验的臂和阶段额度按4096×48×轮数计算。显式检查点续训记录旧配置和账本，
+  已完成轮数沿用原环境数的费用，剩余轮数使用新环境数。
   A 在300晋级后剩200额度作废；无故障最多 winner3800+两臂300=4400，不能再分配弃用额度。
 - 所有资格/开发/最终/压力/工程物理费用共享500000000上限，engineering子上限2000000。
   每个阶段 charged也不得超过本阶段额度。预算不足不扩大、不减少分母、不自动降训练N。
@@ -136,7 +138,8 @@ R3 工程基线 d628a01，54 CPU tests pass；小批 GPU 验证不构成 R4 资�
   已完成拟合artifact可单独保存SHA审计；不跨reset补未来label。
 - checkpoint先持久化，再写带checkpoint SHA的metrics；资源证据先按轮取最新attempt，再核对快照。
   首次alpha1轮数保存在supervisor checkpoint，恢复门槛从快照audit读取，不信可能滞后的progress。
-- GPU UUID lease保护，GPU1顺序工作，不干扰main/GPU0。整体资源GPU<=90%/host avail>=8GiB，
+- GPU UUID lease保护，GPU1顺序工作。2026-12-02按用户要求取消GPU占用率上限，
+  继续记录整卡显存峰值，主机可用内存要求为8GiB，
   覆盖training/eval/play。alpha1后5个jointPPO+save/restore才准入；FPM额外满16轮ring/fit/shadow验证。
   Full/Heuristic只验证自身实际路径；FPM要求同轮满ring拟合和shadow，不拼接不同轮的峰值证据。
 - 输出training/compare reports、frozen manifests/cost ceilings、checkpoint metadata、predictor error/coverage、

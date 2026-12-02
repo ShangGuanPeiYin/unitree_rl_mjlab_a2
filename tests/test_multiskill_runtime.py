@@ -14,8 +14,9 @@ from src.tasks.velocity.v10.checkpoint import BudgetLedger
 
 def test_formal_budget_and_no_silent_smaller_configuration():
     assert TrainConfig().validate().sample_cap == 1_554_432_000
+    assert TrainConfig(num_envs=4096).validate().sample_cap == 786_432_000
     with pytest.raises(ValueError):
-        TrainConfig(num_envs=4096).validate()
+        TrainConfig(num_envs=2048).validate()
     assert sum(role_counts(8096, 'C').values()) == 8096
     assert role_counts(8096, 'C')['CHAIN'] == 1619
 

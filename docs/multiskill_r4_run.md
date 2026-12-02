@@ -17,7 +17,8 @@ env -u DISPLAY MUJOCO_GL=egl python scripts/with_safe_cuda_capture.py --mode che
 `check` 仅检查文件、模型、预算与固定案例，不采样、不签发资源或技能合格证明。
 两个源权重必须已经在本机 `weights/a2_v10/`，入口核验完整 SHA256；Git 不传权重。
 
-正式流程使用同一个命令启动或恢复：
+从头运行三分支对比使用同一个命令启动或恢复。当前支持 4096 和 8096 个环境，
+配置与输出目录必须对应。
 
 用户已要求信任现有教师、跳过教师资格采样。使用 `--skip-teacher-evaluation` 保留原有教师辅助域，
 直接进入训练初始化；记录来源为用户确认，不生成教师评估通过分数。学生开发/压力/最终评估继续按原方案执行。
@@ -29,8 +30,8 @@ env -u DISPLAY MUJOCO_GL=egl python scripts/with_safe_cuda_capture.py --mode che
 ```bash
 env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
   --mode pilot --skip-teacher-evaluation \
-  --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
-  --output logs/a2_multiskill/r4_N8096_trusted
+  --device cuda:1 --num-envs 4096 --rollout 48 --seed 42 \
+  --output logs/a2_multiskill/r4_N4096_trusted
 ```
 
 它依次运行 Full、Heuristic、FPM 各 300 轮 A0 对照。只有满足迁移、真实资源、
@@ -44,13 +45,36 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
 ```bash
 env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
   --mode train --skip-teacher-evaluation \
-  --device cuda:1 --num-envs 8096 --rollout 48 --seed 42 \
-  --output logs/a2_multiskill/r4_N8096_trusted
+  --device cuda:1 --num-envs 4096 --rollout 48 --seed 42 \
+  --output logs/a2_multiskill/r4_N4096_trusted
 ```
 
 `--stop-after` 指全局完成轮数，不改变实验身份。恢复物理环境时新开 episode，
 丢弃尚未完成的 FPM 未来标签和 shadow 样本，重新采集；不会退款或假装精确恢复物理轨迹。
 代码、依赖、源权重、GPU UUID、配置被绑定到运行目录；变更后不能混入旧实验。
+
+## 从第 300 轮改用 4096 环境续训
+
+2026-12-02 起，GPU 整卡显存使用率只记录到遥测，超过 90% 时继续执行。
+主机可用内存下限仍为 8 GiB，遥测读取异常会报告失败。
+
+以下命令在独立目录继续 heuristic 第 300 轮的模型、优化器、感知状态和课程计数，
+从第 301 轮开始采样。恢复时使用 4096 个新 episode，并保留采样器游标和随机状态。
+首次开发评估在第 400 轮进行。这个入口按指定检查点进行单分支续训。
+
+```bash
+conda activate a2
+cd ~/research/unitree_rl_mjlab_a2_multiskill
+env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
+  --mode train --skip-teacher-evaluation \
+  --device cuda:1 --num-envs 4096 --rollout 48 --seed 42 \
+  --continue-from logs/a2_multiskill/r4_N8096_trusted/arms/heuristic/round_000300_000.pt \
+  --output logs/a2_multiskill/r4_N4096_heuristic_resume300
+```
+
+重复执行会恢复新目录的最新检查点。`continuation.json` 记录来源 SHA256、原始配置、
+课程和账本快照。此前学习与评估费用带入新账本，剩余轮数按每轮 196608 样本计算。
+旧检查点的源码身份在迁移记录中保留，迁移后的检查点使用当前代码身份。
 
 ## 进度与结果
 
@@ -68,7 +92,7 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
 alpha=0 表示仍使用源 S1 地图特征桥接，alpha=1 才是新感知路径。
 `fit_requested` 不是已完成拟合，`fit_executed` 不是发布成功；`evidence_ready`、
 `fpm_version`、coverage、Brier 和 shadow 的联合门槛共同决定发布。样本不足会保持旧版本。
-正式通过资源准入之前，不把小批诊断当作 8096 容量证明；资源超限会停止，不自动降 N。
+资源准入记录当前配置实际测量到的显存峰值与恢复检查结果。
 
 ## 播放与正式终验
 
@@ -108,6 +132,9 @@ env -u DISPLAY MUJOCO_GL=egl python scripts/with_safe_cuda_capture.py \
 仍需对应技能验收，本实现不会自动替换主分支权重。
 
 ## mjlab 1.2.0 的 CUDA Graph 捕获恢复
+
+本节记录 2026-12-01 的恢复过程。使用当前代码改变环境数量时，按上面的
+`--continue-from` 命令建立续训目录。
 
 2026-12-01，Full 第250轮保存后，在 A0 学生评估第48组创建环境时发生 Warp
 CUDA 901/906。第250轮 checkpoint 完整，前47/120组已缓存；这不是教师准入失败。

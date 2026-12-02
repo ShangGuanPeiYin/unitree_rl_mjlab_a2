@@ -5563,3 +5563,12 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - GPU1真实验证：原8096环境构造和第250轮model/Adam/perception恢复成功且精确一致；12轮频繁GC条件下小环境创建/关闭成功。然后使用原checkpoint、原manifest、原代码身份与原账本只补完失败的第48组，并在该组缓存写入后停止。前47组文件SHA、checkpoint SHA和学习账本逐项不变；新增evaluation物理20000，charged5253852、executed5253832、历史uncertain20保持不变。教师评估0，未自动启动长训练，GPU0/main未动。
 - 资源/能力界限：验证总耗时97.06秒、GPU1峰值10764MiB、主机可用最低104325369856字节，无CUDA错误；这不是新的连续PPO容量准入或长期无故障证明。第48组ROUGH倒走0/20、invalid_count0，真实结果保留，说明该技能尚未达标而不是程序再次崩溃。完整A0尚余72组，之后才继续251轮。
 - 本机证据：logs/cuda_capture_guard/gpu_recovery_validation.json；/tmp/a2_cuda_capture_recovery_validation.log；/tmp/a2_safe_capture_check.json。运行数据、权重、诊断脚本及日志不纳入Git。
+
+## 2026-12-02 取消 GPU 占用率上限并支持 4096 环境续训
+- 用户要求取消整卡显存90%停止条件，并提供4096环境的启动命令。GPU峰值继续采样，gpu_limit_fraction记录为null；主机可用内存8GiB与遥测错误检查继续执行。
+- 文件涉及multiskill/resources.py、spec.py、experiments.py、accounting.py、train.py、新增continuation.py、训练CLI、相关测试及运行说明。正式配置支持4096与8096，4096的pilot预算按4096×48×300核算。
+- 默认按接续heuristic第300轮处理。新增--continue-from，独立目录承接模型、Adam、学习器随机状态、感知状态、课程和轮数；环境缩至4096，新episode沿用采样游标。下一学习轮为301，下一开发评估为400。这是指定检查点的单分支续训。
+- 学习和评价账本采用加锁快照复制，来源检查点、代码、数量和账本前缀SHA写入continuation.json。旧轮数费用保留，剩余轮数按新环境数计费；复制中断可重试，已生成本地checkpoint后恢复可独立于归档的原目录。手动最终评估支持该分支合格best记录。
+- 真实CPU恢复验证使用heuristic/round_000300_000.pt，4096个环境ID、300轮、4937策略更新、5837价值更新正确，模型、Adam和学习器RNG指纹与原件一致。继承学习费用233164800；heuristic当前A费用116582400，A上限155904000，允许剩余200轮4096采样。全部实测迁移在临时目录完成。
+- 验证通过162项multiskill及安全CUDA捕获入口回归测试，102.06秒，仅有已有torch.jit弃用警告。覆盖90%超限继续、低主机内存/遥测失败、CLI从300到301再恢复302、原目录归档、模型与Adam承接、账本幂等/损坏/中断恢复、手动终验绑定。一次中间测试错误地同时制造账本损坏与源SHA损坏后期待后者优先，拆开校验入口后全套通过。
+- 新入口--mode check --num-envs4096 --skip-teacher-evaluation通过，executed_training=false、executed_physical_samples=0；git diff --check通过。未执行4096实机物理训练，长任务由用户按提供命令启动。临时验证日志位于/tmp/a2_4096_check.json和/tmp/a2_4096_tests_final.log，权重、账本和运行产物不入Git。

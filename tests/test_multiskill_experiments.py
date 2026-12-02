@@ -127,6 +127,16 @@ def test_pilot_tie_prefers_full_and_cannot_use_one_report_twice(manifests):
     assert not exp.select_pilot(wrong)['passed']
 
 
+def test_pilot_budget_matches_admitted_environment_count(manifests):
+    c=candidate(manifests)
+    c['resource_receipt']['identity']['config']['num_envs']=4096
+    evidence={k:c[k] for k in ('report250','report300','alpha','resource_receipt','arm',
+                               'first_alpha_one_round','checkpoint250_sha256','checkpoint300_sha256')}
+    cap=4096*48*300
+    assert exp.pilot_eligibility(**evidence,charged_samples=cap)['eligible']
+    assert exp.pilot_eligibility(**evidence,charged_samples=cap+1)['reasons']==['pilot_physical_budget']
+
+
 def test_rank_is_task_balanced_and_pressure_does_not_qualify_failed_a0(manifests):
     rows=[candidate(manifests,a) for a in exp.ARMS]
     for c in rows:

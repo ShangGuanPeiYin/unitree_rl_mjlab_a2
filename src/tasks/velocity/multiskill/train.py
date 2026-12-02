@@ -69,11 +69,11 @@ def verify_metric_checkpoint(row, expected, ledger):
         raise ValueError('resource metric does not describe the committed checkpoint')
 
 
-def bind_project(config, project, gpu):
+def bind_project(config, project, gpu, *, continuation=False):
     from .experiments import evaluation_budget_plan
     expected = identity(config, gpu=gpu)
     expected['config'] = {k: v for k, v in expected['config'].items() if k != 'perception'}
-    expected['kind'] = 'r4-three-arm-project'
+    expected['kind'] = 'r4-checkpoint-continuation-project' if continuation else 'r4-three-arm-project'
     bind_run(project, expected)
     budget = evaluation_budget_plan()
     if not budget['passed']:
@@ -196,7 +196,7 @@ def _bound_checkpoint(directory, checkpoint, curriculum):
 
 
 def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=False,
-          selection=None, diagnostic_stage='A', diagnostic_level=0):
+          selection=None, diagnostic_stage='A', diagnostic_level=0, continue_from=None):
     from .env import MultiskillEnv
     from .learning import MultiskillLearner, collect_rollout, create_models
     from .teachers import TeacherBank, qualify_teachers, trust_teachers
@@ -206,7 +206,9 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     config.validate()
     if not config.diagnostic and (diagnostic_stage, diagnostic_level) != ('A', 0):
         raise ValueError('formal training starts at A/0')
-    if not config.diagnostic and not pilot and not selection:
+    if continue_from is not None and (pilot or selection or config.diagnostic):
+        raise ValueError('checkpoint continuation is a separate single-arm training run')
+    if not config.diagnostic and not pilot and not selection and continue_from is None:
         raise ValueError('formal training requires the frozen pilot winner')
     if selection:
         verify_selection(selection)
@@ -214,7 +216,13 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             raise ValueError('requested training arm differs from frozen winner')
     output = Path(output)
     project = Path(project) if project is not None else output.parent.parent
-    bind_project(config, project, gpu)
+    bind_project(config, project, gpu, continuation=continue_from is not None)
+    continuation_state = None
+    if continue_from is not None:
+        from .continuation import prepare_continuation
+        continuation_state = prepare_continuation(project, config, continue_from, gpu=gpu)
+    continuation_round = (read_json(project / 'continuation.json')['completed_rounds']
+                          if continue_from is not None else None)
     expected = identity(config, gpu=gpu)
     expected['initial_curriculum'] = dict(stage=diagnostic_stage, level=diagnostic_level)
     bind_run(output, expected)
@@ -258,6 +266,10 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
         nonlocal env, checkpoint
         number = curriculum.completed_rounds
         if config.diagnostic or not number:
+            return
+        if number == continuation_round:
+            # The inherited policy begins a new run at its next learning round.
+            # Its first development evaluation follows the normal 100-round schedule.
             return
         suites = pilot_schedule(number) if pilot else (
             ['dev'] if number % 100 == 0 and curriculum.last_evaluation_round < number else [])
@@ -349,6 +361,10 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             teachers = TeacherBank(s1=frozen_s1, qualification=qualification, device=config.device,
                 identity=qualification['binding'] if qualification else None)
             checkpoint, saved = recover_latest(output, expected, ledger)
+            if saved is None and continuation_state is not None:
+                saved = continuation_state
+                saved['qualification'] = qualification
+            continuation_state = None
             if saved and selection and saved['curriculum']['stage'] == 'A':
                 selected = selection['winner']
                 checkpoint = Path(selected['checkpoint'])
@@ -377,7 +393,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                 learner.clear_perception_evidence('curriculum')
                 checkpoint = save('pilot_promotion')
             elif checkpoint is None:
-                checkpoint = save('initial')
+                checkpoint = save('continued_checkpoint' if continue_from is not None else 'initial')
             monitor.check()
             admitted = set()
             for path in output.glob('resource_admission_*_*.json'):

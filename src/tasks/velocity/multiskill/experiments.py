@@ -10,11 +10,10 @@ import math
 from collections import defaultdict
 
 from . import cases
+from .spec import FORMAL_ENV_COUNTS, PILOT_ROUNDS, PILOT_SAMPLE_CAP
 
 PROTOCOL = 'a2-multiskill-r4-experiments-v1'
 ARMS = ('full','heuristic','fpm')
-PILOT_ROUNDS = 300
-PILOT_SAMPLE_CAP = 116_582_400
 WINNER_SAMPLE_CAP = 1_554_432_000
 PROJECT_SAMPLE_CAP = 1_787_596_800
 EVALUATION_SAMPLE_CAP = 500_000_000
@@ -163,12 +162,15 @@ def pilot_eligibility(report250,report300,alpha,resource_receipt,*,completed_rou
         or len(set(resource.get('measured_joint_rounds',[])))<5):
         reasons.append('missing_real_resource_admission')
     config=resource.get('identity',{}).get('config',{})
-    if (arm not in ARMS or config.get('perception')!=arm or config.get('num_envs')!=8096
+    num_envs=config.get('num_envs')
+    valid_size=type(num_envs) is int and num_envs in FORMAL_ENV_COUNTS
+    if (arm not in ARMS or config.get('perception')!=arm or not valid_size
         or config.get('rollout')!=48 or config.get('seed')!=42
         or resource.get('curriculum')!=dict(stage='A',level=0)):
         reasons.append('resource_identity')
     if completed_rounds!=PILOT_ROUNDS:reasons.append('pilot_not_300_rounds')
-    if not 0<charged_samples<=PILOT_SAMPLE_CAP:reasons.append('pilot_physical_budget')
+    if valid_size and not 0<charged_samples<=num_envs*48*PILOT_ROUNDS:
+        reasons.append('pilot_physical_budget')
     return dict(eligible=not reasons,reasons=reasons)
 
 

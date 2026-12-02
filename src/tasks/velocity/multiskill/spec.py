@@ -8,6 +8,7 @@ RECIPE = 'a2-multiskill-r4-anticipated-grounded-v1'
 SCHEMA = 'a2-multiskill-checkpoint-v2'
 REFERENCE_COMMIT = '20009c33639a55c100c21e0c4747bec13b22f161'
 PERCEPTIONS = ('full', 'heuristic', 'fpm')
+FORMAL_ENV_COUNTS = (4096, 8096)
 PILOT_ROUNDS = 300
 PILOT_SAMPLE_CAP = 116_582_400
 WINNER_SAMPLE_CAP = 1_554_432_000
@@ -67,8 +68,8 @@ class TrainConfig:
             raise ValueError('skip_teacher_evaluation must be a boolean')
         if not self.device.startswith('cuda:') or not self.device[5:].isdigit():
             raise ValueError('select an explicit CUDA logical device')
-        if not self.diagnostic and (self.num_envs != 8096 or self.rounds != 4000):
-            raise ValueError('formal R4 requires 8096 environments and a 4000-round ceiling')
+        if not self.diagnostic and (self.num_envs not in FORMAL_ENV_COUNTS or self.rounds != 4000):
+            raise ValueError('formal R4 requires 4096 or 8096 environments and a 4000-round ceiling')
         return self
 
     @property

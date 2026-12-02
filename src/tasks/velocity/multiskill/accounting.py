@@ -1,4 +1,5 @@
 """One durable learning journal enforces project, arm and stage ceilings together."""
+import json
 from pathlib import Path
 
 from src.tasks.velocity.v10.checkpoint import BudgetLedger
@@ -11,6 +12,17 @@ class LearningBudget(BudgetLedger):
         self.config, self.arm, self.pilot = config, config.perception, bool(pilot)
         self.per_round = config.num_envs * config.rollout
         self.arm_limit = min(config.rounds, PILOT_ROUNDS if pilot else config.rounds) * self.per_round
+        self.stage_limits = {stage: rounds * self.per_round for stage, rounds in STAGE_LIMITS.items()}
+        receipt_path = Path(project) / 'continuation.json'
+        if receipt_path.exists():
+            receipt = json.loads(receipt_path.read_text())
+            if receipt.get('kind') == 'r4-checkpoint-continuation':
+                if self.pilot or receipt['arm'] != self.arm or receipt['config']['num_envs'] != config.num_envs:
+                    raise ValueError('continuation budget belongs to a different training configuration')
+                offsets = receipt['budget_offsets']
+                self.arm_limit += offsets['arm']
+                for stage, extra in offsets['stage'].items():
+                    self.stage_limits[stage] += extra
         self.project_limit = PROJECT_SAMPLE_CAP
         if config.diagnostic:
             self.arm_limit = min(self.arm_limit, ENGINEERING_SAMPLE_CAP)
@@ -30,7 +42,7 @@ class LearningBudget(BudgetLedger):
     def limits(self, totals, stage):
         key = 'learning:' + self.course(stage)
         return dict(
-            stage=(totals.get(key, 0), STAGE_LIMITS[stage] * self.per_round),
+            stage=(totals.get(key, 0), self.stage_limits[stage]),
             arm=(sum(v for k, v in totals.items() if k.startswith(f'learning:{self.arm}/')), self.arm_limit),
             project=(sum(v for k, v in totals.items() if k.startswith('learning:')), self.project_limit))
 
