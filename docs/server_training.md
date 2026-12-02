@@ -111,3 +111,51 @@ setup恢复会重新连续爬楼，`env.state_dict`不是物理状态快照。ch
 
 学生仍从S2初始化，DAgger D1/D2/D3上限500/1000/1500轮，PPO上限1000轮（前100轮P0），
 rollout48，每50轮保存。学生最终仍每组100例、逐组≥95。学生checkpoint、模型权重和视频不加入Git。
+
+## 2026-12-02 main 评估卡住后的恢复
+
+第200轮学生权重已保存，A集82组执行完成；B集停在第57组第16个控制步，
+持续34小时没有新增采样。控制器原先直接无限等待子进程，是已确认的故障处理缺陷。
+原进程退出后未取得native栈，不能认定某个CUDA操作是唯一根因；同时回补已安装
+mjlab1.2.0缺少的上游CUDA Graph捕获期间GC保护，降低旧GPU图对象析构干扰捕获的风险。
+
+当前恢复入口：
+
+```bash
+conda activate a2
+cd ~/research/unitree_rl_mjlab_a2
+env -u DISPLAY MUJOCO_GL=egl OMP_NUM_THREADS=2 \
+  python -u scripts/run_main_with_watchdog.py \
+  --mode all --device cuda:0 --num-envs 8096 --rollout 48 --seed 42 \
+  --resume-reason "修复评估卡死，保留D1第200轮和已完成B组证据"
+```
+
+此入口原样转发原main参数，并将子评估进程纳入父进程看门狗。每30秒报告环境初始化、
+组ID、控制步、已完成步数和停滞时长；每个实际init/step开始与结束更新心跳。
+首次仿真步之前允许900秒初始化停滞；开始步进后固定使用300秒无进展阈值，后续换组不回退。超时记录`worker_stalled`，请求Python堆栈后发送SIGTERM，
+最多再等15秒后SIGKILL，只清理该启动器独立创建的子进程会话，不自动重试。
+学习worker保留GC保护但不套用评估步骤超时，避免把耗时PPO更新当作评估卡死。
+Ctrl+C同样清理自己的子进程。GPU1多技能任务不属于该会话。
+
+启动器、每个子进程的源码/依赖SHA和包版本、原实验代码指纹、参数及运行凭据记录在
+`logs/main_runtime_guard/`，并有独立heartbeat与stalled诊断。未知mjlab源码明确拒绝保护，
+不自动升级依赖。原`src`、旧训练入口和评分器均不改，原实验身份、checkpoint与setup
+证书保持可恢复；新运行时组件由独立SHA记录。直接运行旧入口不会启用这些保护。
+
+本次B集前56组保存的1120条终止轨迹已用原评分器重新计算；全部成功，重构物理样本
+2083640，与原进度精确一致。`scripts/recover_main_evaluation.py` 默认只读，显式`--apply`
+才在持有控制器/GPU锁时新增严格绑定模型、场景、评分、物理和setup身份的缓存。
+恢复凭据保存原始trace哈希及原snapshot；资源报告明确不完整、observe_only、未知GPU
+峰值为null，未伪造资源通过。原轨迹、权重和账本不改，新增恢复采样/退款均为0。
+这是本次56组专项恢复工具，恢复完成后不用再次运行；不适用于任意后续中断。
+
+重新启动会复用第200轮、A集结果和B集56组恢复缓存，新物理采样从第57组开始。
+上次未确认的20个预留样本按原规则保守计费，不退款、不改成已执行。教师不重评。
+正式训练仍由用户手动启动；修复诊断不代表整套B集通过或长期无故障保证。
+
+本机修复验证：36项CPU回归通过，包含真实停滞子进程、忽略TERM的后代、
+Ctrl+C清理与恢复证据篡改拒绝；独立审核通过。新入口`--mode check`通过且executed=false。
+GPU0使用原第200轮模型与第57组相同20案例，完成1931控制步、20/20通过；
+耗时223.99秒、追加38620物理样本到原共享评价账本，历史uncertain20保留。
+该单组验证写在`logs/main_runtime_guard/step57_recovery_probe/`，明确diagnostic_only，
+不会冒充完整B集验收或自动重启训练。正式恢复仍从第57组采样。
