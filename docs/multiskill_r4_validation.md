@@ -67,3 +67,58 @@ invalid_count=0；程序完成该组与策略技能达标是两件事。完整12
 `/tmp/a2_cuda_capture_recovery_validation.log`；原第250轮checkpoint SHA为
 `18473fde2e8a79b1200c364658028fc55ce7b212e2f15d523a1bea2b526470f8`。
 复现入口与恢复命令见 [使用说明](multiskill_r4_run.md)。
+
+## 2026-12-02 评分、内存与恢复修复验收
+
+修复五项已确认问题：原地转向漂移跨指令段累计；DOWN/CHAIN返程未核验下发及请求指令；
+质量不达标被二次评估误记为物理失败/未完成；rollout重复保存未使用的地图；
+仅恢复待完成评估也先创建完整训练环境。质量失败的终止惩罚保留，记录新增
+`physical_failure`、`task_completed`、`timeout` 以明确实际原因。
+
+全部 `tests/test_multiskill*.py` 和 `tests/test_safe_cuda_capture.py`：
+**198 passed，126.48秒**，只有已有的torch.jit弃用警告。
+27种分支/alpha/学习阶段组合对比精简观测前后动作、log-prob、value、BC标签、
+advantage、梯度及Adam更新后的参数，逐项精确一致。控制器回归覆盖只恢复评估、
+1环境推理计时、课程晋级、RNG/采样器保留、初始化OOM时的持久化恢复点。
+独立交叉审核通过，原先零漂移轨迹被误计1.393547米的反例现在计为0米；
+篡改下楼指令的反例被明确拒绝。
+
+真实GPU1、4096环境、48步、heuristic alpha=1：
+
+| 验收项 | 结果 |
+|---|---|
+| 旧301检查点迁移到新代码目录 | 模型、Adam、learner/RNG、采样器、课程、账本逐项相同 |
+| 第302轮PPO | 完成196608物理样本及20次联合更新，正常保存/退出 |
+| 独立进程恢复第303轮 | 再完成196608物理样本及20次联合更新，正常保存/退出 |
+| 本进程显存峰值 | 两次均为6412MiB（约6.26GiB），逐PID外部采样；无CUDA/OOM错误 |
+| 进程RSS峰值 | 修复前单轮13932470272字节；修复后两轮最大7677669376字节（约7.15GiB） |
+| 费用 | 两轮学习charged=executed=393216；历史费用保留，学习账本pending/uncertain均0 |
+
+精简的是CPU rollout观测存储：当前配置下从10582228992减为4353687552字节，
+准确减少6228541440字节（5.80078GiB）。RSS对比来自相邻轮次的真实运行，
+不是同一轨迹配对性能基准；显存仍包含Warp图、物理场景和PyTorch，不能用仅PyTorch
+allocated推断全进程显存。首次图执行前后的原版探针显示本进程增加2068MiB；
+历史OOM当时缺少逐PID记录，无法追溯判定其他任务贡献。本次验收未复现该OOM，
+也不把取消90%上限当作消除真实显存不足。
+
+新目录：`logs/a2_multiskill/r4_N4096_heuristic_bugfix_resume301`。
+源301检查点SHA256为 `f019586c83adbaa6f42ba64ec9ad2413f07ff30a6ab8e002da6710e004bdcf0a`，
+原件保持不变。逐轮持久化记录在该目录的 `arms/heuristic/metrics.jsonl`；
+外部显存采样为 `/tmp/a2_bugfix_gpu302.memory.json` 和 `/tmp/a2_bugfix_gpu303.memory.json`。
+当前已保存第303轮；使用运行说明的命令会从第304轮继续，首次开发集评估在第400轮。
+
+第303轮另做3例真实小环境评估（batch=1，3485物理样本，约241秒）：
+
+| 案例 | 技能结果 | 新失败分类 |
+|---|---|---|
+| 平地倒走，-0.15m/s | 跟踪与方向位移不达标 | 完成1000步，task_completed=true，physical_failure=false，timeout=false，无虚假terminal_failure/incomplete_task |
+| 平地站立 | 通过 | 完成1000步，无失败 |
+| 两级下楼 | 未达底部，1485步超时 | task_completed=false，physical_failure=false，timeout=true；请求/下发指令校验正常 |
+
+3例均valid，软件断言通过；逐PID显存峰值576MiB，无CUDA错误。凭据位于
+`bugfix_acceptance/gpu_evaluation_checks.json`，其中明确 `complete_suite=false`。
+评价历史uncertain20原样保留，本次没有新增uncertain；累计charged18066607、executed18066587。
+第303轮检查点SHA256为 `1b244956cf281d91019599850967182aee504f08d82f2286b30e1517391ac2d3`。
+该验收覆盖修复的程序行为，不代表全套技能已通过。没有执行完整120组开发集、
+最终技能验收或长时间训练；未重跑与本次无关的历史v10整套测试。
+全部验收进程已正常退出，未自动启动长训练，运行产物和权重不提交Git。

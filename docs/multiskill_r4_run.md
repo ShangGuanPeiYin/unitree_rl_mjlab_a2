@@ -53,13 +53,14 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
 丢弃尚未完成的 FPM 未来标签和 shadow 样本，重新采集；不会退款或假装精确恢复物理轨迹。
 代码、依赖、源权重、GPU UUID、配置被绑定到运行目录；变更后不能混入旧实验。
 
-## 从第 300 轮改用 4096 环境续训
+## 修复后继续 4096 环境训练
 
 2026-12-02 起，GPU 整卡显存使用率只记录到遥测，超过 90% 时继续执行。
 主机可用内存下限仍为 8 GiB，遥测读取异常会报告失败。
 
-以下命令在独立目录继续 heuristic 第 300 轮的模型、优化器、感知状态和课程计数，
-从第 301 轮开始采样。恢复时使用 4096 个新 episode，并保留采样器游标和随机状态。
+以下命令在独立目录接续 heuristic 已保存的第 301 轮模型、优化器、感知状态和课程计数。
+首次运行从第 302 轮开始采样；目标目录已有检查点时继续其最新轮次。
+恢复时使用 4096 个新 episode，并保留采样器游标和随机状态。
 首次开发评估在第 400 轮进行。这个入口按指定检查点进行单分支续训。
 
 ```bash
@@ -67,14 +68,18 @@ conda activate a2
 cd ~/research/unitree_rl_mjlab_a2_multiskill
 env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
   --mode train --skip-teacher-evaluation \
-  --device cuda:1 --num-envs 4096 --rollout 48 --seed 42 \
-  --continue-from logs/a2_multiskill/r4_N8096_trusted/arms/heuristic/round_000300_000.pt \
-  --output logs/a2_multiskill/r4_N4096_heuristic_resume300
+  --device cuda:1 --num-envs 4096 --rollout 48 --seed 42 --threads 2 \
+  --continue-from logs/a2_multiskill/r4_N4096_heuristic_resume300/arms/heuristic/round_000301_001.pt \
+  --output logs/a2_multiskill/r4_N4096_heuristic_bugfix_resume301
 ```
 
 重复执行会恢复新目录的最新检查点。`continuation.json` 记录来源 SHA256、原始配置、
 课程和账本快照。此前学习与评估费用带入新账本，剩余轮数按每轮 196608 样本计算。
 旧检查点的源码身份在迁移记录中保留，迁移后的检查点使用当前代码身份。
+
+当前评分逐段统计原地转向漂移，并核验下楼及连续任务返程的指令。
+评估记录同时提供 `task_completed`、`physical_failure`、`timeout` 和质量失败原因。
+仅恢复待完成评估时，控制器从检查点读取采样器状态；需要继续物理训练时才创建完整训练环境。
 
 ## 进度与结果
 

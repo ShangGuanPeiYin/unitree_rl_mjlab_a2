@@ -9,8 +9,10 @@ import pytest
 import torch
 
 from src.tasks.velocity.multiskill import geometry as geo
+from src.tasks.velocity.multiskill import cases
 from src.tasks.velocity.multiskill.contacts import reduce_contacts
-from src.tasks.velocity.multiskill.env import _generator, terrain_catalog
+from src.tasks.velocity.multiskill.env import MultiskillEnv, _generator, terrain_catalog
+from src.tasks.velocity.multiskill.evaluation import EpisodeMetrics, run_evaluation
 from src.tasks.velocity.multiskill.rewards import compute_reward, progress_reward, original_reward
 from src.tasks.velocity.multiskill.tasks import TaskState
 
@@ -161,6 +163,60 @@ def test_stop_exact_ramp_hold_restart_action_time_commands():
         out = state.advance(task_row())
         assert out['done'] == (k == 249)
     assert state.step == 1850 and out['success']
+
+
+def test_quality_failure_preserves_task_completion_and_reward_penalty(tmp_path):
+    from test_multiskill_evaluation import frame
+
+    group = next(g for g in cases.groups('dev','A',0) if g['task']=='FLAT' and g['command']==[-.15,0.,0.])
+    manifest = [cases.case_from_group(group, i) for i in range(3)]
+    records = {}
+
+    class StationaryEnv:
+        def __init__(self, *, cases, **kwargs):
+            self.cases = cases
+            self.states = [TaskState(c) for c in cases]
+            self.metrics = [EpisodeMetrics(c) for c in cases]
+            self.episode_ids = [0] * len(cases)
+            self.states[2].max_steps = 10
+
+        def observe(self):
+            return {'proprio': torch.zeros(3, 45)}
+
+        def step(self, actions):
+            rows = []
+            for i, (case, state) in enumerate(zip(self.cases, self.states)):
+                row = frame('WALK', case['command'], position=(case['spawn_x'],0.,.4),
+                            v_world=[0.,0.,0.], failure=i==1 and state.step==9)
+                if state.done:
+                    row.update(physical_failure=False,task_completed=False,support_band_index=-1)
+                else:
+                    out, record = MultiskillEnv._advance_task(self, i, row)
+                    row.update(failure=out['failure'])
+                    if record is not None:
+                        records[i] = record
+                        assert out['failure'] and not out['success']
+                        inputs = reward_input()
+                        inputs['failure'].fill_(out['failure'])
+                        assert (compute_reward(inputs)[1]['weighted']['failure'] == -10.).all()
+                rows.append(row)
+            packed = {key:[row[key] for row in rows] for key in rows[0]}
+            return self.observe(), torch.zeros(3), torch.tensor([s.done for s in self.states]), {'frame':packed}
+
+        def close(self):
+            pass
+
+    report = run_evaluation(None,tmp_path/'eval',suite='dev',stage='A',level=0,device='cpu',
+        code_sha256='f'*64,manifest=manifest,policy=lambda obs:torch.zeros(3,12),
+        policy_identity='stationary',env_factory=StationaryEnv)
+    assert report['successes'] == 0 and report['denominator'] == 3
+    assert records[0]['task_completed'] and not records[0]['physical_failure'] and not records[0]['timeout']
+    assert records[0]['reasons'] == ['missing_directional_motion:WALK','motion_tracking:WALK']
+    assert records[1]['physical_failure'] and not records[1]['task_completed']
+    assert records[2]['timeout'] and not records[2]['physical_failure'] and not records[2]['task_completed']
+    reasons = report['summaries'][group['group_id']]['reasons']
+    assert reasons['terminal_failure'] == reasons['incomplete_task'] == 2
+    assert reasons['timeout'] == reasons['motion_tracking:WALK'] == 1
 
 
 @pytest.mark.parametrize('n,expected', [(2,((2,),(1,))), (4,((3,4),(2,),(1,))),

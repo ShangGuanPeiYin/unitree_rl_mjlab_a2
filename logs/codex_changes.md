@@ -5572,3 +5572,15 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 真实CPU恢复验证使用heuristic/round_000300_000.pt，4096个环境ID、300轮、4937策略更新、5837价值更新正确，模型、Adam和学习器RNG指纹与原件一致。继承学习费用233164800；heuristic当前A费用116582400，A上限155904000，允许剩余200轮4096采样。全部实测迁移在临时目录完成。
 - 验证通过162项multiskill及安全CUDA捕获入口回归测试，102.06秒，仅有已有torch.jit弃用警告。覆盖90%超限继续、低主机内存/遥测失败、CLI从300到301再恢复302、原目录归档、模型与Adam承接、账本幂等/损坏/中断恢复、手动终验绑定。一次中间测试错误地同时制造账本损坏与源SHA损坏后期待后者优先，拆开校验入口后全套通过。
 - 新入口--mode check --num-envs4096 --skip-teacher-evaluation通过，executed_training=false、executed_physical_samples=0；git diff --check通过。未执行4096实机物理训练，长任务由用户按提供命令启动。临时验证日志位于/tmp/a2_4096_check.json和/tmp/a2_4096_tests_final.log，权重、账本和运行产物不入Git。
+
+## 2026-12-02 修复多技能评分、rollout冗余与评估恢复，并完成软件验收
+- 用户授权：详细分析后明确要求“修复bug,并验收审核”。范围为当前多技能分支；原权重/原训练目录保留，使用独立新目录承接已保存的heuristic第301轮。
+- 文件：multiskill/{env,evaluation,learning,model,state,train}.py，四份对应回归测试，R4运行/验收文档及本日志。
+- 评分修复：连续原地转向区间分别建立漂移锚点，保留各区间最大漂移；DOWN及CHAIN RETURN同时核验实际命令和请求命令。真实训练采样器seed10的完美轨迹此前被误计1.393547米，修复后0米。环境完成状态与质量评分分开，新增physical_failure/task_completed/timeout并保留旧failure及质量失败惩罚；物理终点事件不再被质量失败遮蔽，奖励仍按原规则抑制失败终点奖励。
+- 学习内存：按实际actor/critic/BC/校准消费者挑选观测字段，保留critic全图及alpha迁移需要的旧编码输入；不保存和搬运无消费者的重复地图，校准阶段不生成无用教师观测。4096×48、heuristic alpha1观测CPU存储从10582228992降至4353687552字节，节省5.80078GiB；不是显存减少5.8GiB。模型架构与state_dict不变。
+- 恢复：先恢复模型、优化器、RNG与采样器快照并持久化导入检查点，仅真正采样下一轮时创建完整训练环境；待完成评估恢复不先创建4096/8096环境，评估后可直接保存快照。pilot推理计时只创建1环境。CPU测试验证待评估恢复、阶段晋级、RNG隔离以及大环境构造OOM后有本地恢复点。
+- CPU验证：全部tests/test_multiskill*.py及tests/test_safe_cuda_capture.py共198 passed，126.48秒，仅已有torch.jit警告。27种分支×alpha×学习阶段的动作、log-prob、value、标签、advantage、梯度及Adam更新后参数逐项精确一致；独立交叉代码审核与恢复全树比对通过，无阻断项。git diff --check通过。
+- 真机训练：GPU1上正式4096/48控制器从旧301导入新目录r4_N4096_heuristic_bugfix_resume301，完成302后退出，再启动恢复至303。两轮各196608样本/20次联合PPO更新，无CUDA/OOM错误，合计charged=executed393216、uncertain0。模型/Adam/learner及全局RNG/采样器/课程/历史费用在导入前后逐项相同。源SHA f019586c…不变；新303 SHA 1b244956cf281d91019599850967182aee504f08d82f2286b30e1517391ac2d3，代码指纹9df56ca887503dc21e571a246dce46fbb7e81d7d43ac621a156e825273b5ff41。
+- 内存实测：两次训练本进程显存峰值均6412MiB，RSS最大7677669376字节；修复前相邻301轮RSS13932470272字节。原版首次forward探针显存增加2068MiB，包含PyTorch账外的Warp/CUDA Graph；历史OOM缺少当时逐PID数据，不能归因于单一进程。本次未复现真实OOM，未关闭CUDA Graph，也未恢复90%门槛。
+- 真机评估：303检查点做倒走/站立/两级下楼各1例，3485物理样本、约241秒、逐PID显存峰值576MiB；3例均valid，软件断言通过。站立成功；倒走仍跟踪不足，但正确记录完成且无物理失败；下楼仍超时、指令校验正常。complete_suite=false，未宣称技能达标。评价累计charged18066607、executed18066587，历史uncertain20保留，本次无新增。
+- 证据：新目录arms/heuristic/metrics.jsonl、bugfix_acceptance/gpu_evaluation_checks.json，/tmp/a2_bugfix_gpu{302,303}.memory.json、/tmp/a2_multiskill_bugfix_tests.log。已更新用户继续命令，当前从304轮继续、400轮开发评估。所有验收进程已退出；未自动启动长训练，未执行完整开发/终验或无关历史v10测试，权重与运行产物不上传。

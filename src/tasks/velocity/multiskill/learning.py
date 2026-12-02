@@ -24,10 +24,14 @@ def _finite(value, label):
         raise FloatingPointError('nonfinite '+label)
 
 
-def _obs_at(observations, indices, device):
+def _obs_at(observations, indices, device, keys=None):
     """Copy only one microbatch, never an entire logical observation batch."""
-    return {key: value.index_select(0, indices.to(value.device)).to(device)
-            for key, value in observations.items()}
+    selected = observations.keys() if keys is None else keys
+    batch = {}
+    for key in selected:
+        value = observations[key]
+        batch[key] = value.index_select(0, indices.to(value.device)).to(device)
+    return batch
 
 
 def generalized_advantages(rewards, values, done, last_value, *, truncated=None,
@@ -64,13 +68,13 @@ def generalized_advantages(rewards, values, done, last_value, *, truncated=None,
 
 
 @torch.no_grad()
-def _evaluate_in_batches(model, obs, microbatch, ids=None):
+def _evaluate_in_batches(model, obs, microbatch, ids=None, *, keys=None):
     device = next(model.parameters()).device
     n = len(obs['proprio'])
     ids = torch.arange(n) if ids is None else ids.cpu()
     values = torch.zeros(n)
     for part in ids.split(microbatch):
-        values[part] = model.evaluate(_obs_at(obs, part, device)).flatten().cpu()
+        values[part] = model.evaluate(_obs_at(obs, part, device, keys)).flatten().cpu()
     _finite(values, 'bootstrap value')
     return values
 
@@ -109,6 +113,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     ids = torch.arange(n)
     total = n*horizon
     calibration = phase == 'CALIBRATE'
+    get_keys = getattr(model, 'learning_observation_keys', None)
+    keys = get_keys() if get_keys is not None else {}
     rollout = dict(phase=phase, round=number, physical_samples=total, horizon=horizon, num_envs=n)
     if hasattr(model,'checkpoint_metadata'):
         rollout['perception']=model.checkpoint_metadata()
@@ -131,7 +137,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     for control in range(horizon):
         obs = env.observe()
         recorded=fpm_collector.capture_before_step(env) if fpm_collector is not None else None
-        teacher_obs=env.teacher_observe() if teachers is not None and hasattr(env,'teacher_observe') else obs
+        teacher_obs = (env.teacher_observe() if not calibration and teachers is not None and
+                       hasattr(env, 'teacher_observe') else obs)
         start = control*n
         cases = _current_cases(env)
         roles = [str(c.get('task', 'unknown')) for c in cases]
@@ -148,13 +155,14 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
             rollout['calibration_raw'][start:start+n].copy_(raw)
         else:
             # Copy before step/reset can mutate views returned by observe().
-            for key, value in obs.items():
+            for key in keys.get('replay', obs):
+                value = obs[key]
                 if control == 0:
                     rollout['obs'][key] = torch.empty((total, *value.shape[1:]), dtype=value.dtype)
                 rollout['obs'][key][start:start+n].copy_(value)
         action = torch.empty(n, 12, device=device)
         for part in ids.split(microbatch):
-            batch = _obs_at(obs, part, device)
+            batch = _obs_at(obs, part, device, keys.get('collection'))
             distribution = model.action_distribution(batch)
             if calibration and hasattr(model,'calibrate_features'):
                 model.calibrate_features(batch)
@@ -201,7 +209,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
                 terminal = info.get('terminal_observation')
                 if terminal is None:
                     raise ValueError('truncated episode is missing pre-reset terminal observation')
-                terminal_values[control] = _evaluate_in_batches(model, terminal, microbatch, cut.nonzero().flatten())
+                terminal_values[control] = _evaluate_in_batches(
+                    model, terminal, microbatch, cut.nonzero().flatten(), keys=keys.get('critic'))
         for episode in info.get('episodes', ()):
             completed += 1
             success = bool(episode.get('success', False))
@@ -212,7 +221,7 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
             row['successful'] += int(success)
     rollout.update(task_ids=role_ids, task_names=tuple(role_names))
     if not calibration:
-        last_value = _evaluate_in_batches(model, env.observe(), microbatch)
+        last_value = _evaluate_in_batches(model, env.observe(), microbatch, keys=keys.get('critic'))
         advantages, returns = generalized_advantages(
             rewards, values, dones, last_value, truncated=truncations, terminal_values=terminal_values,
             gamma=PPO_SETTINGS['gamma'], lam=PPO_SETTINGS['gae_lambda'])
@@ -228,7 +237,7 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     saturation = {}
     if hasattr(model, 'normalizer_saturation'):
         sample = torch.linspace(0, n-1, min(n, microbatch)).long().unique()
-        saturation = model.normalizer_saturation(_obs_at(env.observe(), sample, device))
+        saturation = model.normalizer_saturation(_obs_at(env.observe(), sample, device, keys.get('saturation')))
     stats = dict(physical_samples=total, on_policy_samples=total, phase=phase,
                  completed_episodes=completed, successful_episodes=successful, per_task=per_task,
                  bc_counts=bc_counts, empty_bc_domains=[name for name in ('S1', 'ETH') if not bc_counts[name]],
@@ -313,6 +322,11 @@ class MultiskillLearner:
         adv = rollout['advantages']
         adv_mean, adv_std = adv.mean(), adv.std(unbiased=False)
         joint = phase == 'PPO'
+        get_keys = getattr(self.model, 'learning_observation_keys', None)
+        keys = get_keys() if get_keys is not None else {}
+        missing = set(keys.get('replay', ())).difference(rollout['obs'])
+        if missing:
+            raise ValueError(f'rollout missing required {phase} observations: {sorted(missing)}')
         totals = dict(policy=0., value=0., entropy=0., s1_bc=0., eth_bc=0., kl=0., grad_norm=0.,
                       feature=0.,shadow=0.)
         updates = 0
@@ -326,7 +340,7 @@ class MultiskillLearner:
                 count = len(ids)
                 batch = {key: 0. for key in totals if key != 'grad_norm'}
                 for part in ids.split(self.microbatch):
-                    obs = _obs_at(rollout['obs'], part, device)
+                    obs = _obs_at(rollout['obs'], part, device, keys.get('replay'))
                     prediction = self.model.evaluate(obs).flatten()
                     target = rollout['returns'][part].to(device)
                     old_value = rollout['values'][part].to(device)
@@ -357,7 +371,7 @@ class MultiskillLearner:
                     self.optimizer.zero_grad(set_to_none=True)
                     stop_kl = batch['kl']
                     break
-                if joint or hasattr(self.model,'shadow_action'):
+                if joint or (hasattr(self.model,'shadow_action') and self.model.alpha < 1.):
                     # Query labels were frozen during collection. Each qualified
                     # domain has its own denominator and can never bypass KL stop.
                     for domain, key, coefficient in ((1, 's1_bc', PPO_SETTINGS['s1_bc_coefficient']),
@@ -368,7 +382,7 @@ class MultiskillLearner:
                         for part in selected.split(self.microbatch):
                             if not len(part):
                                 continue
-                            obs=_obs_at(rollout['obs'],part,device)
+                            obs=_obs_at(rollout['obs'],part,device,keys.get('imitation'))
                             target = rollout['bc_targets'][part].to(device)
                             if joint:
                                 prediction=self.model(obs)

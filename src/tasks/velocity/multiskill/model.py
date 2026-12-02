@@ -198,6 +198,31 @@ class MultiskillActorCritic(V10ActorCritic):
         return dict(self.checkpoint_metadata(),fpm=self.fpm if int(self.perception_version)>0 else None,
                     training_round=self.training_round)
 
+    def learning_observation_keys(self):
+        """Inputs used by each training consumer while this rollout's policy is fixed."""
+        common = ('proprio', 'history', 'route_error')
+        critic = common + ('privileged', 'full_heightmap')
+        legacy = ('heightmap',)
+        new = (('published_heightmap',) if self.perception_arm == 'full' else
+               ('future_xy', 'future_patches', 'support_xy', 'support_patches', 'event_score'))
+        alpha = self.alpha
+        calibrating = self.learning_phase == 'CALIBRATE'
+        source = legacy if alpha < 1. else ()
+
+        # During calibration only the sampled policy and S1 feature moments are evaluated.
+        collection = (common + legacy) if calibrating else (critic + source)
+        if alpha > 0.:
+            collection += new
+
+        # Before full migration, feature fitting and shadow imitation also read
+        # the new encoder inputs even when the executed actor still uses alpha=0.
+        replay = critic
+        if self.learning_phase == 'PPO' or alpha < 1.:
+            replay += source + new
+        imitation = common + (source if self.learning_phase == 'PPO' else ()) + new
+        return dict(collection=collection, replay=() if calibrating else replay, critic=critic,
+                    imitation=imitation, saturation=common + ('privileged', 'heightmap'))
+
     @torch.no_grad()
     def publish_perception(self, *, predictor=None, alpha=None):
         if predictor is not None:

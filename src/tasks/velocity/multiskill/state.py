@@ -107,14 +107,17 @@ def point_checkpoint(link, target):
 
 
 def save_checkpoint(output, *, model, learner, env, curriculum, identity, ledger,
-                    qualification=None, note='round'):
+                    qualification=None, note='round', env_state=None):
     output = Path(output)
     completed = curriculum.completed_rounds
     existing = sorted(output.glob(f'round_{completed:06d}_*.pt'))
     serial = int(existing[-1].stem.rsplit('_', 1)[1]) + 1 if existing else 0
     destination = output / f'round_{completed:06d}_{serial:03d}.pt'
+    environment = env.state_dict() if env is not None else env_state
+    if environment is None:
+        raise ValueError('checkpoint requires a live environment or its saved sampler state')
     state = dict(**identity, model=model.state_dict(), learner=learner.state_dict(),
-        env=env.state_dict(), curriculum=curriculum.state_dict(), completed_rounds=completed,
+        env=environment, curriculum=curriculum.state_dict(), completed_rounds=completed,
         rng=rng_state(identity.get('config', {}).get('device')), accounting=ledger.report(), qualification=qualification,
         note=note, resume_mode='new_physical_episodes_preserve_sampler_and_cost')
     if hasattr(model, 'checkpoint_metadata'):

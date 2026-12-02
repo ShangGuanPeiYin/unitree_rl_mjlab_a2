@@ -94,6 +94,8 @@ class EpisodeMetrics:
         self.bottom_streak = 0
         self.last_top = False
         self.physical_failure = False
+        self.timeout = False
+        self.task_completed = None
         self.finished = None
 
     def _enter(self,phase):
@@ -120,7 +122,7 @@ class EpisodeMetrics:
                 nonzero=s['requested']>1e-6
                 if np.any(s['actual'][nonzero]+1e-8 < .8*s['requested'][nonzero]):
                     self.reasons.add(f'missing_directional_motion:{phase}')
-                if s['turn_origin'] is not None and s['turn_drift']>.2+1e-9:
+                if s['turn_drift']>.2+1e-9:
                     self.reasons.add(f'turn_drift:{phase}')
         if phase in ('HOLD','STAND'):
             if s['count']!=1000:self.reasons.add('hold_duration')
@@ -178,8 +180,14 @@ class EpisodeMetrics:
         zero=bool(np.max(np.abs(c))<=1e-7 and np.max(np.abs(request))<=1e-7)
         stable=bool(zero and speed<=.05+1e-9 and angular<=.25+1e-9 and pose_ok
                     and support.all() and tangent.mean()<=.05+1e-9)
-        if bool(row.get('failure',False)) or bool(row.get('timeout',False)):
-            self.physical_failure=True;self.reasons.add('terminal_failure')
+        self.physical_failure |= bool(row.get('physical_failure',row.get('failure',False)))
+        self.timeout |= bool(row.get('timeout',False))
+        if 'task_completed' in row:
+            self.task_completed=bool(row['task_completed'])
+        if self.physical_failure or self.timeout:
+            self.reasons.add('terminal_failure')
+        if self.timeout:
+            self.reasons.add('timeout')
         for key in ('contact_overflow','nonfinite','engineering_invalid'):
             if bool(row.get(key,False)):self.invalid.add(key)
         top=bool(row.get('top_event',False));self.top_seen |= top;self.last_top=top
@@ -201,8 +209,10 @@ class EpisodeMetrics:
                 s['actual'][:2]+=np.sign(c[:2])*db
                 s['actual'][2]+=np.sign(c[2])*yaw_rate*DT
                 if np.linalg.norm(c[:2])<=1e-7 and abs(c[2])>1e-7:
-                    if s['turn_origin'] is None:s['turn_origin']=p[:2].copy()
+                    if s['turn_origin'] is None:s['turn_origin']=self.previous_position[:2].copy()
                     s['turn_drift']=max(s['turn_drift'],float(np.linalg.norm(p[:2]-s['turn_origin'])))
+                else:
+                    s['turn_origin']=None
             if self.case['task'] in ('FLAT','ROUGH') and not self.case.get('resample_commands',False):
                 s['command_match'] &= bool(np.allclose(c,self.case['command'],rtol=0,atol=1e-6))
             if self.case['task']=='STOP':
@@ -225,6 +235,10 @@ class EpisodeMetrics:
                 s['hold_scored']+=1;s['mean_speed_sum']+=speed
                 s['tangent_sum']+=float(tangent[support].mean()) if support.any() else float(tangent.mean())
                 s['four_support']+=bool(support.all())
+        if phase=='DOWN' or (self.case['task']=='CHAIN' and phase=='RETURN'):
+            expected=(self.case['down_speed'],0.,0.) if self.case['task']=='CHAIN' else self.case['command']
+            s['command_match'] &= bool(np.allclose(c,expected,rtol=0,atol=1e-6)
+                                      and np.allclose(request,expected,rtol=0,atol=1e-6))
         if phase=='DOWN':
             if s['down_start'] is None:s['down_start']=float(p[0])
             if s['down_start']-p[0]>=.6-1e-8:s['direction_verified']=True
@@ -258,6 +272,11 @@ class EpisodeMetrics:
     def finish(self,*,completed):
         if self.finished is not None:return copy.deepcopy(self.finished)
         self._close_segment()
+        # New frames carry the task clock's verdict before quality grading.
+        # Older trace producers provide only the caller's completion flag.
+        if self.task_completed is not None:
+            completed=self.task_completed
+        completed=bool(completed and not self.physical_failure and not self.timeout)
         if not self.count or not completed:self.reasons.add('incomplete_task')
         phases=[s['phase'] for s in self.segments]
         task=self.case['task'];mode=self.case.get('stop_mode','none')
@@ -278,6 +297,7 @@ class EpisodeMetrics:
             self.reasons.add('missing_chain_return')
         self.finished=dict(case_sha256=self.case['case_sha256'],group_id=self.case['group_id'],
             task=task,passed=bool(completed and not self.reasons and not self.invalid),
+            task_completed=completed,physical_failure=self.physical_failure,timeout=self.timeout,
             valid=not self.invalid,reasons=sorted(self.reasons),invalid_reasons=sorted(self.invalid),
             stratum_id=self.case.get('stratum_id'),steps=self.count,segments=self.segments,
             top_verified=self.top_seen,bottom_verified=self.bottom_seen,
@@ -555,6 +575,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                             if done.all():break
                     for i in np.flatnonzero(~done):
                         metrics[i].reasons.add('timeout')
+                        metrics[i].timeout=True
                         record=metrics[i].finish(completed=False)
                         record['compiled_heightfield_sha256']=geometry_ids.get(record['case_sha256'])
                         finished.append(record)

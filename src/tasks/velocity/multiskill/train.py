@@ -89,8 +89,9 @@ def _restore(saved, model, learner, env):
     if model.checkpoint_metadata() != saved.get('perception'):
         raise ValueError('checkpoint policy/FPM/alpha metadata differs from model state')
     learner.load_state_dict(saved['learner'])
-    env.load_state_dict(saved['env'])
-    env.configure_perception(model.perception_state())
+    if env is not None:
+        env.load_state_dict(saved['env'])
+        env.configure_perception(model.perception_state())
     restore_rng(saved['rng'], saved['config']['device'])
 
 
@@ -232,6 +233,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     status = emit('starting', identity=expected, pilot=pilot, arm_cap=ledger.arm_limit)
     atomic_json(output / 'status.json', status)
     env = model = learner = teachers = frozen_s1 = None
+    pending_env_state = None
     qualification = None
     curriculum = Curriculum(stage=diagnostic_stage, level=diagnostic_level)
     checkpoint, reason = None, 'not_started'
@@ -249,9 +251,10 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     def save(note):
         return save_checkpoint(output, model=model, learner=learner, env=env,
             curriculum=curriculum, identity=expected, ledger=ledger,
-            qualification=qualification, note=note)
+            qualification=qualification, note=note, env_state=pending_env_state)
 
     def make_env(state=None):
+        random_state = rng_state(config.device) if state is not None else None
         result = MultiskillEnv(num_envs=config.num_envs, seed=config.seed, device=config.device,
             curriculum=state.get('curriculum', curriculum.environment_config()) if state else curriculum.environment_config(),
             perception=config.perception)
@@ -260,10 +263,12 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
         result.set_curriculum(**curriculum.environment_config())
         result.configure_perception(model.perception_state())
         result.set_training_round(curriculum.completed_rounds)
+        if random_state is not None:
+            restore_rng(random_state, config.device)
         return result
 
     def evaluate_due():
-        nonlocal env, checkpoint
+        nonlocal env, checkpoint, pending_env_state
         number = curriculum.completed_rounds
         if config.diagnostic or not number:
             return
@@ -280,9 +285,11 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
         if pilot and (directory / 'complete.json').exists():
             return
         bound = _bound_checkpoint(directory, checkpoint, curriculum)
-        old_env, random_state = env.state_dict(), rng_state(config.device)
-        env.close()
-        env = None
+        random_state = rng_state(config.device)
+        if env is not None:
+            pending_env_state = env.state_dict()
+            env.close()
+            env = None
         learner.clear_perception_evidence('evaluation_reset')
         release_host_memory()
         torch.cuda.empty_cache()
@@ -330,7 +337,8 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                         atomic_json(output / 'best.json', record)
             atomic_json(directory / 'selection.json', record)
             emit('development_complete', **record)
-        env = make_env(old_env)
+        pending_env_state = dict(pending_env_state,
+            curriculum=curriculum.environment_config(), training_round=curriculum.completed_rounds)
         restore_rng(random_state, config.device)
         checkpoint = save('after_evaluation')
         atomic_json(directory / 'complete.json', dict(checkpoint=str(bound), suites=suites))
@@ -381,15 +389,18 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                        stop_after if stop_after is not None else config.rounds)
             if stop < curriculum.completed_rounds:
                 raise ValueError('stop-after precedes the latest checkpoint')
-            env = make_env()
             if saved:
-                _restore(saved, model, learner, env)
+                _restore(saved, model, learner, None)
+                pending_env_state = dict(saved['env'])
                 last_audit = dict(learner.supervisor.last_report) if learner.supervisor is not None else {}
                 del saved
                 release_host_memory()
+            else:
+                env = make_env()
             if selection and curriculum.stage == 'A':
                 curriculum = promote_pilot(curriculum, selection, config.perception)
-                env.set_curriculum(**curriculum.environment_config())
+                pending_env_state = dict(pending_env_state,
+                    curriculum=curriculum.environment_config(), training_round=curriculum.completed_rounds)
                 learner.clear_perception_evidence('curriculum')
                 checkpoint = save('pilot_promotion')
             elif checkpoint is None:
@@ -409,6 +420,9 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                 if not ledger.can_reserve(config.num_envs*config.rollout, curriculum.stage):
                     reason = 'physical_budget_exhausted'
                     break
+                if env is None:
+                    env = make_env(pending_env_state)
+                    pending_env_state = None
                 number = curriculum.completed_rounds + 1
                 learner.prepare_round(number)
                 env.set_training_round(number)
@@ -464,7 +478,15 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             evaluate_due()
             checkpoint = save('stopped')
             if pilot and curriculum.completed_rounds == PILOT_ROUNDS:
-                atomic_json(output / 'inference_timing.json', inference_timing(model, env))
+                timing_env = MultiskillEnv(num_envs=1, seed=config.seed, device=config.device,
+                    curriculum=curriculum.environment_config(), perception=config.perception)
+                try:
+                    timing_env.configure_perception(model.perception_state())
+                    timing_env.set_training_round(curriculum.completed_rounds)
+                    atomic_json(output / 'inference_timing.json', inference_timing(model, timing_env))
+                finally:
+                    timing_env.close()
+                    del timing_env
             status = emit('training_stopped', reason=reason, completed_rounds=curriculum.completed_rounds,
                 curriculum=curriculum.state_dict(), checkpoint=str(checkpoint), arm_charged=ledger.charged(),
                 accounting=ledger.report(), resources=monitor.check(), diagnostic_only=config.diagnostic)

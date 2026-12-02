@@ -119,6 +119,29 @@ def test_motion_scoring_is_rotation_invariant_for_curved_body_commands():
     assert a['segments'][0]['actual']==pytest.approx(b['segments'][0]['actual'])
 
 
+@pytest.mark.parametrize('drift_after_warmup', [False, True])
+def test_turn_drift_is_local_to_each_continuous_turn(drift_after_warmup):
+    case = dict(find_case('FLAT'), resample_commands=True)
+    position = np.array([case['spawn_x'], 0., .4])
+    yaw = 0.
+    rows = []
+    for step in range(1000):
+        turning = step < 200 or 400 <= step < 600
+        command = (0., 0., .5) if turning else (.3, 0., 0.)
+        velocity = np.array([math.cos(yaw)*command[0], math.sin(yaw)*command[0], 0.])
+        # Initial warmup drift is excluded. A later scored drift remains
+        # a failure even if the final movement window is a straight walk.
+        if step < 100 or (drift_after_warmup and 400 <= step < 600):
+            velocity[1] += .15
+        position += .02 * velocity
+        rows.append(frame('WALK', command, position, yaw, v_world=velocity))
+        yaw += .02 * command[2]
+    result = grade_case(case, rows)
+    assert result['passed'] == (not drift_after_warmup)
+    assert result['reasons'] == (['turn_drift:WALK'] if drift_after_warmup else [])
+    assert result['segments'][0]['turn_drift'] == pytest.approx(.6 if drift_after_warmup else 0.)
+
+
 def test_small_command_stall_cannot_pass_rmse_only():
     group=next(g for g in cases.groups('final') if g['task']=='FLAT' and g['command']==[-.15,0.,0.])
     case=cases.case_from_group(group,suite='final')
@@ -145,6 +168,20 @@ def test_two_step_descent_and_missing_high_band_counterexample():
     assert grade_case(case,rows)['passed']
     result=grade_case(case,rows[1:])
     assert not result['passed'] and 'missing_bottom_endpoint' in result['reasons']
+    for field in ('command','request'):
+        altered=copy.deepcopy(rows)
+        altered[-1][field]=[0.,0.,0.]
+        assert grade_case(case,altered)['reasons']==['command_timing:DOWN']
+
+
+@pytest.mark.parametrize('phase', ['DOWN','RETURN'])
+def test_chain_reverse_phases_bind_both_commands_to_down_speed(phase):
+    case=find_case('CHAIN','chain')
+    reverse=[case['down_speed'],0.,0.]
+    for command,request,matched in ((reverse,reverse,True),(case['command'],reverse,False),
+                                    (reverse,case['command'],False)):
+        result=grade_case(case,[frame(phase,command,request=request)],completed=False)
+        assert result['segments'][0]['command_match'] == matched
 
 
 def test_final_strata_cannot_hide_two_failures_in_one_stop_mode():

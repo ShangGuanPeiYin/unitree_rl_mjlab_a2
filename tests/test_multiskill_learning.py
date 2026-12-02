@@ -8,10 +8,10 @@ from torch.distributions import Normal
 
 from src.tasks.velocity.multiskill import spec
 from src.tasks.velocity.multiskill.model import (
-    CalibratingCriticNormalizer, create_models, phase_for_round,
+    CalibratingCriticNormalizer, MultiskillActorCritic, create_models, phase_for_round,
 )
 from src.tasks.velocity.multiskill.learning import (
-    MultiskillLearner, collect_rollout, generalized_advantages,
+    PPO_SETTINGS, MultiskillLearner, collect_rollout, generalized_advantages,
 )
 from src.tasks.velocity.rl.ideal_heightmap_actor_critic import FrozenETHNormalizer
 
@@ -388,3 +388,82 @@ def test_calibration_collection_does_not_allocate_map_bank_or_optimizer_updates(
     assert not learner.optimizer.state and stats['teacher_labels_enabled'] is False
     with pytest.raises(ValueError, match='consecutive'):
         learner.prepare_round(51)
+
+
+@pytest.mark.parametrize('arm', ['full', 'heuristic', 'fpm'])
+@pytest.mark.parametrize('alpha', [0., .5, 1.])
+@pytest.mark.parametrize('number', [1, 6, 301], ids=['calibration', 'critic', 'ppo'])
+def test_selected_rollout_fields_match_full_observation_training(arm, alpha, number, monkeypatch):
+    # One genuine microbatched Adam update is sufficient to compare the effects
+    # of the value, feature, policy, shadow and both qualified BC objectives.
+    monkeypatch.setitem(PPO_SETTINGS, 'epochs', 1)
+    monkeypatch.setitem(PPO_SETTINGS, 'minibatches', 1)
+    torch.manual_seed(19)
+    model = MultiskillActorCritic(arm)
+    model.publish_perception(alpha=alpha)
+    model.critic_normalizer.begin_calibration(model.actor.normalizer)
+    if number > 1:
+        model.critic_normalizer.calibrate(torch.randn(16, 80))
+        model.critic_normalizer.freeze_calibration()
+    reference = copy.deepcopy(model)
+    # Exercise the previous all-fields path, also used by opaque custom models.
+    monkeypatch.setattr(reference, 'learning_observation_keys', None)
+    original = AliasingEnv()
+
+    def train_step(policy, env):
+        learner = MultiskillLearner(policy, seed=17, microbatch=3)
+        learner.last_round = number - 1
+        learner.prepare_round(number)
+        torch.manual_seed(120)
+        rollout, stats = collect_rollout(env, policy, DistinctTeacher(), horizon=2, microbatch=3)
+        metrics = learner.update(rollout, number)
+        return rollout, stats, metrics
+
+    actual, stats, metrics = train_step(model, copy.deepcopy(original))
+    expected, before_stats, before_metrics = train_step(reference, original)
+    assert stats == before_stats and metrics == before_metrics
+    assert metrics['updates'] == int(number > 1)
+    for key in ('actions', 'log_prob', 'values', 'returns', 'advantages', 'bc_domains', 'bc_targets',
+                'calibration_raw'):
+        if key in expected:
+            assert torch.equal(actual[key], expected[key]), key
+    if number == 1:
+        assert 'obs' not in actual
+    else:
+        wanted = {'proprio', 'history', 'route_error', 'privileged', 'full_heightmap'}
+        if number == 301 or alpha < 1.:
+            wanted.update({'published_heightmap'} if arm == 'full' else
+                          {'future_xy', 'future_patches', 'support_xy', 'support_patches', 'event_score'})
+        if alpha < 1.:
+            wanted.add('heightmap')
+        assert set(actual['obs']) == wanted
+        assert all(torch.equal(actual['obs'][k], expected['obs'][k]) for k in wanted)
+    for key, value in model.state_dict().items():
+        assert torch.equal(value, reference.state_dict()[key]), key
+    for a, b in zip(model.parameters(), reference.parameters(), strict=True):
+        assert (a.grad is None) == (b.grad is None)
+        if a.grad is not None:
+            assert torch.equal(a.grad, b.grad)
+
+
+def test_local_ppo_skips_unused_map_transfer_and_requires_critic_input():
+    class LocalEnv(AliasingEnv):
+        def observe(self):
+            # Cloning, indexing or storing this sentinel as a tensor would fail.
+            # The teacher and the end-of-rollout saturation metric read the
+            # clean legacy crop, but neither uses the published full map.
+            return dict(self.obs, published_heightmap=object())
+
+        def teacher_observe(self):
+            return {key: self.obs[key] for key in ('proprio', 'history', 'heightmap', 'route_error', 'privileged')}
+
+    model = MultiskillActorCritic('heuristic')
+    model.publish_perception(alpha=1.)
+    learner = MultiskillLearner(model)
+    learner.last_round = 300
+    learner.prepare_round(301)
+    sample, _ = collect_rollout(LocalEnv(), model, DistinctTeacher(), horizon=1, microbatch=3)
+    assert 'heightmap' not in sample['obs'] and 'published_heightmap' not in sample['obs']
+    del sample['obs']['full_heightmap']
+    with pytest.raises(ValueError, match='missing required PPO observations.*full_heightmap'):
+        learner.update(sample, 301)

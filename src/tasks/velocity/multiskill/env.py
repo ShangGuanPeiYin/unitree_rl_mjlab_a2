@@ -563,6 +563,25 @@ class MultiskillEnv:
             geometry._hf_tensor.cache_clear()
             self._closed = True
 
+    def _advance_task(self, i, row):
+        out = self.states[i].advance(row)
+        out['physical_failure'] = bool(row['failure'])
+        out['task_completed'] = out['success']
+        row.update({key: out[key] for key in ('physical_failure', 'task_completed', 'top_event',
+                                              'bottom_event', 'failure', 'timeout', 'support_band_index')})
+        self.metrics[i].update(row)
+        if not out['done']:
+            return out, None
+
+        grade = self.metrics[i].finish(completed=out['task_completed'])
+        if not grade['valid']:
+            raise RuntimeError(f'invalid physical trace env={i} case={grade["case_sha256"]}: {grade["invalid_reasons"]}')
+        out['success'] = grade['passed']
+        out['failure'] = not out['success']
+        record = dict(grade, env_id=i, episode=self.episode_ids[i], success=out['success'],
+                      failure=out['failure'], quality=grade)
+        return out, record
+
     @torch.no_grad()
     def step(self, actions):
         from src.tasks.velocity.v07.events import euler_heading
@@ -697,32 +716,21 @@ class MultiskillEnv:
             padding=padding, platform_width=self.widths.clone())
         rows = frame_rows(frame, self.num_envs)
         episodes, tops, bottoms, stops, dones, failures, timeouts, successes = [], [], [], [], [], [], [], []
-        commands, requests = [], []
+        commands, requests, task_completions = [], [], []
         for i, state in enumerate(self.states):
             if rows[i]['padding']:
                 tops.append(False); bottoms.append(False); stops.append(False); dones.append(False)
-                failures.append(False); timeouts.append(False); successes.append(False)
+                failures.append(False); timeouts.append(False); successes.append(False); task_completions.append(False)
                 commands.append([0., 0., 0.]); requests.append([0., 0., 0.])
                 continue
-            row = rows[i]
-            out = state.advance(row)
-            row.update({k: out[k] for k in ('top_event', 'bottom_event', 'failure', 'timeout', 'support_band_index')})
-            self.metrics[i].update(row)
-            success = False
-            if out['done']:
-                grade = self.metrics[i].finish(completed=out['success'])
-                if not grade['valid']:
-                    raise RuntimeError(f'invalid physical trace env={i} case={self.current_cases[i]["case_sha256"]}: {grade["invalid_reasons"]}')
-                success = bool(out['success'] and grade['passed'])
-                if not success:
-                    out['failure'] = True
-                record = dict(grade, env_id=i, episode=self.episode_ids[i], success=success,
-                              failure=out['failure'], timeout=out['timeout'], quality=grade)
+            out, record = self._advance_task(i, rows[i])
+            if record is not None:
                 episodes.append(record); self.terminal_records[i] = copy.deepcopy(record)
-            tops.append(out['top_event'] and not out['failure'])
-            bottoms.append(out['bottom_event'] and not out['failure'])
+            task_completions.append(out['task_completed'])
+            tops.append(out['top_event'])
+            bottoms.append(out['bottom_event'])
             stops.append(out['stop_event'] and not out['failure'])
-            dones.append(out['done']); failures.append(out['failure']); timeouts.append(out['timeout']); successes.append(success)
+            dones.append(out['done']); failures.append(out['failure']); timeouts.append(out['timeout']); successes.append(out['success'])
             commands.append([0., 0., 0.] if out['done'] and not self.auto_reset else state.command)
             requests.append([0., 0., 0.] if out['done'] and not self.auto_reset else state.request)
         tensor = lambda x: torch.tensor(x, dtype=torch.bool, device=self.device)
@@ -745,7 +753,7 @@ class MultiskillEnv:
             foot_velocity=fv, foot_site_z=feet[..., 2], foot_surface_height=foot_h, foot_surface_valid=foot_valid,
             foot_is_stairs=foot_stairs, airtime_reward=self.airtime.update(self.contact_state['reward_contact'], cruise),
             local_y=local[:, 1], heading_speed=d.root_link_lin_vel_w[:, 0]*yaw.cos()+d.root_link_lin_vel_w[:, 1]*yaw.sin(),
-            cruise=cruise, failure=failure, success=success, top=top, bottom=bottom, stop_event=stop,
+            cruise=cruise, failure=failure, success=success, top=top & ~failure, bottom=bottom & ~failure, stop_event=stop,
             delta_x=local[:, 0]-before_position[:, 0], delta_world=local-before_position,
             up_task=up_task, chain_task=chain_task, route_enabled=route_enabled,
             new_pitch_level=(~torch.tensor([p in ('CLIMB', 'DOWN') for p in phase], device=self.device)).float(),
@@ -755,6 +763,7 @@ class MultiskillEnv:
         reward, terms = compute_reward(reward_frame)
         reward = torch.where(padding, 0., reward)
         frame.update(top_event=top, bottom_event=bottom, failure=failure, timeout=tensor(timeouts),
+                     physical_failure=physical_failure & ~padding, task_completed=tensor(task_completions),
                      support_band_index=torch.tensor([s.band_next-1 for s in self.states], device=self.device))
         self.previous_qdot = d.joint_vel[:, self.joint_ids].clone()
         self._build_observation(True)
