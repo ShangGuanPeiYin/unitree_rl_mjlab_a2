@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from src.tasks.velocity.v10.checkpoint import BudgetLedger
-from .spec import STAGE_LIMITS, PILOT_ROUNDS, PROJECT_SAMPLE_CAP, ENGINEERING_SAMPLE_CAP
+from .spec import STAGE_LIMITS, PILOT_ROUNDS, PROJECT_SAMPLE_CAP, ENGINEERING_SAMPLE_CAP, stage_limits
 
 
 class LearningBudget(BudgetLedger):
@@ -12,12 +12,16 @@ class LearningBudget(BudgetLedger):
         self.config, self.arm, self.pilot = config, config.perception, bool(pilot)
         self.per_round = config.num_envs * config.rollout
         self.arm_limit = min(config.rounds, PILOT_ROUNDS if pilot else config.rounds) * self.per_round
-        self.stage_limits = {stage: rounds * self.per_round for stage, rounds in STAGE_LIMITS.items()}
+        self.stage_limits = {stage: rounds * self.per_round
+                             for stage, rounds in stage_limits(config.training_profile).items()}
         receipt_path = Path(project) / 'continuation.json'
         if receipt_path.exists():
             receipt = json.loads(receipt_path.read_text())
             if receipt.get('kind') == 'r4-checkpoint-continuation':
-                if self.pilot or receipt['arm'] != self.arm or receipt['config']['num_envs'] != config.num_envs:
+                recorded = receipt['config']
+                if (self.pilot or receipt['arm'] != self.arm or recorded['num_envs'] != config.num_envs
+                        or recorded.get('training_profile', 'legacy') != config.training_profile
+                        or recorded['rounds'] != config.rounds):
                     raise ValueError('continuation budget belongs to a different training configuration')
                 offsets = receipt['budget_offsets']
                 self.arm_limit += offsets['arm']

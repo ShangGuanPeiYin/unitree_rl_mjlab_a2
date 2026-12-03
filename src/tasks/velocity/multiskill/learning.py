@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import math
 from typing import Callable
 
 import torch
@@ -17,6 +18,47 @@ PPO_SETTINGS = dict(learning_rate=3e-5, epochs=5, minibatches=4,
                     max_grad_norm=1., max_kl=.02,
                     adam_betas=(.9, .999), adam_eps=1e-8, weight_decay=0.)
 DOMAIN_NAMES = {0: 'none', 1: 'S1', 2: 'ETH'}
+
+
+def upgrade_legacy_checkpoint(saved, model):
+    """Adapt a verified legacy payload for one strict recovery-v1 restore, leaving the source intact."""
+    learner = saved['learner']
+    if model.training_profile != 'recovery-v1' or learner.get('training_profile', 'legacy') != 'legacy':
+        raise ValueError('upgrade requires a legacy learner and a recovery-v1 target model')
+    old_model = saved['model']
+    new_weight = 'critic_task_fusion.weight'
+    target = model.state_dict()
+    if old_model.keys() != target.keys() - {new_weight}:
+        raise ValueError('legacy model parameters or buffers differ from the recovery source architecture')
+    for name, value in old_model.items():
+        if value.shape != target[name].shape or value.dtype != target[name].dtype:
+            raise ValueError('legacy tensor differs from the recovery parameter or buffer: ' + name)
+
+    # Adam saves integer IDs rather than parameter names. Recover the legacy model's
+    # parameter order from its state_dict, ignoring buffers, and map to the new order.
+    new_ids = {name: index for index, (name, _) in enumerate(model.named_parameters())}
+    old_names = [name for name in old_model if name in new_ids]
+    if old_names != [name for name in new_ids if name != new_weight]:
+        raise ValueError('legacy Adam parameter order changed')
+    optimizer = learner['optimizer']
+    groups = optimizer['param_groups']
+    if len(groups) != 1 or groups[0]['params'] != list(range(len(old_names))):
+        raise ValueError('invalid legacy Adam parameter group')
+    migrated_moments = {}
+    for key, moments in optimizer['state'].items():
+        if type(key) is not int or not 0 <= key < len(old_names):
+            raise ValueError('unknown legacy Adam parameter ID')
+        name = old_names[key]
+        if not all(k in moments and moments[k].shape == target[name].shape
+                   for k in ('exp_avg', 'exp_avg_sq')):
+            raise ValueError('invalid legacy Adam moments for ' + name)
+        migrated_moments[new_ids[name]] = moments
+    migrated_optimizer = dict(optimizer, state=migrated_moments,
+                              param_groups=[dict(groups[0], params=list(new_ids.values()))])
+    migrated_model = dict(old_model)
+    migrated_model[new_weight] = torch.zeros_like(target[new_weight], device='cpu')
+    return dict(saved, model=migrated_model, learner=dict(learner, training_profile='recovery-v1',
+                                                         optimizer=migrated_optimizer))
 
 
 def _finite(value, label):
@@ -89,6 +131,48 @@ def _current_cases(env):
     return cases
 
 
+class _RecoveryMeasurements:
+    """Accumulate measurements from the just-executed control step, before episode reset."""
+
+    def __init__(self):
+        self.reward_keys = None
+        self.sums = {}
+
+    def add(self, info, task_ids, task_names):
+        frame = info['frame']
+        command = frame['command']
+        actual = torch.cat((frame['v_body'][:, :2], frame['yaw_rate'][:, None]), dim=1)
+        weighted = info['reward_terms']['weighted']
+        if self.reward_keys is None:
+            self.reward_keys = tuple(sorted(weighted))
+        if weighted.keys() != set(self.reward_keys):
+            raise ValueError('weighted reward terms changed within the recovery rollout')
+        terms = torch.stack([weighted[key] for key in self.reward_keys], dim=1)
+        values = torch.cat((command, actual, (actual - command).square(), terms), dim=1)
+        # Reduce a single small matrix on CPU, without per-role CUDA synchronizations.
+        values = values.cpu().double()
+        sums = values.new_zeros((len(task_names), values.shape[1]))
+        sums.index_add_(0, task_ids, values)
+        for task, row in zip(task_names, sums, strict=True):
+            if task in self.sums:
+                self.sums[task].add_(row)
+            else:
+                self.sums[task] = row.clone()
+
+    def publish(self, per_task):
+        axes = ('vx', 'vy', 'yaw_rate')
+        for task, total in self.sums.items():
+            row = per_task[task]
+            means = total / row['physical_samples']
+            row['mean_command'] = dict(zip(axes, means[:3].tolist(), strict=True))
+            row['mean_actual_velocity'] = dict(zip(axes, means[3:6].tolist(), strict=True))
+            row['velocity_rmse'] = dict(zip(axes, means[6:9].sqrt().tolist(), strict=True))
+            row['mean_reward_terms'] = dict(zip(self.reward_keys, means[9:].tolist(), strict=True))
+            row.setdefault('termination_reasons', {})
+            for key in ('task_completed', 'physical_failure', 'timeout'):
+                row.setdefault(key, 0)
+
+
 @torch.no_grad()
 def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
                     before_step: Callable[[int, int], None] | None = None,
@@ -132,6 +216,7 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     role_ids = torch.empty(total, dtype=torch.long)
     role_names = []
     per_task = {}
+    measurements = _RecoveryMeasurements() if getattr(model, 'training_profile', 'legacy') == 'recovery-v1' else None
     domain_counts = Counter()
     completed = successful = 0
     for control in range(horizon):
@@ -194,6 +279,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
             fpm_collector.record_step(recorded,info,number)
         if on_step is not None:
             on_step(control, n)
+        if measurements is not None:
+            measurements.add(info, role_ids[start:start+n], role_names)
         if reward.shape != (n,) or done.shape != (n,) or done.dtype != torch.bool:
             raise ValueError('environment reward/done shape or dtype mismatch')
         _finite(reward, 'physical reward')
@@ -219,6 +306,14 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
             row = per_task.setdefault(role, dict(physical_samples=0, completed=0, successful=0))
             row['completed'] += 1
             row['successful'] += int(success)
+            if measurements is not None:
+                reasons = row.setdefault('termination_reasons', {})
+                for reason in episode['reasons']:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+                for key in ('task_completed', 'physical_failure', 'timeout'):
+                    row[key] = row.get(key, 0) + int(episode[key])
+    if measurements is not None:
+        measurements.publish(per_task)
     rollout.update(task_ids=role_ids, task_names=tuple(role_names))
     if not calibration:
         last_value = _evaluate_in_batches(model, env.observe(), microbatch, keys=keys.get('critic'))
@@ -253,6 +348,7 @@ class MultiskillLearner:
         if type(microbatch) is not int or microbatch < 1:
             raise ValueError('positive GPU microbatch required')
         self.model = model
+        self.training_profile = getattr(model, 'training_profile', 'legacy')
         self.microbatch = microbatch
         self.optimizer = torch.optim.Adam(model.parameters(), lr=PPO_SETTINGS['learning_rate'],
             betas=PPO_SETTINGS['adam_betas'], eps=PPO_SETTINGS['adam_eps'], weight_decay=0.)
@@ -329,6 +425,12 @@ class MultiskillLearner:
             raise ValueError(f'rollout missing required {phase} observations: {sorted(missing)}')
         totals = dict(policy=0., value=0., entropy=0., s1_bc=0., eth_bc=0., kl=0., grad_norm=0.,
                       feature=0.,shadow=0.)
+        recovery = self.training_profile == 'recovery-v1'
+        if recovery:
+            policy_parameters = [p for name, p in self.model.named_parameters()
+                                 if name == 'std' or name.startswith('actor.')]
+            value_parameters = [p for name, p in self.model.named_parameters() if name.startswith('critic')]
+            totals.update(policy_grad_norm=0., value_grad_norm=0.)
         updates = 0
         stop_kl = None
         sigma = self.source_std.to(device)
@@ -392,7 +494,14 @@ class MultiskillLearner:
                                 prediction=self.model.shadow_action(obs)
                                 shadow=coefficient*((prediction-target).square()/(2*sigma.square())).sum()/(12*len(selected))
                                 _finite(shadow,'shadow migration loss');shadow.backward();batch['shadow']+=float(shadow.detach())
-                grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
+                if recovery:
+                    policy_norm = torch.nn.utils.clip_grad_norm_(policy_parameters, PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
+                    value_norm = torch.nn.utils.clip_grad_norm_(value_parameters, PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
+                    batch['policy_grad_norm'] = float(policy_norm)
+                    batch['value_grad_norm'] = float(value_norm)
+                    grad_norm = math.hypot(batch['policy_grad_norm'], batch['value_grad_norm'])
+                else:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
                 self.optimizer.step()
                 if joint:
                     self.model.constrain_std()
@@ -421,17 +530,21 @@ class MultiskillLearner:
         return metrics
 
     def state_dict(self):
-        return dict(schema='a2-multiskill-learner-r4-v1', settings=dict(PPO_SETTINGS),
+        state = dict(schema='a2-multiskill-learner-r4-v1', settings=dict(PPO_SETTINGS),
                     optimizer=self.optimizer.state_dict(), rng=self.rng.get_state(),
                     last_round=self.last_round, microbatch=self.microbatch,
                     policy_updates=self.policy_updates, value_updates=self.value_updates,
                     source_std=self.source_std.clone(),
                     calibration=self.model.critic_normalizer.calibration_state_dict(),
                     perception_supervisor=self.supervisor.state_dict() if self.supervisor is not None else None)
+        if self.training_profile != 'legacy':
+            state['training_profile'] = self.training_profile
+        return state
 
     def load_state_dict(self, state):
         if (state.get('schema') != 'a2-multiskill-learner-r4-v1' or state.get('settings') != PPO_SETTINGS
-                or state.get('microbatch') != self.microbatch):
+                or state.get('microbatch') != self.microbatch
+                or state.get('training_profile', 'legacy') != self.training_profile):
             raise ValueError('learner identity/settings differ from checkpoint')
         for key in ('last_round', 'policy_updates', 'value_updates'):
             if type(state.get(key)) is not int or state[key] < 0:

@@ -54,6 +54,13 @@ class TaskState:
         self.down_start_x = None
         self.down_start_step = None
         self.max_steps = int(case['max_steps'])
+        self.episode_steps = 1000
+        if (case.get('suite') == 'train' and case.get('training_profile') == 'recovery-v1'
+                and self.task in ('FLAT', 'ROUGH', 'STAND')
+                and 'training_episode_steps' in case):
+            self.episode_steps = case['training_episode_steps']
+            if type(self.episode_steps) is not int or not 1 <= self.episode_steps <= self.max_steps:
+                raise ValueError('training episode length must fit the case step budget')
 
     def _enter(self, phase, x, command=None):
         if phase not in PHASES:
@@ -105,6 +112,7 @@ class TaskState:
         x = float(row['position'][0])
         failure = bool(row.get('failure', False))
         timeout = top = bottom = finished = stop_event = False
+        descent_band_reward = 0.
         old_phase = self.phase
         if self.phase in ('CLIMB',):
             self.top_count = self.top_count+1 if row.get('top_condition', False) else 0
@@ -117,6 +125,8 @@ class TaskState:
             elif x > self.front+1. and not self.top_latched:
                 failure = True
         elif self.phase == 'DOWN':
+            previous_band = self.band_next
+            descent_distance = self.segment_x - x
             if abs(float(row.get('yaw', 0.))) > math.radians(30.):
                 failure = True
             if self._down_event(row) and not self.bottom_latched:
@@ -128,6 +138,8 @@ class TaskState:
             if (self.down_start_step is not None and self.step-self.down_start_step >= 400
                     and self.down_start_x-x < .6):
                 failure = True
+            if descent_distance >= .1 and self.band_next > previous_band:
+                descent_band_reward = (self.band_next-previous_band) / len(self.bands)
         elif self.phase == 'APPROACH':
             aligned = abs(float(row['position'][1])) <= .05 and abs(float(row.get('yaw', 0.))) <= math.radians(5.)
             if x >= -.8 and aligned:
@@ -143,7 +155,7 @@ class TaskState:
         elif self.phase == 'WALK':
             if self.task == 'STOP' and self.phase_steps >= 500:
                 self._stop(x, 'RESTART')
-            elif self.task in ('FLAT', 'ROUGH') and self.phase_steps >= 1000:
+            elif self.task in ('FLAT', 'ROUGH') and self.phase_steps >= self.episode_steps:
                 finished = True
             elif (self.case.get('suite') == 'train' and self.task in ('FLAT', 'ROUGH')
                   and self.phase_steps % 200 == 0):
@@ -159,7 +171,7 @@ class TaskState:
                 self.command = [c*(1-self.phase_steps/100) for c in self.brake_command]
                 self.request = [0., 0., 0.]
         elif self.phase in ('HOLD', 'STAND'):
-            if self.phase_steps >= 1000:
+            if self.phase_steps >= self.episode_steps:
                 stop_event = True
                 if self.phase == 'STAND' or self.hold_destination == 'FINISH':
                     finished = True
@@ -186,6 +198,7 @@ class TaskState:
         self.done = bool(finished or failure)
         return dict(done=self.done, success=bool(finished), failure=bool(failure), timeout=bool(timeout),
                     top_event=bool(top), bottom_event=bool(bottom), stop_event=bool(stop_event),
+                    descent_band_reward=0. if failure else descent_band_reward,
                     support_band_index=self.band_next-1)
 
     def state_dict(self):

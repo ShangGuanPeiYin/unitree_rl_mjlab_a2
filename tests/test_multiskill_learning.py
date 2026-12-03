@@ -8,10 +8,10 @@ from torch.distributions import Normal
 
 from src.tasks.velocity.multiskill import spec
 from src.tasks.velocity.multiskill.model import (
-    CalibratingCriticNormalizer, MultiskillActorCritic, create_models, phase_for_round,
+    CalibratingCriticNormalizer, MultiskillActorCritic, create_models, phase_for_round, load_inference_policy,
 )
 from src.tasks.velocity.multiskill.learning import (
-    PPO_SETTINGS, MultiskillLearner, collect_rollout, generalized_advantages,
+    PPO_SETTINGS, MultiskillLearner, collect_rollout, generalized_advantages, upgrade_legacy_checkpoint,
 )
 from src.tasks.velocity.rl.ideal_heightmap_actor_critic import FrozenETHNormalizer
 
@@ -467,3 +467,119 @@ def test_local_ppo_skips_unused_map_transfer_and_requires_critic_input():
     del sample['obs']['full_heightmap']
     with pytest.raises(ValueError, match='missing required PPO observations.*full_heightmap'):
         learner.update(sample, 301)
+
+
+def test_legacy_upgrade_preserves_actions_values_adam_rng_and_counters(monkeypatch):
+    torch.manual_seed(24)
+    monkeypatch.setitem(PPO_SETTINGS, 'epochs', 1)
+    monkeypatch.setitem(PPO_SETTINGS, 'minibatches', 1)
+    source = MultiskillActorCritic('heuristic')
+    source.publish_perception(alpha=1)
+    source.critic_normalizer.begin_calibration(source.actor.normalizer)
+    _, learner = at_boundary(source, number=500, microbatch=4)
+    sample = rollout_for(source, 500, n=12)
+    sample['perception'] = source.checkpoint_metadata()
+    learner.update(sample, 500)
+    saved = dict(model=source.state_dict(), learner=learner.state_dict(), rng=torch.get_rng_state(),
+                 config=dict(perception='heuristic'), perception=source.checkpoint_metadata())
+    recovery = MultiskillActorCritic('heuristic', training_profile='recovery-v1')
+    resumed = MultiskillLearner(recovery, seed=999, microbatch=4)
+    adapted = upgrade_legacy_checkpoint(saved, recovery)
+    recovery.load_state_dict(adapted['model'], strict=True)
+    resumed.load_state_dict(adapted['learner'])
+    assert 'training_profile' not in saved['learner']
+    assert 'critic_task_fusion.weight' not in saved['model']
+    assert not torch.count_nonzero(recovery.critic_task_fusion.weight)
+    assert (resumed.last_round, resumed.policy_updates, resumed.value_updates) == (500, 1, 1)
+    assert torch.equal(resumed.rng.get_state(), learner.rng.get_state())
+    assert torch.equal(adapted['rng'], saved['rng'])
+    assert resumed.state_dict()['training_profile'] == 'recovery-v1'
+
+    parameters = dict(recovery.named_parameters())
+    for name, old_parameter in source.named_parameters():
+        new_parameter = parameters[name]
+        if old_parameter not in learner.optimizer.state:
+            assert new_parameter not in resumed.optimizer.state
+            continue
+        for key, value in learner.optimizer.state[old_parameter].items():
+            assert torch.equal(resumed.optimizer.state[new_parameter][key], value), (name, key)
+    assert recovery.critic_task_fusion.weight not in resumed.optimizer.state
+    obs = sample['obs']
+    context = torch.randn(12, 16)
+    with torch.no_grad():
+        assert torch.equal(source(obs), recovery(obs))
+        assert torch.equal(source.evaluate(obs), recovery.evaluate(dict(obs, task_context=context)))
+        assert torch.equal(load_inference_policy(saved)(obs), source(obs))
+        inference = load_inference_policy(dict(adapted, config=dict(training_profile='recovery-v1')))
+        assert torch.equal(inference(obs), source(obs))
+    with pytest.raises(ValueError, match='legacy model parameters'):
+        upgrade_legacy_checkpoint(dict(saved, model={}), recovery)
+    with pytest.raises(ValueError, match='Adam parameter group'):
+        broken = dict(saved['learner']['optimizer'], param_groups=[])
+        upgrade_legacy_checkpoint(dict(saved, learner=dict(saved['learner'], optimizer=broken)), recovery)
+    with pytest.raises(ValueError, match='identity/settings'):
+        resumed.load_state_dict(saved['learner'])
+
+    resumed.prepare_round(501)
+    updated = dict(sample, round=501, perception=recovery.checkpoint_metadata())
+    with pytest.raises(ValueError, match='missing required.*task_context'):
+        resumed.update(updated, 501)
+    with pytest.raises(ValueError, match='task_context'):
+        recovery.evaluate(dict(obs, task_context=torch.zeros(12, 15)))
+    updated['obs'] = dict(obs, task_context=context)
+    updated['returns'] = sample['values'] + 300.  # Produce a large critic gradient independent of the policy.
+    result = resumed.update(updated, 501)
+    assert result['updates'] == 1
+    assert result['value_grad_norm'] > 100 and result['policy_grad_norm'] > 1
+    for params in ([p for name, p in parameters.items() if name.startswith('critic')],
+                   [p for name, p in parameters.items() if name.startswith('actor.') or name == 'std']):
+        norm = torch.cat([p.grad.flatten() for p in params if p.grad is not None]).norm()
+        assert norm == pytest.approx(1., abs=1e-5)
+    assert recovery.critic_task_fusion.weight in resumed.optimizer.state
+    assert torch.count_nonzero(recovery.critic_task_fusion.weight.grad)
+    with torch.no_grad():
+        assert not torch.equal(recovery.evaluate(updated['obs']),
+                               recovery.evaluate(dict(obs, task_context=-context)))
+
+
+def test_recovery_rollout_reports_physical_signals_by_pre_step_task():
+    class RecoveryEnv(AliasingEnv):
+        def __init__(self):
+            super().__init__()
+            self.obs['task_context'] = torch.arange(16).float().repeat(self.num_envs, 1)
+
+        def step(self, actions):
+            obs, reward, done, info = super().step(actions)
+            n = self.num_envs
+            step = self.control
+            numbers = torch.arange(n, dtype=torch.float)
+            info['frame'] = dict(command=torch.zeros(n, 3), v_body=torch.stack((numbers, -numbers, numbers), 1),
+                                 yaw_rate=torch.full((n,), 2. * step))
+            info['reward_terms'] = dict(weighted=dict(tracking=numbers, terminal=-numbers))
+            if step == 1:
+                info['episodes'] = [dict(task='DOWN', success=False, task_completed=False,
+                                         physical_failure=False, timeout=True, reasons=['timeout', 'missing_bottom_endpoint'])]
+                self.current_cases[1] = dict(task='FLAT')
+            return obs, reward, done, info
+
+    model = MultiskillActorCritic('heuristic', training_profile='recovery-v1')
+    model.publish_perception(alpha=1.)
+    model.set_training_round(501)
+    keys = model.learning_observation_keys()
+    assert all('task_context' in keys[name] for name in ('collection', 'critic', 'replay'))
+    assert 'task_context' not in keys['imitation']
+    sample, stats = collect_rollout(RecoveryEnv(), model, horizon=2, microbatch=3)
+    assert sample['obs']['task_context'].shape == (12, 16)
+    down = stats['per_task']['DOWN']
+    assert down['physical_samples'] == 1
+    assert down['mean_actual_velocity'] == dict(vx=1., vy=-1., yaw_rate=2.)
+    assert down['mean_command'] == dict(vx=0., vy=0., yaw_rate=0.)
+    assert down['velocity_rmse'] == dict(vx=1., vy=1., yaw_rate=2.)
+    assert down['mean_reward_terms'] == dict(tracking=1., terminal=-1.)
+    assert down['termination_reasons'] == {'timeout': 1, 'missing_bottom_endpoint': 1}
+    assert (down['timeout'], down['task_completed'], down['physical_failure']) == (1, 0, 0)
+    flat = stats['per_task']['FLAT']
+    assert flat['physical_samples'] == 3 and flat['timeout'] == 0
+    assert flat['mean_actual_velocity']['vx'] == pytest.approx(5 / 3)
+    assert flat['velocity_rmse']['vx'] == pytest.approx(3 ** .5)
+    assert flat['termination_reasons'] == {}

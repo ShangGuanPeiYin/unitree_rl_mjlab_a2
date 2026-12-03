@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 
 from src.tasks.velocity.v10.checkpoint import BudgetLedger, atomic_json
-from .spec import Curriculum, FORMAL_ENV_COUNTS
+from .spec import Curriculum, FORMAL_ENV_COUNTS, stage_limits
 from .state import identity, load_checkpoint
 
 KIND = 'r4-checkpoint-continuation'
@@ -37,8 +37,18 @@ def load_continuation(path, config, gpu=None):
             or arm_dir.parent.name != 'arms' or old_count not in FORMAL_ENV_COUNTS
             or config.num_envs > old_count):
         raise ValueError('checkpoint continuation needs a compatible trusted formal arm and environment count')
-    if dict(old['config'], num_envs=config.num_envs) != new['config']:
-        raise ValueError('only num_envs may change in the checkpoint training config')
+    source_profile = old['config'].get('training_profile', 'legacy')
+    target_profile = config.training_profile
+    upgrade = source_profile != target_profile
+    target = dict(new['config'], training_profile=target_profile)
+    compatible = dict(old['config'], training_profile=source_profile, num_envs=config.num_envs)
+    if upgrade:
+        if (source_profile, target_profile, compatible['rounds'], config.rounds) != (
+                'legacy', 'recovery-v1', 4000, 5000):
+            raise ValueError('unsupported checkpoint training profile transition')
+        compatible.update(training_profile=target_profile, rounds=config.rounds)
+    if compatible != target:
+        raise ValueError('only num_envs may change outside the explicit training profile transition')
     for key in ('schema', 'recipe', 'gpu_uuid', 'teachers', 'packages'):
         if old[key] != new[key]:
             raise ValueError(f'checkpoint continuation identity mismatch: {key}')
@@ -47,7 +57,12 @@ def load_continuation(path, config, gpu=None):
         if not (source_project / name).is_file():
             raise ValueError(f'missing source journal: {name}')
     state = load_checkpoint(source, old, BudgetLedger(source_project / JOURNALS[0]))
-    curriculum = Curriculum.from_state(state['curriculum'])
+    curriculum = Curriculum.from_state(state['curriculum'], training_profile=source_profile)
+    if state['env'].get('training_profile', 'legacy') != source_profile:
+        raise ValueError('source environment and checkpoint training profiles differ')
+    if upgrade and (curriculum.stage, curriculum.level, curriculum.completed_rounds,
+                    curriculum.stage_rounds, curriculum.last_evaluation_round) != ('A', 0, 500, 500, 500):
+        raise ValueError('recovery-v1 import requires an evaluated legacy A/0 round-500 checkpoint')
     if (not 0 <= state['completed_rounds'] <= config.rounds
             or state['completed_rounds'] != curriculum.completed_rounds
             or len(state['env']['episode_ids']) != old_count):
@@ -65,6 +80,16 @@ def load_continuation(path, config, gpu=None):
         source_code_sha256=old['code_sha256'], target_code_sha256=new['code_sha256'],
         source_num_envs=old_count, config=new['config'], completed_rounds=curriculum.completed_rounds,
         curriculum=state['curriculum'], budget_offsets=offsets)
+    if upgrade:
+        prior_a = stage_limits(source_profile)['A']
+        new_a = stage_limits(target_profile)['A']
+        receipt.update(training_upgrade='legacy-to-recovery-v1',
+            source_training_profile=source_profile, target_training_profile=target_profile,
+            training_objective_change=dict(
+                source_total_round_limit=old['config']['rounds'], target_total_round_limit=config.rounds,
+                source_a_round_limit=prior_a, target_a_round_limit=new_a,
+                additional_a_rounds=new_a - prior_a,
+                additional_a_samples=(new_a - prior_a) * config.num_envs * config.rollout))
     return state, receipt
 
 
@@ -179,4 +204,13 @@ def prepare_continuation(project, config, source, gpu=None):
     state['config'] = receipt['config']
     state['code_sha256'] = receipt['target_code_sha256']
     state['env']['episode_ids'] = state['env']['episode_ids'][:config.num_envs]
+    if receipt.get('training_upgrade'):
+        state['training_upgrade'] = receipt['training_upgrade']
+        state['env']['training_profile'] = config.training_profile
+        curriculum = Curriculum.from_state(state['curriculum'])
+        curriculum.training_profile = config.training_profile
+        curriculum.motor_level = 0
+        curriculum.exhausted = curriculum.stage_rounds >= stage_limits(config.training_profile)[curriculum.stage]
+        state['curriculum'] = curriculum.state_dict()
+        state['env']['curriculum'] = curriculum.environment_config()
     return state

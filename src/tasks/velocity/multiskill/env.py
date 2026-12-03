@@ -16,10 +16,14 @@ from .contacts import ActualContacts, FOOT_ORDER, TouchdownEvents
 from .map import (PerceptionMap, NATIVE_KEYS, grid, sample_cells, fk_in_yaw,
                   local_perception_for as build_local_perception)
 from .spec import DT, PHYSICS_DT, role_counts
-from .tasks import TaskState, MOVING_PHASES
+from .tasks import TaskState, MOVING_PHASES, PHASES
 from .rewards import AirtimeTracker, compute_reward, contact_severity, world_to_yaw, yaw_to_world
 from src.tasks.velocity.v10.contacts import ContactFilter
 from src.tasks.velocity.v09.map import HeightMap, CONTROL_DT, HEIGHT_SCALE, MAP_REFRESH_STEPS
+
+
+# Ten current phases and one reserved slot in the critic input contract.
+_PHASE_ONE_HOT = {phase: tuple(float(i == j) for j in range(11)) for i, phase in enumerate(PHASES)}
 
 
 class EnvironmentHeightMap(HeightMap):
@@ -114,14 +118,17 @@ def _generator(terrains, origins, seed):
 
 class MultiskillEnv:
     def __init__(self, num_envs=8096, device='cuda:1', seed=42, curriculum=None,
-                 cases=None, auto_reset=True, perception='legacy', training_round=0):
+                 cases=None, auto_reset=True, perception='legacy', training_round=0, training_profile='legacy'):
         from mjlab.envs import ManagerBasedRlEnv
         from src.tasks.velocity.v07.env_cfg import env_cfg
         from src.tasks.velocity.v09.map import ProprioHistory
         self.num_envs, self.device, self.seed = int(num_envs), torch.device(device), int(seed)
         if self.num_envs < 1:
             raise ValueError('positive environment count required')
-        self.curriculum = dict(curriculum or {'stage': 'A', 'level': 0})
+        if training_profile not in ('legacy', 'recovery-v1'):
+            raise ValueError('unknown training profile')
+        self.training_profile = training_profile
+        self.curriculum = self._curriculum_config(curriculum or {'stage': 'A', 'level': 0})
         self.fixed_cases = copy.deepcopy(cases)
         if cases is not None and len(cases) != self.num_envs:
             raise ValueError('fixed cases must match environment count')
@@ -255,7 +262,9 @@ class MultiskillEnv:
         role = self.roles[i]
         index = self.role_cursors[role]
         self.role_cursors[role] += 1
-        return case_module.training_case(role, self.curriculum['stage'], self.curriculum['level'], self.rng, index)
+        return case_module.training_case(role, self.curriculum['stage'], self.curriculum['level'], self.rng, index,
+            training_profile=self.training_profile, training_round=self.training_round,
+            motor_level=self.curriculum.get('motor_level', 0))
 
     def _reset_ids(self, ids):
         from .evaluation import EpisodeMetrics
@@ -367,6 +376,19 @@ class MultiskillEnv:
         return torch.tensor([c['task'] in ('UP', 'DOWN', 'CHAIN') or c['terrain']['kind'] == 'platform'
                              for c in self.current_cases], device=self.device)
 
+    def _task_context(self):
+        rows = []
+        for state, metric in zip(self.states, self.metrics, strict=True):
+            # After a phase boundary, metric.segment still describes the previous action.
+            segment = metric.segment
+            if segment is None and metric.finished is not None and metric.segments:
+                segment = metric.segments[-1]
+            streak = segment['stable_streak'] if segment and segment['phase'] == state.phase else 0
+            rows.append(_PHASE_ONE_HOT[state.phase] + (
+                state.step / state.max_steps, state.phase_steps / state.max_steps,
+                state.band_next / max(1, len(state.bands)), bool(metric.reasons), min(streak / 25, 1.)))
+        return torch.tensor(rows, dtype=torch.float32, device=self.device)
+
     def _build_observation(self, advance):
         from src.tasks.velocity.v07.events import euler_heading
         from mjlab.utils.lab_api.math import quat_apply_inverse
@@ -394,6 +416,8 @@ class MultiskillEnv:
                       self.perception_map.clean_observation(legacy=True))
         self._observation = dict(proprio=prop, history=self.history_cache.history,
                                 heightmap=native_map, route_error=route, privileged=privileged)
+        if self.training_profile == 'recovery-v1':
+            self._observation['task_context'] = self._task_context()
         if self.perception_map is not None:
             self._observation['full_heightmap'] = self.perception_map.clean_observation()
             snapshot = dict(self._observation, support_xy=self._support_xy(),
@@ -505,14 +529,26 @@ class MultiskillEnv:
                  case_sha256=c['case_sha256'], terrain_seed=c['terrain']['terrain_seed'])
             for i, c in enumerate(self.current_cases)])
 
-    def set_curriculum(self, stage, level=None):
-        proposed = dict(stage) if isinstance(stage, dict) else dict(stage=stage, level=level)
+    def _curriculum_config(self, curriculum):
+        proposed = dict(curriculum)
+        motor_level = proposed.pop('motor_level', 0)
+        if proposed['stage'] not in ('A', 'B', 'C') or proposed['level'] not in (0, 1, 2, 3):
+            raise ValueError('invalid curriculum')
+        if type(motor_level) is not int or motor_level not in (0, 1):
+            raise ValueError('invalid motor curriculum level')
+        if self.training_profile == 'recovery-v1':
+            proposed['motor_level'] = motor_level
+        elif motor_level:
+            raise ValueError('motor curriculum requires recovery-v1')
+        return proposed
+
+    def set_curriculum(self, stage, level=0, motor_level=0):
+        proposed = self._curriculum_config(stage if isinstance(stage, dict) else
+            dict(stage=stage, level=level, motor_level=motor_level))
         if proposed == self.curriculum:
             return
         if self.fixed_cases is not None:
             raise ValueError('cannot change curriculum of a frozen case suite')
-        if proposed['stage'] not in ('A', 'B', 'C') or proposed['level'] not in (0, 1, 2, 3):
-            raise ValueError('invalid curriculum')
         self.curriculum = proposed
         self._allocate_roles()
         self.reset()
@@ -522,13 +558,15 @@ class MultiskillEnv:
                     curriculum=dict(self.curriculum), role_cursors=dict(self.role_cursors),
                     episode_ids=list(self.episode_ids), control_steps=self.control_steps,
                     physics_step_id=self.physics_step_id, perception=self.perception,
-                    training_round=self.training_round,
+                    training_round=self.training_round, training_profile=self.training_profile,
                     reset_geometry='eight-frozen-training-seeds-reset-fixed-width-v1')
 
     def load_state_dict(self, state):
         if state.get('schema') != 'a2-multiskill-environment-v1' or len(state['episode_ids']) != self.num_envs:
             raise ValueError('incompatible environment resume identity')
-        self.curriculum = dict(state['curriculum'])
+        if state.get('training_profile', 'legacy') != self.training_profile:
+            raise ValueError('environment training profile differs from resume identity')
+        self.curriculum = self._curriculum_config(state['curriculum'])
         self._allocate_roles()
         self.rng.setstate(state['rng'])
         self.role_cursors = dict(state['role_cursors'])
@@ -717,24 +755,30 @@ class MultiskillEnv:
         rows = frame_rows(frame, self.num_envs)
         episodes, tops, bottoms, stops, dones, failures, timeouts, successes = [], [], [], [], [], [], [], []
         commands, requests, task_completions = [], [], []
+        band_rewards = [] if self.training_profile == 'recovery-v1' else None
         for i, state in enumerate(self.states):
             if rows[i]['padding']:
                 tops.append(False); bottoms.append(False); stops.append(False); dones.append(False)
                 failures.append(False); timeouts.append(False); successes.append(False); task_completions.append(False)
+                if band_rewards is not None:
+                    band_rewards.append(0.)
                 commands.append([0., 0., 0.]); requests.append([0., 0., 0.])
                 continue
             out, record = self._advance_task(i, rows[i])
+            if band_rewards is not None:
+                band_rewards.append(out['descent_band_reward'])
             if record is not None:
                 episodes.append(record); self.terminal_records[i] = copy.deepcopy(record)
             task_completions.append(out['task_completed'])
             tops.append(out['top_event'])
             bottoms.append(out['bottom_event'])
-            stops.append(out['stop_event'] and not out['failure'])
+            stops.append(out['stop_event'])
             dones.append(out['done']); failures.append(out['failure']); timeouts.append(out['timeout']); successes.append(out['success'])
             commands.append([0., 0., 0.] if out['done'] and not self.auto_reset else state.command)
             requests.append([0., 0., 0.] if out['done'] and not self.auto_reset else state.request)
         tensor = lambda x: torch.tensor(x, dtype=torch.bool, device=self.device)
         done, failure, success = tensor(dones), tensor(failures), tensor(successes)
+        task_completed = tensor(task_completions)
         top, bottom, stop = tensor(tops), tensor(bottoms), tensor(stops)
         self.command.copy_(torch.tensor(commands, device=self.device))
         self.request.copy_(torch.tensor(requests, device=self.device))
@@ -753,17 +797,22 @@ class MultiskillEnv:
             foot_velocity=fv, foot_site_z=feet[..., 2], foot_surface_height=foot_h, foot_surface_valid=foot_valid,
             foot_is_stairs=foot_stairs, airtime_reward=self.airtime.update(self.contact_state['reward_contact'], cruise),
             local_y=local[:, 1], heading_speed=d.root_link_lin_vel_w[:, 0]*yaw.cos()+d.root_link_lin_vel_w[:, 1]*yaw.sin(),
-            cruise=cruise, failure=failure, success=success, top=top & ~failure, bottom=bottom & ~failure, stop_event=stop,
+            cruise=cruise, failure=failure, success=success, top=top & ~failure, bottom=bottom & ~failure, stop_event=stop & ~failure,
             delta_x=local[:, 0]-before_position[:, 0], delta_world=local-before_position,
             up_task=up_task, chain_task=chain_task, route_enabled=route_enabled,
             new_pitch_level=(~torch.tensor([p in ('CLIMB', 'DOWN') for p in phase], device=self.device)).float(),
             plane_gravity=plane_gravity, normal_velocity=(d.root_link_lin_vel_w*normal).sum(-1),
             hold_phase=hold_phase, climb_phase=climb, landing_height=landing_height, landing_valid=landing_valid,
             contact_density=density)
+        if band_rewards is not None:
+            reward_frame.update(recovery_training=tensor([c.get('suite') == 'train' for c in self.current_cases]),
+                endpoint_task=up_task | chain_task | tensor([c['task'] == 'DOWN' for c in self.current_cases]),
+                done=done, task_completed=task_completed, top=top, bottom=bottom, stop_event=stop,
+                descent_band_reward=torch.tensor(band_rewards, dtype=torch.float32, device=self.device))
         reward, terms = compute_reward(reward_frame)
         reward = torch.where(padding, 0., reward)
         frame.update(top_event=top, bottom_event=bottom, failure=failure, timeout=tensor(timeouts),
-                     physical_failure=physical_failure & ~padding, task_completed=tensor(task_completions),
+                     physical_failure=physical_failure & ~padding, task_completed=task_completed,
                      support_band_index=torch.tensor([s.band_next-1 for s in self.states], device=self.device))
         self.previous_qdot = d.joint_vel[:, self.joint_ids].clone()
         self._build_observation(True)

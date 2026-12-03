@@ -1,6 +1,7 @@
 """Actual CPU collision geometry and task/reward invariants (no GPU claims)."""
 from dataclasses import replace
 import math
+import random
 from types import SimpleNamespace
 
 import mujoco
@@ -14,7 +15,7 @@ from src.tasks.velocity.multiskill.contacts import reduce_contacts
 from src.tasks.velocity.multiskill.env import MultiskillEnv, _generator, terrain_catalog
 from src.tasks.velocity.multiskill.evaluation import EpisodeMetrics, run_evaluation
 from src.tasks.velocity.multiskill.rewards import compute_reward, progress_reward, original_reward
-from src.tasks.velocity.multiskill.tasks import TaskState
+from src.tasks.velocity.multiskill.tasks import TaskState, PHASES
 
 
 def compile_terrains(terrains):
@@ -304,3 +305,185 @@ def test_progress_is_rotation_invariant_signed_capped_and_zero_for_pure_yaw():
     result = progress_reward(delta,cmd,yaw)
     assert torch.allclose(result,torch.tensor([.0048,.0048,.0048,0.]),atol=1e-8)
     assert progress_reward(-delta[:1],cmd[:1],yaw[:1]).item() < 0
+
+
+def recovery_reward_input():
+    t = reward_input()
+    t['up_task'].fill_(False)
+    t.update(recovery_training=torch.tensor([True, False]),
+             done=torch.ones(2, dtype=torch.bool), task_completed=torch.ones(2, dtype=torch.bool),
+             endpoint_task=torch.zeros(2, dtype=torch.bool), descent_band_reward=torch.zeros(2))
+    return t
+
+
+def test_recovery_up_quality_failure_preserves_every_legacy_reward_term():
+    t = recovery_reward_input()
+    t['up_task'].fill_(True)
+    t['recovery_training'].fill_(True)
+    t['endpoint_task'].fill_(True)
+    t['top'].fill_(True)
+    t['failure'].fill_(True)
+    t['success'].fill_(False)
+    assert t['done'].all() and t['task_completed'].all()
+    legacy = {k:v for k,v in t.items() if k != 'recovery_training'}
+    expected, old_terms = compute_reward(legacy)
+    actual, terms = compute_reward(t)
+    assert torch.equal(actual, expected)
+    for group, entries in old_terms.items():
+        for key, value in entries.items():
+            assert torch.equal(terms[group][key], value), (group,key)
+    assert not terms['weighted']['descent_band'].any()
+    assert terms['weighted']['failure'].tolist() == [-10.,-10.]
+    assert not terms['weighted']['success'].any() and not terms['weighted']['top'].any()
+
+
+@pytest.mark.parametrize('command,velocity,yaw_rate,xy_error2,yaw_error2', [
+    ((-.15,0.,0.), (-.15,0.), 0., 0., 0.),
+    ((-.15,0.,0.), (0.,0.), 0., 1., 0.),
+    ((-.15,0.,0.), (.15,0.), 0., 4., 0.),
+    ((0.,.25,0.), (.75,.25), .1, 4., .25),
+    ((0.,0.,-.5), (0.,0.), -.5, 0., 0.),
+    ((0.,0.,-.5), (0.,0.), 4., 0., 4.),
+])
+def test_recovery_velocity_and_yaw_tracking_are_signed_relative_and_capped(
+        command, velocity, yaw_rate, xy_error2, yaw_error2):
+    t = recovery_reward_input()
+    t['command'][:] = torch.tensor(command)
+    t['action_yaw'].fill_(math.pi/2)
+    # Commands/expected velocities above are in the robot's yaw frame.
+    t['world_velocity'][:] = torch.tensor([-velocity[1],velocity[0],0.])
+    t['yaw_rate'].fill_(yaw_rate)
+    legacy = compute_reward({k:v for k,v in t.items() if k!='recovery_training'})
+    reward, terms = compute_reward(t)
+    assert terms['weighted']['velocity'][0].item() == pytest.approx(-1.5*.02*xy_error2, abs=1e-8)
+    assert terms['weighted']['yaw_velocity'][0].item() == pytest.approx(-.8*.02*yaw_error2, abs=1e-8)
+    assert reward[1] == legacy[0][1]  # Fixed evaluation lane in the same batch.
+    t['up_task'].fill_(True)
+    actual = compute_reward(t)[0]
+    assert torch.equal(actual,compute_reward({k:v for k,v in t.items() if k!='recovery_training'})[0])
+
+
+def test_recovery_quality_failure_remains_reported_without_a_delayed_training_penalty():
+    from test_multiskill_evaluation import find_case, frame
+
+    case = dict(find_case('STAND','flat',suite='dev'), suite='train')
+    env = SimpleNamespace(states=[TaskState(case)], metrics=[EpisodeMetrics(case)], episode_ids=[0])
+    for step in range(1000):
+        row = frame(position=(case['spawn_x'],0.,.4))
+        if step == 99:
+            row['angular_velocity'] = [.3,0.,0.]
+        out, record = MultiskillEnv._advance_task(env,0,row)
+    assert out['task_completed'] and out['failure'] and not out['physical_failure']
+    assert record['reasons'] == ['hold_continuity'] and not record['success']
+    t = recovery_reward_input()
+    t['failure'].fill_(out['failure'])
+    t['success'].fill_(out['success'])
+    t['task_completed'].fill_(out['task_completed'])
+    terms = compute_reward(t)[1]['weighted']
+    assert terms['failure'].tolist() == [0.,-10.]
+    assert terms['success'].tolist() == [0.,0.]
+    t['failure'].fill_(False)
+    t['success'].fill_(True)
+    assert compute_reward(t)[1]['weighted']['success'].tolist() == [0.,8.]
+    t['endpoint_task'].fill_(True)
+    assert compute_reward(t)[1]['weighted']['success'].tolist() == [8.,8.]
+    # Falls, timeouts and route-rule failures all terminate without physical task completion.
+    t['task_completed'].fill_(False)
+    t['failure'].fill_(True)
+    t['success'].fill_(False)
+    t['descent_band_reward'].fill_(.5)
+    terms = compute_reward(t)[1]['weighted']
+    assert terms['failure'].tolist() == [-10.,-10.]
+    assert terms['success'].tolist() == terms['descent_band'].tolist() == [0.,0.]
+
+
+def test_descent_training_bonus_requires_new_ordered_support_and_real_reverse_distance():
+    state = TaskState(task_case('DOWN'))
+    # A contact in the lower band before touching the upper band earns nothing.
+    def advance(x, treads, **fields):
+        return state.advance(dict(position=[x,0.,.4], support_tread_index=treads, **fields))['descent_band_reward']
+    assert advance(-.11,[1,1,-1,-1]) == 0.
+    assert advance(-.11,[2,2,-1,-1]) == .5
+    assert advance(-.11,[2,2,-1,-1]) == 0.
+    assert advance(-.12,[1,1,-1,-1]) == .5
+    assert advance(-.13,[1,1,-1,-1]) == 0.
+    state = TaskState(task_case('DOWN'))
+    assert advance(0.,[2,2,-1,-1]) == 0.
+    assert advance(-.12,[1,1,-1,-1], failure=True) == 0.
+    t = recovery_reward_input()
+    t['descent_band_reward'].fill_(.5)
+    assert compute_reward(t)[1]['weighted']['descent_band'].tolist() == [.5,0.]
+
+
+@pytest.mark.parametrize('task,kind', [('FLAT','flat'),('ROUGH','rough'),('STAND','flat')])
+def test_short_training_clocks_and_quality_are_independent_from_fixed_evaluation(task,kind):
+    from test_multiskill_evaluation import find_case, frame
+
+    fixed = dict(find_case(task,kind,suite='dev'), training_profile='recovery-v1', training_episode_steps=240)
+    training = dict(fixed, suite='train', max_steps=240)
+    env = SimpleNamespace(states=[TaskState(training)],metrics=[EpisodeMetrics(training)],episode_ids=[0])
+    fixed_state = TaskState(fixed)
+    for _ in range(240):
+        s = env.states[0]
+        row = frame(s.phase,s.command,position=(training['spawn_x'],0.,.4))
+        assert not fixed_state.advance(row)['done']
+        out, record = MultiskillEnv._advance_task(env,0,row)
+    assert out['done'] and out['task_completed'] and not out['timeout']
+    assert record['valid'] and record['grading_scope'] == 'recovery-v1-training-lesson'
+    assert record['passed'] == (task == 'STAND')
+    assert record['reasons'] == ([] if task == 'STAND' else ['missing_directional_motion:WALK'])
+
+
+def test_critic_task_context_exposes_progress_violation_and_stability_history():
+    from test_multiskill_evaluation import find_case, frame
+
+    case = find_case('STAND','flat',suite='dev')
+    env = SimpleNamespace(states=[TaskState(case)],metrics=[EpisodeMetrics(case)],episode_ids=[0],device='cpu')
+    for step in range(30):
+        MultiskillEnv._advance_task(env,0,frame(position=(case['spawn_x'],0.,.4)))
+    context = MultiskillEnv._task_context(env)[0]
+    assert len(context) == 16 and context[:11].sum() == 1 and context[PHASES.index('STAND')] == 1
+    assert context[10] == 0
+    assert context[11:].tolist() == pytest.approx([.03,.03,0.,0.,1.])
+    MultiskillEnv._advance_task(env,0,frame(position=(case['spawn_x'],0.,.4),angular_velocity=[.3,0.,0.]))
+    assert MultiskillEnv._task_context(env)[0,14:].tolist() == [1.,0.]
+
+
+def test_env_sampler_preserves_profile_round_and_motor_stage_across_restore():
+    class Sampler(MultiskillEnv):
+        def __init__(self, profile):
+            self.training_profile = profile
+            self.curriculum = self._curriculum_config(dict(stage='A',level=0))
+            self.num_envs = 10
+            self.fixed_cases = None
+            self._allocate_roles()
+            self.role_cursors = dict.fromkeys(set(self.roles), 0)
+            self.episode_ids = [0] * self.num_envs
+            self.rng = random.Random(42)
+            self.touchdowns = SimpleNamespace(last_physics_step=0)
+            self.perception = 'heuristic'
+            self.perception_map = None
+            self.training_round = self.physics_step_id = self.control_steps = 0
+            self.reset_count = 0
+
+        def reset(self):
+            self.reset_count += 1
+
+    legacy = Sampler('legacy')
+    old_state = legacy.state_dict()
+    del old_state['training_profile']
+    legacy.load_state_dict(old_state)
+    assert legacy.curriculum == {'stage':'A','level':0}
+    env = Sampler('recovery-v1')
+    with pytest.raises(ValueError,match='training profile'):
+        env.load_state_dict(old_state)
+    lane = env.roles.index('DOWN')
+    env.set_training_round(501)
+    assert env.reset_count == 0 and env._new_case(lane)['task'] == 'FLAT'
+    env.set_curriculum('A', 0, motor_level=1)
+    assert env.reset_count == 1 and env._new_case(lane)['task'] == 'DOWN'
+    saved = env.state_dict()
+    resumed = Sampler('recovery-v1')
+    resumed.load_state_dict(saved)
+    assert resumed.training_round == 501 and resumed.curriculum['motor_level'] == 1
+    assert resumed._new_case(lane) == env._new_case(lane)

@@ -27,6 +27,15 @@ ROLE_WEIGHTS = {'A': (.30, .10, .35, .10, .15, 0.),
                 'B': (.25, .25, .20, .15, .15, 0.),
                 'C': (.16, .20, .16, .16, .12, .20)}
 STAGE_LIMITS = {'A': 500, 'B': 1500, 'C': 2000}
+TRAINING_PROFILES = ('legacy', 'recovery-v1')
+
+
+def stage_limits(training_profile='legacy'):
+    if training_profile not in TRAINING_PROFILES:
+        raise ValueError('unknown training profile')
+    return dict(STAGE_LIMITS, A=1500) if training_profile == 'recovery-v1' else dict(STAGE_LIMITS)
+
+
 DOWN_LEVELS = {
     0: dict(rise=.08, counts=(2, 4), speeds=(-.15,), amplitude=.02, slope_deg=3.),
     1: dict(rise=.12, counts=(4, 8), speeds=(-.15, -.3), amplitude=.04, slope_deg=6.),
@@ -56,6 +65,7 @@ class TrainConfig:
     diagnostic: bool = False
     perception: str = 'fpm'
     skip_teacher_evaluation: bool = False
+    training_profile: str = 'legacy'
 
     def validate(self):
         if type(self.num_envs) is not int or self.num_envs < 6:
@@ -68,8 +78,9 @@ class TrainConfig:
             raise ValueError('skip_teacher_evaluation must be a boolean')
         if not self.device.startswith('cuda:') or not self.device[5:].isdigit():
             raise ValueError('select an explicit CUDA logical device')
-        if not self.diagnostic and (self.num_envs not in FORMAL_ENV_COUNTS or self.rounds != 4000):
-            raise ValueError('formal R4 requires 4096 or 8096 environments and a 4000-round ceiling')
+        ceiling = sum(stage_limits(self.training_profile).values())
+        if not self.diagnostic and (self.num_envs not in FORMAL_ENV_COUNTS or self.rounds != ceiling):
+            raise ValueError(f'formal R4 requires 4096 or 8096 environments and a {ceiling}-round ceiling')
         return self
 
     @property
@@ -87,9 +98,36 @@ class Curriculum:
     last_evaluation_round: int = -1
     exhausted: bool = False
     history: list = field(default_factory=list)
+    training_profile: str = 'legacy'
+    motor_level: int = 0
 
     def environment_config(self):
-        return dict(stage=self.stage, level=self.level)
+        result = dict(stage=self.stage, level=self.level)
+        if self.training_profile == 'recovery-v1':
+            result['motor_level'] = self.motor_level
+        return result
+
+    def assess_motor(self, report):
+        """Unlock descent only from the unchanged full development suite."""
+        if self.training_profile != 'recovery-v1' or self.stage != 'A' or self.motor_level:
+            return False
+        from .cases import groups, build_manifest, digest
+        expected = groups('dev', 'A', 0)
+        required = {g['group_id'] for g in expected
+                    if g['task'] == 'FLAT' and g['command'] in
+                    ([-.15,0.,0.],[-.5,0.,0.],[0.,.25,0.],[0.,-.25,0.],[0.,0.,.5],[0.,0.,-.5])}
+        rows = report.get('summaries', {})
+        if (report.get('complete_suite') is True and report.get('invalid_count') == 0
+                and (report.get('suite'),report.get('stage'),report.get('level')) == ('dev','A',0)
+                and report.get('manifest_sha256') == digest(build_manifest('dev',stage='A',level=0))
+                and set(rows) == {g['group_id'] for g in expected}
+                and report.get('denominator') == 20 * len(expected)
+                and all(s.get('denominator') == 20 and s.get('invalid_count') == 0 for s in rows.values())
+                and all(rows[g].get('passed') is True and rows[g].get('task') == 'FLAT'
+                        and rows[g].get('successes', 0) >= 18 for g in required)):
+            self.motor_level = 1
+            return True
+        return False
 
     def advance_round(self):
         self.completed_rounds += 1
@@ -115,19 +153,24 @@ class Curriculum:
             self.qualifying_streak = 0
             changed = True
         self.history.append(dict(round=r, before=old, after=self.environment_config(), passed=bool(passed)))
-        self.exhausted = self.stage_rounds >= STAGE_LIMITS[self.stage]
+        self.exhausted = self.stage_rounds >= stage_limits(self.training_profile)[self.stage]
         return dict(changed=changed, eligible=eligible, exhausted=self.exhausted)
 
     def state_dict(self):
         return asdict(self)
 
     @classmethod
-    def from_state(cls, state):
+    def from_state(cls, state, training_profile=None):
         result = cls(**state)
+        if training_profile is not None and result.training_profile != training_profile:
+            raise ValueError('saved curriculum training profile differs')
+        limits = stage_limits(result.training_profile)
+        if type(result.motor_level) is not int or result.motor_level not in (0, 1):
+            raise ValueError('invalid motor curriculum level')
         if result.stage not in STAGE_LIMITS or result.level not in DOWN_LEVELS:
             raise ValueError('invalid saved curriculum')
         if (result.stage == 'A' and result.level != 0) or (result.stage == 'C' and result.level != 3):
             raise ValueError('stage/difficulty mismatch')
-        if not 0 <= result.stage_rounds <= STAGE_LIMITS[result.stage] or result.completed_rounds < result.stage_rounds:
+        if not 0 <= result.stage_rounds <= limits[result.stage] or result.completed_rounds < result.stage_rounds:
             raise ValueError('invalid saved curriculum counters')
         return result

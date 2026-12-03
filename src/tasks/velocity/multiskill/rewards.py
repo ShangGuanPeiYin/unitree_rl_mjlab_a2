@@ -33,6 +33,14 @@ def contact_severity(force, duration):
 
 def compute_reward(t):
     command = t['command']
+    if 'recovery_training' in t:
+        recovery = t['recovery_training'] & ~t['up_task']
+        # Quality remains a separate graded outcome. A fixed-duration training
+        # clock earns no terminal bonus, while a real failure still costs -10.
+        failure = torch.where(recovery, t['done'] & ~t['task_completed'], t['failure'])
+        success = torch.where(recovery, t['task_completed'] & t['endpoint_task'], t['success'])
+        t = dict(t, success=success, failure=failure, top=t['top'] & ~failure,
+                 bottom=t['bottom'] & ~failure, stop_event=t['stop_event'] & ~failure)
     # Legacy UP was defined in the robot body frame and used the post-physics
     # heading.  New domains retain their action-time yaw and world-frame logs.
     old_frame = dict(t, command=command[:, 0],
@@ -62,6 +70,13 @@ def compute_reward(t):
         foot_clearance=((~t['reward_contact'])*
             (t['foot_site_z']-.032-t['landing_height']-.075).square()*
             t['foot_velocity'][..., :2].norm(dim=-1)*t['landing_valid']).sum(-1))
+    if 'recovery_training' in t:
+        track = t['recovery_training'] & new & moving
+        xy_error = (v-command[:, :2]) / command[:, :2].abs().clamp_min(.15)
+        yaw_error = (t['yaw_rate']-command[:, 2]) / command[:, 2].abs().clamp_min(.2)
+        new_raw['velocity'] = torch.where(track, -xy_error.square().clamp_max(4).sum(-1), new_raw['velocity'])
+        new_raw['yaw_velocity'] = torch.where(track, -yaw_error.square().clamp_max(4), new_raw['yaw_velocity'])
+        weighted['descent_band'] = t['descent_band_reward'] * t['recovery_training'] * ~t['failure']
     weights = dict(velocity=1.5, yaw_velocity=.8, vertical_velocity=-1., roll=-5.,
                    pitch=-5., height=-.1, lateral=-.5, heading=-.5, stable=1.,
                    overspeed=-2., foot_clearance=-.5)

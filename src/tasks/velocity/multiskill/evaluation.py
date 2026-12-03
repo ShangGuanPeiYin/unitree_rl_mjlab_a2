@@ -79,6 +79,13 @@ class EpisodeMetrics:
     """Streaming independent grader; memory is bounded per environment."""
     def __init__(self,case):
         self.case = copy.deepcopy(case)
+        self.training_lesson = (case.get('suite') == 'train' and case.get('training_profile') == 'recovery-v1'
+                                and case['task'] in ('FLAT','ROUGH','STAND') and 'training_episode_steps' in case)
+        self.expected_steps = case['training_episode_steps'] if self.training_lesson else 1000
+        if self.training_lesson and (type(self.expected_steps) is not int or not 1 <= self.expected_steps <= case['max_steps']):
+            raise ValueError('training lesson duration must fit the case step budget')
+        self.hold_warmup_steps = self.expected_steps // 2
+        self.hold_scoring_steps = self.expected_steps - self.hold_warmup_steps
         self.count = 0
         self.reasons = set()
         self.invalid = set()
@@ -125,13 +132,13 @@ class EpisodeMetrics:
                 if s['turn_drift']>.2+1e-9:
                     self.reasons.add(f'turn_drift:{phase}')
         if phase in ('HOLD','STAND'):
-            if s['count']!=1000:self.reasons.add('hold_duration')
-            if s['established_at'] is None or s['established_at']>150:
+            if s['count']!=self.expected_steps:self.reasons.add('hold_duration')
+            if s['established_at'] is None or s['established_at']>min(150,self.hold_warmup_steps):
                 self.reasons.add('late_stabilization')
             if not s['command_zero']:self.reasons.add('hold_nonzero_command')
-            if s['hold_scored']!=500:self.reasons.add('missing_hold_window')
-            elif (s['mean_speed_sum']/500>.05+1e-9 or s['tangent_sum']/500>.05+1e-9
-                  or s['four_support']/500<.90-1e-9):
+            if s['hold_scored']!=self.hold_scoring_steps:self.reasons.add('missing_hold_window')
+            elif (s['mean_speed_sum']/self.hold_scoring_steps>.05+1e-9 or s['tangent_sum']/self.hold_scoring_steps>.05+1e-9
+                  or s['four_support']/self.hold_scoring_steps<.90-1e-9):
                 self.reasons.add('hold_mean_quality')
         if phase=='DECEL' and s['count']!=100:self.reasons.add('decel_duration')
         if not s['command_match']:self.reasons.add(f'command_timing:{phase}')
@@ -231,7 +238,7 @@ class EpisodeMetrics:
                 s['max_drift']=max(s['max_drift'],float(np.linalg.norm(p[:2]-s['anchor'])))
                 if (speed>.10+1e-9 or angular>.25+1e-9 or not pose_ok or support.sum()<3
                     or s['max_drift']>.10+1e-9):self.reasons.add('hold_continuity')
-            if s['count']>500:
+            if s['count']>self.hold_warmup_steps:
                 s['hold_scored']+=1;s['mean_speed_sum']+=speed
                 s['tangent_sum']+=float(tangent[support].mean()) if support.any() else float(tangent.mean())
                 s['four_support']+=bool(support.all())
@@ -288,7 +295,7 @@ class EpisodeMetrics:
         if task in ('UP','CHAIN') and not self.top_seen:self.reasons.add('missing_top_endpoint')
         if task=='UP' and not self.last_top:self.reasons.add('missing_top_endpoint')
         if task in ('DOWN','CHAIN') and not self.bottom_seen:self.reasons.add('missing_bottom_endpoint')
-        if task in ('FLAT','ROUGH') and self.count!=1000:self.reasons.add('motion_duration')
+        if task in ('FLAT','ROUGH') and self.count!=self.expected_steps:self.reasons.add('motion_duration')
         if task=='STOP':
             for s in self.segments:
                 if s['phase']=='WALK' and s['count']!=500:self.reasons.add('prestop_duration')
@@ -302,6 +309,8 @@ class EpisodeMetrics:
             stratum_id=self.case.get('stratum_id'),steps=self.count,segments=self.segments,
             top_verified=self.top_seen,bottom_verified=self.bottom_seen,
             terrain_seed=self.case['terrain']['terrain_seed'])
+        if self.training_lesson:
+            self.finished.update(grading_scope='recovery-v1-training-lesson', expected_steps=self.expected_steps)
         return copy.deepcopy(self.finished)
 
 

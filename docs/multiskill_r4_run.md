@@ -53,29 +53,51 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
 丢弃尚未完成的 FPM 未来标签和 shadow 样本，重新采集；不会退款或假装精确恢复物理轨迹。
 代码、依赖、源权重、GPU UUID、配置被绑定到运行目录；变更后不能混入旧实验。
 
-## 修复后继续 4096 环境训练
+## 第500轮后使用新训练课程继续4096环境训练
 
 2026-12-02 起，GPU 整卡显存使用率只记录到遥测，超过 90% 时继续执行。
 主机可用内存下限仍为 8 GiB，遥测读取异常会报告失败。
 
-以下命令在独立目录接续 heuristic 已保存的第 301 轮模型、优化器、感知状态和课程计数。
-首次运行从第 302 轮开始采样；目标目录已有检查点时继续其最新轮次。
+以下命令显式选择 `recovery-v1`，在独立目录接续 heuristic 第500轮模型、
+已有Adam状态、感知状态、采样器随机状态和费用。首次从第501轮开始；
+目标目录已有检查点时继续其最新轮次。新增critic任务上下文分支初始权重为零，
+导入时actor动作与旧模型一致。
 恢复时使用 4096 个新 episode，并保留采样器游标和随机状态。
-首次开发评估在第 400 轮进行。这个入口按指定检查点进行单分支续训。
+首次完整开发评估在第600轮进行。这是修改训练目标后的单分支实验。
 
 ```bash
 conda activate a2
 cd ~/research/unitree_rl_mjlab_a2_multiskill
-env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
+env -u DISPLAY MUJOCO_GL=egl OMP_NUM_THREADS=2 python -u scripts/with_safe_cuda_capture.py \
   --mode train --skip-teacher-evaluation \
+  --training-profile recovery-v1 \
   --device cuda:1 --num-envs 4096 --rollout 48 --seed 42 --threads 2 \
-  --continue-from logs/a2_multiskill/r4_N4096_heuristic_resume300/arms/heuristic/round_000301_001.pt \
-  --output logs/a2_multiskill/r4_N4096_heuristic_bugfix_resume301
+  --continue-from logs/a2_multiskill/r4_N4096_heuristic_bugfix_resume301/arms/heuristic/round_000500_002.pt \
+  --output logs/a2_multiskill/recovery_v1_N4096_heuristic_from500
 ```
 
-重复执行会恢复新目录的最新检查点。`continuation.json` 记录来源 SHA256、原始配置、
+重复执行会恢复新目录的最新检查点。`continuation.json` 记录来源 SHA256、目标配置和来源配置变更、
 课程和账本快照。此前学习与评估费用带入新账本，剩余轮数按每轮 196608 样本计算。
 旧检查点的源码身份在迁移记录中保留，迁移后的检查点使用当前代码身份。
+本机已完成第501、502轮实机验收，最新保存为 `round_000502_001.pt`；
+现在执行上述命令会从第503轮继续。验收细节见 [验证记录](multiskill_r4_validation.md)。
+
+新配置的A阶段上限为1500轮（包含已有500轮），B/C仍为1500/2000轮，
+总上限5000轮；仍需连续两次正式开发评估通过才晋级。新增A预算为
+196608000个物理样本，继承的旧费用和执行不确定费用不清零。
+旧配置仍采用原4000轮和A阶段500轮上限；不能向旧运行目录混写新配置。
+
+`motor_level=0` 时，A阶段DOWN/ROUGH采样槽先用于平地单方向课程，原UP采样保留。
+FLAT/ROUGH/STAND教学回合独立随机为240–400步，命令在整个回合内固定，
+实际物理时钟从0开始。完整开发集的六组纯倒退、侧移、转向都达到各18/20后，
+才切换 `motor_level=1` 并启用真实下楼/粗糙地形；初级下楼一半案例从更靠近楼梯的位置开始。
+教学回合成功使用对应短时长标记，不能用于替代正式20秒评估成功。
+
+训练移除非物理质量不达标导致的延迟终点惩罚，对移动命令使用归一化速度误差，
+有序下楼支撑段只首次给进度奖；真实物理失败仍处罚，原UP奖励保留。
+critic额外读取阶段、时钟、下楼进度和质量状态，actor输入不变；策略/价值梯度分别裁剪。
+逐任务日志增加实际速度、RMSE、奖励分项、终止原因和两类梯度范数。
+正式dev/final的案例、时长和通过门槛保持原定义。
 
 当前评分逐段统计原地转向漂移，并核验下楼及连续任务返程的指令。
 评估记录同时提供 `task_completed`、`physical_failure`、`timeout` 和质量失败原因。
@@ -83,7 +105,7 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
 
 ## 进度与结果
 
-- `evaluation_budget.json`：预先冻结全部评估调用上界 458155160，硬上限 500000000。
+- `evaluation_budget.json`：原三分支计划上界458155160；当前recovery-v1续训计划连同历史费用为382876287，硬上限500000000。
 - `learning_costs.jsonl`、`evaluation_costs.jsonl`：项目共享费用，包含 padding、崩溃不确定步。
 - `teacher_qualification/trusted_teachers.json`：跳过教师评估时三路共用的用户确认记录，`evaluated=false`，含权重与代码绑定；不声称测量通过。
 - 不带跳过选项的新实验仍可执行原有教师资格流程，失败只关闭对应教师辅助项。

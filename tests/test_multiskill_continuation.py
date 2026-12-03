@@ -118,3 +118,112 @@ def test_resume_from_local_round_after_source_is_archived(branch):
     assert continuation.continuation_source(target) == source
     assert continuation.prepare_continuation(target, config, source) is None
     assert LearningBudget(target, config).can_reserve(4096 * 48, 'A')
+
+
+@pytest.fixture
+def exhausted_branch(branch):
+    # Use an on-disk checkpoint predating the profile and motor curriculum fields.
+    project, target, original, config = branch
+    old = replace(config, num_envs=8096)
+    ledger = LearningBudget(project, old)
+    final_block = 200 * old.num_envs * old.rollout
+    ledger.reserve_step('remaining-200', final_block, 'A')
+    ledger.mark_executed('remaining-200')
+    ledger.record_round_update('final-update', 'A', final_block)
+    assert not ledger.can_reserve(1, 'A')
+    state = torch.load(original, map_location='cpu', weights_only=False)
+    state['config'].pop('training_profile', None)
+    arm = original.parent
+    old_identity = {key: state[key] for key in ('schema', 'recipe', 'config', 'code_sha256',
+                                                 'teachers', 'packages', 'gpu_uuid', 'initial_curriculum')}
+    atomic_json(arm / 'identity.json', old_identity)
+    curriculum = dict(stage='A', level=0, completed_rounds=500, stage_rounds=500, exhausted=True,
+        qualifying_streak=0, last_evaluation_round=500, history=[
+            dict(round=i, passed=False, before=dict(stage='A', level=0), after=dict(stage='A', level=0))
+            for i in (400, 500)])
+    state.update(curriculum=curriculum, completed_rounds=500, accounting=ledger.report())
+    state['learner'] = dict(last_round=500, optimizer={'moment': torch.tensor([23.])})
+    source = arm / 'round_000500_002.pt'
+    torch.save(state, source)
+    atomic_json(source.with_suffix('.sha256.json'), dict(sha256=sha256(source)))
+    return project, target, source, replace(config, training_profile='recovery-v1', rounds=5000)
+
+
+def test_legacy_exhaustion_migrates_once_and_preserves_learning_history(exhausted_branch):
+    import json
+    from src.tasks.velocity.multiskill.spec import PROJECT_SAMPLE_CAP
+
+    project, target, source, config = exhausted_branch
+    old = torch.load(source, map_location='cpu', weights_only=False)
+    source_hash = sha256(source)
+    state = continuation.prepare_continuation(target, config, source)
+    assert state['training_upgrade'] == 'legacy-to-recovery-v1'
+    assert state['curriculum'] == dict(old['curriculum'], exhausted=False, motor_level=0,
+                                      training_profile='recovery-v1')
+    assert state['curriculum']['last_evaluation_round'] == 500
+    assert state['env']['training_profile'] == 'recovery-v1'
+    assert state['env']['curriculum'] == dict(stage='A', level=0, motor_level=0)
+    assert state['env']['episode_ids'] == old['env']['episode_ids'][:4096]
+    assert state['env']['role_cursors'] == old['env']['role_cursors']
+    assert state['accounting'] == old['accounting']
+    assert torch.equal(state['learner']['optimizer']['moment'], old['learner']['optimizer']['moment'])
+    receipt = json.loads((target / 'continuation.json').read_text())
+    assert (receipt['source_training_profile'], receipt['target_training_profile']) == ('legacy', 'recovery-v1')
+    assert receipt['curriculum'] == old['curriculum']
+    rollout = config.num_envs * config.rollout
+    inherited = old['accounting']['charged']['learning:heuristic/A']
+    assert receipt['training_objective_change'] == dict(source_total_round_limit=4000, target_total_round_limit=5000,
+        source_a_round_limit=500, target_a_round_limit=1500, additional_a_rounds=1000,
+        additional_a_samples=1000 * rollout)
+    assert receipt['historical_learning']['learning:heuristic/A'] == inherited
+    ledger = LearningBudget(target, config)
+    assert ledger.limits(ledger.totals(), 'A') == dict(
+        stage=(inherited, inherited+1000*rollout), arm=(inherited, inherited+4500*rollout),
+        project=(inherited, PROJECT_SAMPLE_CAP))
+    curriculum = Curriculum.from_state(state['curriculum'], training_profile='recovery-v1')
+    curriculum.advance_round()
+    assert curriculum.completed_rounds == curriculum.stage_rounds == 501
+    ledger.reserve_step('recovery-501', rollout, 'A')
+    ledger.mark_executed('recovery-501')
+    ledger.record_round_update('recovery-501-update', 'A', rollout)
+    assert ledger.can_reserve(999 * rollout, 'A')
+    assert not ledger.can_reserve(999 * rollout + 1, 'A')
+    with pytest.raises(ValueError, match='different training configuration'):
+        LearningBudget(target, replace(config, training_profile='legacy', rounds=4000))
+
+    local = target / 'arms' / config.perception / 'round_000501_000.pt'
+    local.parent.mkdir(parents=True)
+    torch.save(dict(state, curriculum=curriculum.state_dict(), completed_rounds=501,
+                    accounting=ledger.report()), local)
+    atomic_json(local.with_suffix('.sha256.json'), dict(sha256=sha256(local)))
+    assert sha256(source) == source_hash
+    project.rename(project.with_name('archive'))
+    assert continuation.prepare_continuation(target, config, source) is None
+    assert ledger.charged() == inherited + rollout
+    assert EvaluationCosts(target / 'evaluation_costs.jsonl').report()['uncertain_samples'] == 20
+
+
+def test_training_profile_upgrade_rejects_unevaluated_source_and_unrelated_config(exhausted_branch):
+    _, target, source, config = exhausted_branch
+    with pytest.raises(ValueError, match='profile transition'):
+        continuation.prepare_continuation(target, replace(config, seed=7), source)
+    with pytest.raises(ValueError, match='profile transition'):
+        continuation.prepare_continuation(target, replace(config, rounds=4000), source)
+    from_checkpoint = torch.load(source, map_location='cpu', weights_only=False)
+    from_checkpoint['curriculum']['last_evaluation_round'] = 400
+    torch.save(from_checkpoint, source)
+    atomic_json(source.with_suffix('.sha256.json'), dict(sha256=sha256(source)))
+    with pytest.raises(ValueError, match='evaluated legacy A/0 round-500'):
+        continuation.prepare_continuation(target, config, source)
+    assert not (target / 'continuation.json').exists()
+    assert not (target / 'learning_costs.jsonl').exists()
+
+
+def test_legacy_source_with_missing_profile_can_continue_legacy_without_upgrade(exhausted_branch):
+    _, target, source, config = exhausted_branch
+    cfg = replace(config, training_profile='legacy', rounds=4000)
+    state = continuation.prepare_continuation(target, cfg, source)
+    assert 'training_upgrade' not in state
+    assert state['curriculum']['exhausted']
+    assert state['curriculum']['last_evaluation_round'] == 500
+    assert not LearningBudget(target, cfg).can_reserve(1, 'A')

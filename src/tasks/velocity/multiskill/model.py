@@ -162,14 +162,20 @@ class LocalPerception(nn.Module):
 class MultiskillActorCritic(V10ActorCritic):
     architecture_version = 'a2-multiskill-r4-perfoot-local-v1'
 
-    def __init__(self,perception_arm='fpm'):
+    def __init__(self,perception_arm='fpm', training_profile='legacy'):
         if perception_arm not in ARMS:
             raise ValueError('unknown R4 perception arm')
+        if training_profile not in ('legacy', 'recovery-v1'):
+            raise ValueError('unknown R4 training profile')
         super().__init__()
+        self.training_profile = training_profile
         self.actor.new_perception = map_encoder() if perception_arm=='full' else LocalPerception()
         self.critic_map_encoder = map_encoder()
         self.critic_normalizer = CalibratingCriticNormalizer()
         self.fpm = FootPredictor().eval().requires_grad_(False)
+        if training_profile == 'recovery-v1':
+            self.critic_task_fusion = nn.Linear(16, self.critic[0].out_features, bias=False)
+            nn.init.zeros_(self.critic_task_fusion.weight)
         self.register_buffer('perception_alpha',torch.tensor(0.))
         self.register_buffer('perception_version',torch.tensor(0,dtype=torch.long))
         self.register_buffer('perception_arm_code',torch.tensor(ARMS.index(perception_arm),dtype=torch.long))
@@ -202,6 +208,8 @@ class MultiskillActorCritic(V10ActorCritic):
         """Inputs used by each training consumer while this rollout's policy is fixed."""
         common = ('proprio', 'history', 'route_error')
         critic = common + ('privileged', 'full_heightmap')
+        if self.training_profile == 'recovery-v1':
+            critic += ('task_context',)
         legacy = ('heightmap',)
         new = (('published_heightmap',) if self.perception_arm == 'full' else
                ('future_xy', 'future_patches', 'support_xy', 'support_patches', 'event_score'))
@@ -298,8 +306,17 @@ class MultiskillActorCritic(V10ActorCritic):
         raw=self.critic_normalizer(torch.cat((obs['proprio'],obs['privileged']),-1))
         history=((obs['history']-self.critic_normalizer.mean[:45])/
                  self.critic_normalizer.var[:45].sqrt().clamp_min(1e-5)).clamp(-5,5)
-        return self.critic(torch.cat((raw,self.critic_map_encoder(obs['full_heightmap']),
-            self.critic_history_encoder(history),obs['route_error']),-1))
+        inputs = torch.cat((raw,self.critic_map_encoder(obs['full_heightmap']),
+            self.critic_history_encoder(history),obs['route_error']),-1)
+        if self.training_profile == 'legacy':
+            return self.critic(inputs)
+        context = obs.get('task_context')
+        if context is None or context.shape != (len(inputs), 16):
+            raise ValueError('recovery critic requires a [batch,16] task_context')
+        hidden = self.critic[0](inputs) + self.critic_task_fusion(context)
+        for index in range(1, len(self.critic)):
+            hidden = self.critic[index](hidden)
+        return hidden
 
     def set_training_round(self, number):
         phase = phase_for_round(number)
@@ -324,7 +341,7 @@ class MultiskillActorCritic(V10ActorCritic):
         self.critic_normalizer.calibrate(raw)
 
 
-def create_models(checkpoint=None, device='cpu',perception_arm='fpm'):
+def create_models(checkpoint=None, device='cpu',perception_arm='fpm', training_profile='legacy'):
     """Return a strict S1 transfer and its immutable, unmodified source teacher."""
     path = Path(spec.S1_PATH if checkpoint is None else checkpoint)
     with path.open('rb') as f:
@@ -337,7 +354,7 @@ def create_models(checkpoint=None, device='cpu',perception_arm='fpm'):
             or not torch.isfinite(value).all() for value in state.values()):
         raise ValueError('S1 checkpoint requires a complete finite model state')
     with torch.random.fork_rng(devices=[]):
-        model = MultiskillActorCritic(perception_arm)
+        model = MultiskillActorCritic(perception_arm, training_profile)
         teacher = V10ActorCritic()
     teacher.load_state_dict(state,strict=True)
     target=model.state_dict()
@@ -366,7 +383,7 @@ def load_inference_policy(state,device='cpu'):
     if metadata.get('contract')!=CONTRACT_SHA256 or metadata.get('arm') not in ARMS:
         raise ValueError('R4 perception sampling contract mismatch')
     with torch.random.fork_rng(devices=[]):
-        model=MultiskillActorCritic(metadata['arm'])
+        model=MultiskillActorCritic(metadata['arm'], state.get('config', {}).get('training_profile', 'legacy'))
     model.load_state_dict(state['model'],strict=True)
     if any(not torch.isfinite(value).all() for value in model.state_dict().values()):
         raise ValueError('nonfinite paired R4 checkpoint')

@@ -22,7 +22,9 @@ def parser():
     p.add_argument('--device', default='cuda:1')
     p.add_argument('--num-envs', type=int, default=8096)
     p.add_argument('--rollout', type=int, default=48)
-    p.add_argument('--rounds', type=int, default=4000)
+    p.add_argument('--rounds', type=int, default=None, help='Default: 4000 legacy, 5000 recovery-v1')
+    p.add_argument('--training-profile', choices=('legacy', 'recovery-v1'), default='legacy',
+        help='Explicit training objective/curriculum revision; recovery-v1 imports an exhausted A/0 round-500 checkpoint')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--threads', type=int, default=8)
     p.add_argument('--output', type=Path, default=ROOT / 'logs/a2_multiskill/r4_N8096', help='Shared project root; arm runs live under arms/<arm>')
@@ -43,6 +45,10 @@ def parser():
 
 
 def validate_arguments(args):
+    if args.rounds is None:
+        args.rounds = 5000 if args.training_profile == 'recovery-v1' else 4000
+    if args.training_profile == 'recovery-v1' and args.mode == 'pilot':
+        raise ValueError('recovery-v1 is a checkpoint continuation, not a new pilot')
     if args.threads < 1 or args.stop_after is not None and args.stop_after < 0:
         raise ValueError('positive thread count and nonnegative stop-after required')
     if args.pilot_only and args.mode != 'pilot':
@@ -155,7 +161,8 @@ def check_report(config, project):
     import torch
     from src.tasks.velocity.multiskill.model import create_models
     from src.tasks.velocity.multiskill.cases import build_manifest, manifest_summary
-    from src.tasks.velocity.multiskill.experiments import evaluation_budget_plan, build_manifest as experiment_manifest
+    from src.tasks.velocity.multiskill.experiments import (
+        evaluation_budget_plan, recovery_evaluation_budget_plan, build_manifest as experiment_manifest)
     from src.tasks.velocity.multiskill.spec import role_counts, PROJECT_SAMPLE_CAP
     from src.tasks.velocity.multiskill.state import identity
     expected = identity(config)
@@ -167,7 +174,10 @@ def check_report(config, project):
         support_patches=torch.zeros(1,4,3,5,5), future_xy=torch.zeros(1,4,2),
         support_xy=torch.zeros(1,4,2), event_score=torch.ones(1,4))
     for arm in ARMS:
-        model, teacher = create_models(device='cpu', perception_arm=arm)
+        model, teacher = create_models(device='cpu', perception_arm=arm,
+            **({'training_profile': config.training_profile} if config.training_profile != 'legacy' else {}))
+        if config.training_profile != 'legacy':
+            obs['task_context'] = torch.zeros(1,16)
         with torch.no_grad():
             if not torch.equal(model(obs), teacher(obs)):
                 raise RuntimeError(f'{arm}: alpha0 is not exactly the immutable S1 policy')
@@ -181,7 +191,12 @@ def check_report(config, project):
         models[arm] = dict(source_exact=True, initial_value_zero=True, alpha_one_forward_finite=True,
                            parameters=sum(p.numel() for p in model.parameters()))
         del model, teacher
-    budget = evaluation_budget_plan()
+    if config.training_profile == 'recovery-v1':
+        bound = Path(project) / 'evaluation_budget.json'
+        prior = json.loads(bound.read_text()) if bound.exists() else {}
+        budget = recovery_evaluation_budget_plan(prior.get('historical_charged', 0))
+    else:
+        budget = evaluation_budget_plan()
     if not budget['passed']:
         raise RuntimeError('frozen physical evaluation plan exceeds the project cap')
     suites = dict(final=manifest_summary(build_manifest('final')),
@@ -243,7 +258,8 @@ def main(argv=None):
     from src.tasks.velocity.multiskill.state import identity
     config = TrainConfig(num_envs=args.num_envs, rollout=args.rollout, seed=args.seed,
         rounds=args.rounds, device=args.device, diagnostic=args.diagnostic,
-        perception=args.perception or 'fpm', skip_teacher_evaluation=args.skip_teacher_evaluation).validate()
+        perception=args.perception or 'fpm', skip_teacher_evaluation=args.skip_teacher_evaluation,
+        training_profile=args.training_profile).validate()
     if args.mode == 'check':
         print(json.dumps(check_report(config, project), indent=2))
         return 0

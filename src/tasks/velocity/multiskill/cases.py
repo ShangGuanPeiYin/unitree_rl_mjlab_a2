@@ -264,7 +264,12 @@ def sample_command(rng):
     return [rng.uniform(-.5,.6),rng.uniform(-.25,.25),rng.uniform(-.5,.5)]
 
 
-def training_case(role, stage='A', level=0, rng=None, index=0):
+def training_case(role, stage='A', level=0, rng=None, index=0, *, training_profile='legacy',
+                  training_round=0, motor_level=0):
+    if training_profile not in ('legacy', 'recovery-v1') or motor_level not in (0, 1):
+        raise ValueError('invalid training profile or motor level')
+    if training_profile == 'recovery-v1':
+        return recovery_case(role, stage, level, rng, index, training_round, motor_level)
     rng = rng or random.Random(42)
     draw = rng.random()
     w = .8 if draw < .2 else 4. if draw < .4 else rng.uniform(.8,4.)
@@ -304,6 +309,33 @@ def training_case(role, stage='A', level=0, rng=None, index=0):
         row['command_schedule'] = [list(row['command'])] + [sample_command(rng) for _ in range(4)]
     row['terrain']['terrain_seed'] = training_seed_pool(row['terrain'])[index % 8]
     row['case_sha256'] = digest({k:v for k,v in row.items() if k!='case_sha256'})
+    return row
+
+
+def recovery_case(role, stage, level, rng, index, training_round, motor_level):
+    """Training-only motor lessons; all frozen evaluation cases stay unchanged."""
+    rng = rng or random.Random(42)
+    foundation = stage == 'A' and motor_level == 0
+    sampled_role = 'FLAT' if foundation and role in ('DOWN', 'ROUGH') else role
+    row = training_case(sampled_role, stage, level, rng, index)
+    if row['task'] in ('FLAT', 'ROUGH'):
+        commands = COMMANDS[:8] if foundation else COMMANDS
+        # Separate direction lessons with full command magnitudes. Each lane
+        # keeps its command until reset, including the short initial warmup.
+        command = list(commands[index % len(commands)])
+        if foundation and role == 'DOWN':
+            command = list(COMMANDS[2 + index % 2])
+        row.update(command=command, speed=command[0], resample_commands=False)
+        row.pop('command_schedule', None)
+    if row['task'] in ('FLAT', 'ROUGH', 'STAND'):
+        # True fresh episodes of differing lengths, never fabricated elapsed
+        # clocks or uncharged physics warmup. New draws also prevent resync.
+        row['training_episode_steps'] = rng.randint(240, 400)
+        row['max_steps'] = row['training_episode_steps']
+    if row['task'] == 'DOWN' and stage == 'A' and index % 2 == 0:
+        row['spawn_x'] = row['terrain']['N'] * row['terrain']['run'] + rng.uniform(.15, .25)
+    row.update(training_profile='recovery-v1', motor_level=motor_level)
+    row['case_sha256'] = digest({k:v for k,v in row.items() if k != 'case_sha256'})
     return row
 
 

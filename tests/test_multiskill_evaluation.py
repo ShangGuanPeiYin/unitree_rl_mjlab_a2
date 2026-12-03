@@ -150,6 +150,47 @@ def test_small_command_stall_cannot_pass_rmse_only():
     assert not result['passed'] and 'missing_directional_motion:WALK' in result['reasons']
 
 
+@pytest.mark.parametrize('task,kind,steps', [('FLAT','flat',240), ('ROUGH','rough',400)])
+def test_motion_lesson_grades_the_training_duration_and_tracking(task,kind,steps):
+    case = dict(find_case(task,kind), suite='train', training_profile='recovery-v1',
+                training_episode_steps=steps, max_steps=steps)
+    good = grade_case(case,motion_trace(case)[:steps])
+    assert good['passed'] and good['expected_steps'] == steps and good['grading_scope'] == 'recovery-v1-training-lesson'
+    bad = grade_case(case,motion_trace(case,actual_scale=0.)[:steps])
+    assert not bad['passed'] and 'missing_directional_motion:WALK' in bad['reasons']
+    short = grade_case(case,motion_trace(case)[:steps-1])
+    assert short['reasons'] == ['motion_duration']
+
+
+def test_short_stand_lesson_scores_the_last_half_and_requires_timely_stability():
+    case = dict(find_case('STAND'), suite='train', training_profile='recovery-v1',
+                training_episode_steps=241, max_steps=241)
+    rows = [frame(position=(case['spawn_x'],0.,.4)) for _ in range(241)]
+    good = grade_case(case,rows)
+    assert good['passed'] and good['segments'][0]['hold_scored'] == 121
+    # Missing one support on 13 of the final 121 steps puts four-foot support under 90%.
+    for row in rows[-13:]:
+        row['safe_support'][0] = False
+    assert grade_case(case,rows)['reasons'] == ['hold_mean_quality']
+    for row in rows[-13:]:
+        row['safe_support'][0] = True
+    for row in rows[:95]:
+        row['angular_velocity'] = [.3,0.,0.]
+    assert grade_case(case,rows)['passed']  # 25 consecutive stable steps end at step 120.
+    rows[95]['angular_velocity'] = [.3,0.,0.]
+    assert grade_case(case,rows)['reasons'] == ['late_stabilization']
+
+
+@pytest.mark.parametrize('suite,profile', [('dev','recovery-v1'),('final','recovery-v1'),
+                                          ('qualification','recovery-v1'),('train','legacy')])
+def test_short_lesson_fields_do_not_override_other_grading_contracts(suite,profile):
+    case = dict(find_case('STAND'),suite=suite,training_profile=profile,training_episode_steps=241)
+    rows = [frame(position=(case['spawn_x'],0.,.4)) for _ in range(1000)]
+    short = grade_case(case,rows[:241])
+    assert not short['passed'] and 'hold_duration' in short['reasons'] and 'grading_scope' not in short
+    assert grade_case(case,rows)['passed']
+
+
 def test_failure_wins_over_top_event_and_legacy_up_has_no_stand_requirement():
     case=find_case('UP','stairs')
     row=frame('CLIMB',case['command'],top_event=True)

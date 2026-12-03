@@ -257,3 +257,21 @@ def evaluation_budget_plan(batch_size=20):
         retries_never_refunded=True)
     result['plan_sha256']=cases.digest(result)
     return result
+
+
+def recovery_evaluation_budget_plan(historical_charged=0, batch_size=20):
+    """Upper bound for a single recovery arm, keeping every historical charge."""
+    definitions = [('recovery_A',10,cases.build_manifest('dev',stage='A',level=0)),
+        ('recovery_B',15,cases.build_manifest('dev',stage='B',level=3)),
+        ('recovery_C',20,cases.build_manifest('dev',stage='C',level=3)),
+        ('candidate_pressure',5,build_pressure_manifest()),('final',1,cases.build_manifest('final')),
+        ('pressure_final',1,build_pressure_manifest('final'))]
+    rows = {name:dict(calls=n,**cases.manifest_summary(manifest,batch_size)) for name,n,manifest in definitions}
+    future = sum(r['calls']*r['max_physical_samples'] for r in rows.values()) + ENGINEERING_SAMPLE_CAP
+    total = historical_charged + future
+    result = dict(protocol=PROTOCOL, training_profile='recovery-v1', passed=total <= EVALUATION_SAMPLE_CAP,
+        historical_charged=historical_charged, plans=rows, max_future_physical_samples=future,
+        max_physical_samples=total, limit=EVALUATION_SAMPLE_CAP,
+        remaining_retry_allowance=EVALUATION_SAMPLE_CAP-total, retries_never_refunded=True)
+    result['plan_sha256'] = cases.digest(result)
+    return result

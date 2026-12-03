@@ -5584,3 +5584,14 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 内存实测：两次训练本进程显存峰值均6412MiB，RSS最大7677669376字节；修复前相邻301轮RSS13932470272字节。原版首次forward探针显存增加2068MiB，包含PyTorch账外的Warp/CUDA Graph；历史OOM缺少当时逐PID数据，不能归因于单一进程。本次未复现真实OOM，未关闭CUDA Graph，也未恢复90%门槛。
 - 真机评估：303检查点做倒走/站立/两级下楼各1例，3485物理样本、约241秒、逐PID显存峰值576MiB；3例均valid，软件断言通过。站立成功；倒走仍跟踪不足，但正确记录完成且无物理失败；下楼仍超时、指令校验正常。complete_suite=false，未宣称技能达标。评价累计charged18066607、executed18066587，历史uncertain20保留，本次无新增。
 - 证据：新目录arms/heuristic/metrics.jsonl、bugfix_acceptance/gpu_evaluation_checks.json，/tmp/a2_bugfix_gpu{302,303}.memory.json、/tmp/a2_multiskill_bugfix_tests.log。已更新用户继续命令，当前从304轮继续、400轮开发评估。所有验收进程已退出；未自动启动长训练，未执行完整开发/终验或无关历史v10测试，权重与运行产物不上传。
+
+## 2026-12-03 按500轮失败分析实施recovery-v1课程并验收续训
+- 用户授权：“按照建议修改，然后给出训练命令”。原500轮因A阶段预算耗尽停止；400/500轮均只有66/120开发组通过，倒走/侧移/转向和下楼不足。新增显式recovery-v1单分支课程，旧默认legacy行为保留，原运行与检查点不覆盖。
+- 文件：scripts/train_a2_multiskill.py；multiskill/{accounting,cases,continuation,env,evaluation,experiments,learning,model,rewards,spec,tasks,train}.py；continuation/environment/evaluation/learning回归及新增test_multiskill_recovery_profile.py；R4运行/验收文档和本日志。
+- 奖励与课程：非UP训练去掉延迟质量失败惩罚和短教学回合终点奖，真实任务失败仍处罚；移动速度/转向误差按命令幅度归一化，DOWN有序支撑段首次进度奖累计最多1。UP原奖励完全保留。FLAT/ROUGH/STAND教学时长240–400步独立随机，命令全回合固定，训练短时长评分显式标记；正式dev/final时长和评分不变。A基础课程将DOWN/ROUGH槽用于平地弱方向，完整开发集六个纯倒走/侧移/转向组各18/20才解锁真实DOWN/ROUGH；不制造通过记录。
+- 学习：critic新增零初始化16维任务状态分支，actor接口不变；导入前后动作和初始价值逐项一致。策略/价值梯度分别裁剪到1；日志补充实际速度、RMSE、真实奖励项和终止原因。保留旧模型、49份已有Adam状态、随机状态、课程历史和费用，新增参数没有伪造历史优化器状态。
+- 恢复和预算：仅支持旧A/0第500轮耗尽状态显式迁移到独立新目录；A上限1500（含旧500），B/C为1500/2000，总5000。保留历史宽度偏移57600000，额外A学习预算196608000；学习A额度352512000。未来评价计划359404040，加历史23472247为382876287/500000000。账本复制、计划历史绑定、重复恢复均幂等；正式A0/C3/qualification/final清单SHA与修改前一致。
+- 软件验收：最终全部tests/test_multiskill*.py及tests/test_safe_cuda_capture.py共241 passed，131.69秒，仅已有torch.jit警告。CPU --mode check --training-profile recovery-v1 --num-envs4096通过；独立审核检查恢复命令、完整课程准入、UP奖励等价、短课评分、统计接线和预算哈希。git diff --check通过。源码指纹1ac26ba607b4084b21753d62ec034b1ca601b9f2880f649100c6032bb0f2e719。
+- 真实GPU验收：GPU1正式4096×48从500轮导入，完成501轮后退出，独立进程恢复完成502轮；每轮196608样本/20次PPO更新，学习新增charged=executed393216、pending/uncertain0。本进程显存峰值分别6450/6448MiB，RSS峰值最大7668244480字节，无CUDA/OOM错误。新目录recovery_v1_N4096_heuristic_from500，最新round_000502_001.pt SHA bf225112d41f5ce1919ea1177cb2eccc8bebe8cb8e31416769afb1eb53a69037；原500 SHA a360f0eb3a6639bc8002804ce65c5f42e8c801b141f1d743f5edd2e17a4a4788保持不变。
+- 工程短测：另从502模型运行24环境×48步×11轮，共12672工程样本，19个回合结束/重置，覆盖16维上下文、有限值PPO与强制motor_level=1的DOWN/ROUGH路径；只修改内存模型，不写正式进度、不当作自然晋级。逐PID显存峰值830MiB，退出0，源500/502与代码身份均再次核验不变。评价累计charged23484919/executed23484899，历史uncertain20不变；engineering累计456576，无新增uncertain。
+- 证据与边界：新目录recovery_acceptance/engineering.json、arms/heuristic/metrics.jsonl；/tmp/a2_recovery{501,502,_engineering}.memory.json、/tmp/a2_recovery_v1_final_tests.log。当前命令从503继续，下一完整dev为600。没有执行新策略完整开发/最终验收或长期收敛测试，不宣称弱技能已学会。验收进程已退出，未自动启动长训练，GPU0/main未改，权重及运行产物不入Git。

@@ -12,7 +12,7 @@ from src.tasks.velocity.v10.checkpoint import (
     atomic_json, release_host_memory, sha256, state_fingerprint,
 )
 from .accounting import LearningBudget
-from .spec import Curriculum, STAGE_LIMITS, PILOT_ROUNDS, EVALUATION_SAMPLE_CAP
+from .spec import Curriculum, STAGE_LIMITS, PILOT_ROUNDS, EVALUATION_SAMPLE_CAP, stage_limits
 from .resources import ResourceMonitor
 from .state import (bind_run, identity, load_checkpoint, recover_latest, save_checkpoint,
                     point_checkpoint, rng_state, restore_rng, seed_selected)
@@ -70,12 +70,25 @@ def verify_metric_checkpoint(row, expected, ledger):
 
 
 def bind_project(config, project, gpu, *, continuation=False):
-    from .experiments import evaluation_budget_plan
+    from .experiments import evaluation_budget_plan, recovery_evaluation_budget_plan
     expected = identity(config, gpu=gpu)
     expected['config'] = {k: v for k, v in expected['config'].items() if k != 'perception'}
     expected['kind'] = 'r4-checkpoint-continuation-project' if continuation else 'r4-three-arm-project'
     bind_run(project, expected)
-    budget = evaluation_budget_plan()
+    if config.training_profile == 'recovery-v1':
+        existing = read_json(Path(project) / 'evaluation_budget.json', {})
+        historical = existing.get('historical_charged', 0)
+        bound = existing.get('historical_bound', False)
+        if not bound and (Path(project) / 'evaluation_costs.jsonl').exists():
+            from .evaluation import EvaluationCosts
+            historical = EvaluationCosts(Path(project) / 'evaluation_costs.jsonl').report()['charged_samples']
+            bound = True
+        budget = recovery_evaluation_budget_plan(historical)
+        budget['historical_bound'] = bound
+        from .cases import digest
+        budget['plan_sha256'] = digest({k:v for k,v in budget.items() if k != 'plan_sha256'})
+    else:
+        budget = evaluation_budget_plan()
     if not budget['passed']:
         raise ValueError('planned evaluation cost exceeds its frozen ceiling')
     atomic_json(Path(project) / 'evaluation_budget.json', budget)
@@ -219,9 +232,23 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     project = Path(project) if project is not None else output.parent.parent
     bind_project(config, project, gpu, continuation=continue_from is not None)
     continuation_state = None
+    if config.training_profile != 'legacy' and (pilot or selection or continue_from is None) and not config.diagnostic:
+        raise ValueError('recovery profile requires an explicit single-arm continuation')
     if continue_from is not None:
         from .continuation import prepare_continuation
         continuation_state = prepare_continuation(project, config, continue_from, gpu=gpu)
+        if config.training_profile == 'recovery-v1':
+            # Bind the new plan after the immutable source journals are copied.
+            from .experiments import recovery_evaluation_budget_plan
+            budget = read_json(project / 'evaluation_budget.json', {})
+            if not budget.get('historical_bound', False):
+                budget = recovery_evaluation_budget_plan(EvaluationCosts(project / 'evaluation_costs.jsonl').report()['charged_samples'])
+                if not budget['passed']:
+                    raise ValueError('inherited evaluation cost plus recovery plan exceeds the project cap')
+                budget['historical_bound'] = True
+                from .cases import digest
+                budget['plan_sha256'] = digest({k:v for k,v in budget.items() if k != 'plan_sha256'})
+                atomic_json(project / 'evaluation_budget.json', budget)
     continuation_round = (read_json(project / 'continuation.json')['completed_rounds']
                           if continue_from is not None else None)
     expected = identity(config, gpu=gpu)
@@ -235,7 +262,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     env = model = learner = teachers = frozen_s1 = None
     pending_env_state = None
     qualification = None
-    curriculum = Curriculum(stage=diagnostic_stage, level=diagnostic_level)
+    curriculum = Curriculum(stage=diagnostic_stage, level=diagnostic_level, training_profile=config.training_profile)
     checkpoint, reason = None, 'not_started'
     last_audit = {}
     previous_seconds = read_json(output / 'active_time.json', {}).get('seconds', 0.)
@@ -257,7 +284,8 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
         random_state = rng_state(config.device) if state is not None else None
         result = MultiskillEnv(num_envs=config.num_envs, seed=config.seed, device=config.device,
             curriculum=state.get('curriculum', curriculum.environment_config()) if state else curriculum.environment_config(),
-            perception=config.perception)
+            perception=config.perception,
+            **({'training_profile': config.training_profile} if config.training_profile != 'legacy' else {}))
         if state:
             result.load_state_dict(state)
         result.set_curriculum(**curriculum.environment_config())
@@ -312,6 +340,9 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             report = evaluate(suite)
             if suite != 'dev':
                 continue
+            if curriculum.assess_motor(report):
+                emit('motor_curriculum_unlocked', round=number, motor_level=curriculum.motor_level,
+                    evidence=str(directory / 'dev/result.json'))
             gate = report['passed'] and last_audit.get('evidence_ready', config.perception != 'fpm')
             decision = curriculum.assess(gate)
             if decision['changed']:
@@ -364,7 +395,8 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                     excluded_qualification_seconds += time.monotonic()-qualification_begin
                 emit('teacher_auxiliary_domains', qualification=qualification)
             seed_selected(config.seed, config.device)
-            model, frozen_s1 = create_models(device=config.device, perception_arm=config.perception)
+            model, frozen_s1 = create_models(device=config.device, perception_arm=config.perception,
+                **({'training_profile': config.training_profile} if config.training_profile != 'legacy' else {}))
             learner = MultiskillLearner(model, seed=config.seed, microbatch=config.microbatch)
             teachers = TeacherBank(s1=frozen_s1, qualification=qualification, device=config.device,
                 identity=qualification['binding'] if qualification else None)
@@ -372,6 +404,9 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             if saved is None and continuation_state is not None:
                 saved = continuation_state
                 saved['qualification'] = qualification
+                if saved.get('training_upgrade') == 'legacy-to-recovery-v1':
+                    from .learning import upgrade_legacy_checkpoint
+                    saved = upgrade_legacy_checkpoint(saved, model)
             continuation_state = None
             if saved and selection and saved['curriculum']['stage'] == 'A':
                 selected = selection['winner']
@@ -382,7 +417,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             if saved:
                 if saved.get('qualification') != qualification:
                     raise ValueError('teacher qualification changed since checkpoint')
-                curriculum = Curriculum.from_state(saved['curriculum'])
+                curriculum = Curriculum.from_state(saved['curriculum'], training_profile=config.training_profile)
             elif selection:
                 raise ValueError('winner checkpoint is missing')
             stop = min(config.rounds, PILOT_ROUNDS if pilot else config.rounds,
@@ -414,7 +449,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
 
             while curriculum.completed_rounds < stop:
                 evaluate_due()
-                if curriculum.stage_rounds >= STAGE_LIMITS[curriculum.stage]:
+                if curriculum.stage_rounds >= stage_limits(config.training_profile)[curriculum.stage]:
                     reason = 'completed_curriculum' if curriculum.stage == 'C' else 'stage_budget_exhausted'
                     break
                 if not ledger.can_reserve(config.num_envs*config.rollout, curriculum.stage):
