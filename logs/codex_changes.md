@@ -5595,3 +5595,13 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 真实GPU验收：GPU1正式4096×48从500轮导入，完成501轮后退出，独立进程恢复完成502轮；每轮196608样本/20次PPO更新，学习新增charged=executed393216、pending/uncertain0。本进程显存峰值分别6450/6448MiB，RSS峰值最大7668244480字节，无CUDA/OOM错误。新目录recovery_v1_N4096_heuristic_from500，最新round_000502_001.pt SHA bf225112d41f5ce1919ea1177cb2eccc8bebe8cb8e31416769afb1eb53a69037；原500 SHA a360f0eb3a6639bc8002804ce65c5f42e8c801b141f1d743f5edd2e17a4a4788保持不变。
 - 工程短测：另从502模型运行24环境×48步×11轮，共12672工程样本，19个回合结束/重置，覆盖16维上下文、有限值PPO与强制motor_level=1的DOWN/ROUGH路径；只修改内存模型，不写正式进度、不当作自然晋级。逐PID显存峰值830MiB，退出0，源500/502与代码身份均再次核验不变。评价累计charged23484919/executed23484899，历史uncertain20不变；engineering累计456576，无新增uncertain。
 - 证据与边界：新目录recovery_acceptance/engineering.json、arms/heuristic/metrics.jsonl；/tmp/a2_recovery{501,502,_engineering}.memory.json、/tmp/a2_recovery_v1_final_tests.log。当前命令从503继续，下一完整dev为600。没有执行新策略完整开发/最终验收或长期收敛测试，不宣称弱技能已学会。验收进程已退出，未自动启动长训练，GPU0/main未改，权重及运行产物不入Git。
+
+## 2026-12-05 适配自动升级后的NVIDIA驱动环境并验收原目录续训
+- 用户要求：“按照环境修改项目，然后给我继续训练的命令”。内核580.178.04与系统580.196.07用户库不匹配，原774轮保存前NVML失败；原773检查点完整，失败轮已消耗费用保留。
+- 文件：新增scripts/with_matched_cuda_driver.py、scripts/nvidia_runtime_580.178.04.json、tests/test_matched_cuda_driver.py；更新R4运行/验证文档及本条日志。没有修改训练src、原CLI、模型、任务、奖励、评估或已绑定源码身份。
+- 实现：新入口先独立探测CUDA/NVML/EGL，系统可用就使用系统，失败才选当前内核精确版本的私有库；入口内固定完整manifest SHA，逐库验SHA、内部链接和实际加载路径，拒绝缺失/版本混用/不完整库。execve在GPU导入前传入进程局部LD_LIBRARY_PATH/EGL配置，原安全捕获、参数、信号、PID、退出码和GPU UUID/执行锁仍生效。CPU check/help不探GPU；清除遗留的本项目旧库环境后重试系统，修复原CLI缩写与空格路径边界。
+- 库来源：Canonical签名快照20261001T000000Z jammy-updates amd64，Ubuntu归档key F6ECB3762474EDA9D21B7022871920D1991BC93C；逐级验InRelease、Packages.xz及compute/gl/extra三包SHA后解出13个ELF、13个相对链接和EGL配置。持久目录logs/nvidia_runtime/580.178.04原子发布，manifest SHA 8bba21f23485ed8c257633a4bb2c8b89cfa5a903d2cc2ae556d85c0c9e0a076a；仅小清单入Git，二进制和下载产物忽略。不安装系统包、不改自动更新、不卸载模块、不重启、不杀其他任务。
+- 软件验收：新入口34项与原安全捕获11项合计45 passed（0.13秒），含真实exec同PID/退出37与库校验失败阻止训练。独立交叉审查通过，git diff --check通过。代码指纹重新计算仍为1ac26ba607b4084b21753d62ec034b1ca601b9f2880f649100c6032bb0f2e719，与原identity完全相同；未重跑未改动的全部算法测试。
+- 真机验收：两次从清除库覆盖的环境启动，系统NVML错误18后自动选匹配库；GPU1正常执行4096×48的774轮，再独立进程恢复775轮。各196608样本/20次PPO更新、退出0，无CUDA或遥测错误；本进程显存峰值6452/6450MiB，同卡其他进程2478MiB，RSS峰值最大7670398976字节。学习新增charged=executed393216、pending/uncertain0，heuristic/A累计210167808，旧774已花费用不清零。
+- 检查点：原773 SHA 6c19ad3a7c38e1464f7dc7d2a9f2fc8799215bd4afb105cfd747f938d9207878不变；当前round_000775_001.pt SHA 718030d178815a349bb05ecf4f25ca31d0f20afd30fa6fa75dcc37f5fcf160d0。继续命令从776开始，下次完整dev800。凭据为原运行目录driver_acceptance/20261205.json、logs/cuda_driver_runtime/及/tmp/a2_driver_resume{774,775}.memory.json。
+- 边界：未自动启动长训练，未做新技能完整开发/最终验收，不宣称策略达标；原其他任务和未提交的视频记录保留。当前机器私有库已部署，其他机器缺缓存或出现未经审核的新内核版本时明确退出，不能假定复制脚本即完成部署。

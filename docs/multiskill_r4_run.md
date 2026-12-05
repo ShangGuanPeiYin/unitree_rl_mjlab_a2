@@ -68,7 +68,7 @@ env -u DISPLAY MUJOCO_GL=egl python -u scripts/with_safe_cuda_capture.py \
 ```bash
 conda activate a2
 cd ~/research/unitree_rl_mjlab_a2_multiskill
-env -u DISPLAY MUJOCO_GL=egl OMP_NUM_THREADS=2 python -u scripts/with_safe_cuda_capture.py \
+env -u DISPLAY MUJOCO_GL=egl OMP_NUM_THREADS=2 python -u scripts/with_matched_cuda_driver.py \
   --mode train --skip-teacher-evaluation \
   --training-profile recovery-v1 \
   --device cuda:1 --num-envs 4096 --rollout 48 --seed 42 --threads 2 \
@@ -79,8 +79,11 @@ env -u DISPLAY MUJOCO_GL=egl OMP_NUM_THREADS=2 python -u scripts/with_safe_cuda_
 重复执行会恢复新目录的最新检查点。`continuation.json` 记录来源 SHA256、目标配置和来源配置变更、
 课程和账本快照。此前学习与评估费用带入新账本，剩余轮数按每轮 196608 样本计算。
 旧检查点的源码身份在迁移记录中保留，迁移后的检查点使用当前代码身份。
-本机已完成第501、502轮实机验收，最新保存为 `round_000502_001.pt`；
-现在执行上述命令会从第503轮继续。验收细节见 [验证记录](multiskill_r4_validation.md)。
+本机已完成第501、502轮实机验收，此后继续训练至773轮。
+2026-12-04驱动更新导致774轮保存前退出，已执行费用保留；上述命令始终取新目录的
+最新完整检查点恢复。验收细节及当前保存进度见 [验证记录](multiskill_r4_validation.md)。
+12月5日新驱动入口已实测完成774轮及独立进程恢复775轮，当前最新
+`round_000775_001.pt`；现在执行上述命令从776轮继续，下次完整开发集评估为800轮。
 
 新配置的A阶段上限为1500轮（包含已有500轮），B/C仍为1500/2000轮，
 总上限5000轮；仍需连续两次正式开发评估通过才晋级。新增A预算为
@@ -98,6 +101,37 @@ FLAT/ROUGH/STAND教学回合独立随机为240–400步，命令在整个回合�
 critic额外读取阶段、时钟、下楼进度和质量状态，actor输入不变；策略/价值梯度分别裁剪。
 逐任务日志增加实际速度、RMSE、奖励分项、终止原因和两类梯度范数。
 正式dev/final的案例、时长和通过门槛保持原定义。
+
+### 驱动自动更新后的运行入口
+
+2026-12-04系统用户库升级至580.196.07，但内核仍加载580.178.04，导致NVML及
+CUDA初始化失败。新的 `with_matched_cuda_driver.py` 先检查系统CUDA/NVML/EGL，
+可用时直接使用系统；不可用时只选择与当前内核版本精确一致、清单和文件哈希全部
+通过的项目私有运行库，再通过新解释器执行原 `with_safe_cuda_capture.py`。
+两层入口均不改变训练代码指纹、模型、评分、账本或GPU执行锁。
+
+本机匹配库已从Ubuntu签名归档验证并部署到
+`logs/nvidia_runtime/580.178.04`。该目录独立于临时播放目录，重启或清理 `/tmp`
+不影响它；系统驱动恢复一致后入口优先使用系统，并移除环境中遗留的本项目库路径。
+本入口只调整当前训练进程及其子进程的库搜索路径，不安装/回退系统包、不卸载内核模块、
+不重启或终止其他任务。物理GPU UUID绑定和原资源遥测继续执行。
+
+仅检查驱动可运行性，不启动训练：
+
+```bash
+python scripts/with_matched_cuda_driver.py --probe-only
+```
+
+可用 `--driver-dir /已验证目录` 显式指定匹配库；清单必须与入口内批准哈希一致，
+且CUDA/NVML实际加载路径必须位于该目录。`--help`、`--mode check` 保留纯CPU行为。
+每次GPU启动的库版本、实测GPU、实际加载路径及入口哈希写入
+`logs/cuda_driver_runtime/`；CUDA捕获兼容凭据仍写入 `logs/cuda_capture_guard/`。
+
+可复核的来源及逐文件清单见
+[`scripts/nvidia_runtime_580.178.04.json`](../scripts/nvidia_runtime_580.178.04.json)：
+Canonical 20261001T000000Z jammy-updates签名快照中的compute、gl、extra三个amd64包。
+二进制库不提交Git；其他机器缺少匹配缓存或遇到未审核驱动版本时会明确退出，不能
+仅复制启动脚本就假定已部署运行库。清单缺失、内容被改、实际CUDA失败也不会绕过检查。
 
 当前评分逐段统计原地转向漂移，并核验下楼及连续任务返程的指令。
 评估记录同时提供 `task_completed`、`physical_failure`、`timeout` 和质量失败原因。

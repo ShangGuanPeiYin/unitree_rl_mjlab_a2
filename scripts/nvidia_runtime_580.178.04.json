@@ -1,0 +1,67 @@
+{
+  "driver_version": "580.178.04",
+  "files": {
+    "egl_vendor.json": "9e6f14afaa7523370ad96e6675d3357441ee3985e60405cb3e0ced30b2ddaf76",
+    "libEGL_nvidia.so.0": "01f706b4729b92d202c307427d46812e0d04dc507ac04381e695f10442f0a9e5",
+    "libEGL_nvidia.so.580.178.04": "01f706b4729b92d202c307427d46812e0d04dc507ac04381e695f10442f0a9e5",
+    "libGLESv2_nvidia.so.2": "2a8453cc293a986b885579364afe02dba3016cc7ace6cda25e148f67a1632632",
+    "libGLESv2_nvidia.so.580.178.04": "2a8453cc293a986b885579364afe02dba3016cc7ace6cda25e148f67a1632632",
+    "libGLX_nvidia.so.0": "4d3090cb334b8ddbfb4a65607539da23665183520081ff4951975c645d7b1aa2",
+    "libGLX_nvidia.so.580.178.04": "4d3090cb334b8ddbfb4a65607539da23665183520081ff4951975c645d7b1aa2",
+    "libcuda.so": "dcdf334aeb177c95b3385b797c9b871d03a287895713c6d107f79096b0985aa9",
+    "libcuda.so.1": "dcdf334aeb177c95b3385b797c9b871d03a287895713c6d107f79096b0985aa9",
+    "libcuda.so.580.178.04": "dcdf334aeb177c95b3385b797c9b871d03a287895713c6d107f79096b0985aa9",
+    "libnvidia-allocator.so": "c222e2bfc91d0ae496b35aca28533a964b2131334bd72c55dbb17a71cf9595dd",
+    "libnvidia-allocator.so.1": "c222e2bfc91d0ae496b35aca28533a964b2131334bd72c55dbb17a71cf9595dd",
+    "libnvidia-allocator.so.580.178.04": "c222e2bfc91d0ae496b35aca28533a964b2131334bd72c55dbb17a71cf9595dd",
+    "libnvidia-eglcore.so.580.178.04": "835d19ba22d4fccc79ccaa947c9f55f0807c68e503a92b0fcb86faf3a8708d0f",
+    "libnvidia-glcore.so.580.178.04": "6fbbe7ec91424179b061670e003ba8f86b599d1a533e8245efbbfbaba2433e82",
+    "libnvidia-glsi.so.580.178.04": "678488be96f92bff620570da44ee53ee93c7c667a8c7cbe1044f88ab4f0f638d",
+    "libnvidia-gpucomp.so.580.178.04": "0334f98aef57fb9f0fc16a404f01a09f4f1a644daa0a769cc4b2162372b9d12a",
+    "libnvidia-ml.so": "451ad740fe549ed7023570fda15ba2762f6fb29ea50afe468b0eb5e74246a4c1",
+    "libnvidia-ml.so.1": "451ad740fe549ed7023570fda15ba2762f6fb29ea50afe468b0eb5e74246a4c1",
+    "libnvidia-ml.so.580.178.04": "451ad740fe549ed7023570fda15ba2762f6fb29ea50afe468b0eb5e74246a4c1",
+    "libnvidia-nvvm.so": "88a30b0e7ab360f7a6ba6845cfc9666fa2f7e0f50191c5efa62a4a90aa683a81",
+    "libnvidia-nvvm.so.4": "88a30b0e7ab360f7a6ba6845cfc9666fa2f7e0f50191c5efa62a4a90aa683a81",
+    "libnvidia-nvvm.so.580.178.04": "88a30b0e7ab360f7a6ba6845cfc9666fa2f7e0f50191c5efa62a4a90aa683a81",
+    "libnvidia-ptxjitcompiler.so": "9184b44172455ae00b603fd5318258f99c0a5cbdccd4fe1eeb1654a1bad9c9f1",
+    "libnvidia-ptxjitcompiler.so.1": "9184b44172455ae00b603fd5318258f99c0a5cbdccd4fe1eeb1654a1bad9c9f1",
+    "libnvidia-ptxjitcompiler.so.580.178.04": "9184b44172455ae00b603fd5318258f99c0a5cbdccd4fe1eeb1654a1bad9c9f1",
+    "libnvidia-tls.so.580.178.04": "d89154e37ac9108fd718683c1a287a2adac333633dc6d0a917833146408ecea9"
+  },
+  "schema": "a2-nvidia-runtime-v1",
+  "source": {
+    "architecture": "amd64",
+    "distribution": "Ubuntu 22.04 jammy-updates",
+    "inrelease": {
+      "keyring": "/usr/share/keyrings/ubuntu-archive-keyring.gpg",
+      "sha256": "5d154c58ef3090c747267371cf34daf0e832e239460cb0a71babfd4a3150c512",
+      "signer_fingerprint": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/dists/jammy-updates/InRelease"
+    },
+    "package_version": "580.178.04-0ubuntu0.22.04.1",
+    "packages": {
+      "libnvidia-compute-580_580.178.04-0ubuntu0.22.04.1_amd64.deb": {
+        "bytes": 60010442,
+        "sha256": "de37b454a2f63c30c7cae3eef7e506356e4654706963029246d45b6b341025c7",
+        "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/restricted/n/nvidia-graphics-drivers-580/libnvidia-compute-580_580.178.04-0ubuntu0.22.04.1_amd64.deb"
+      },
+      "libnvidia-extra-580_580.178.04-0ubuntu0.22.04.1_amd64.deb": {
+        "bytes": 79534,
+        "sha256": "7d456ab21458226e71fec90940a612440b5c160bf5fe0b1e565e1952dd7881fa",
+        "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/restricted/n/nvidia-graphics-drivers-580/libnvidia-extra-580_580.178.04-0ubuntu0.22.04.1_amd64.deb"
+      },
+      "libnvidia-gl-580_580.178.04-0ubuntu0.22.04.1_amd64.deb": {
+        "bytes": 173469562,
+        "sha256": "31987a1d9d29e01b88516915b3da21561575fcca9ed2236d871889ef61ef1044",
+        "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/restricted/n/nvidia-graphics-drivers-580/libnvidia-gl-580_580.178.04-0ubuntu0.22.04.1_amd64.deb"
+      }
+    },
+    "packages_index": {
+      "bytes": 6663400,
+      "sha256": "f2e975ab2c991ffc6cc84abc3351b864639668b04c00300c99ab51ef53fdce1d",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/dists/jammy-updates/restricted/binary-amd64/Packages.xz"
+    },
+    "snapshot": "20261001T000000Z"
+  }
+}
