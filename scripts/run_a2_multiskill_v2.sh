@@ -32,12 +32,11 @@ run_worker() {
     while :; do
         read -r index free_mib <<<"$(nvidia-smi --id="$uuid" --query-gpu=index,memory.free --format=csv,noheader,nounits | tr -d ',')"
         [[ $index == 1 && $free_mib =~ ^[0-9]+$ ]] || { echo 'GPU identity or telemetry invalid'; exit 1; }
-        host_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-        if (( free_mib >= 9216 && host_kib >= 18874368 )) &&
+        if (( free_mib >= 9216 )) &&
                 flock -n "${TMPDIR:-/tmp}/a2_physical_${uuid}.lock" true; then
             break
         fi
-        echo "$(date -Is) [V2] 等待执行锁或可用资源 GPU1=${free_mib}MiB 主机=$((host_kib/1024))MiB"
+        echo "$(date -Is) [V2] 等待执行锁或空闲显存 GPU1=${free_mib}MiB"
         sleep 60
     done
     # The worker itself obtains and holds the authoritative lease during execution.

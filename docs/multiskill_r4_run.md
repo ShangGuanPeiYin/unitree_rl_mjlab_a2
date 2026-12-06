@@ -8,7 +8,7 @@
 
 ## Recovery V2 从第 800 轮续训
 
-[设计、分组、阈值及验收](multiskill_recovery_v2_sds.md) 记录本次联合实验。旧版第 800 轮必须先用其绑定源码 08ea847 完成开发评估，保留原目录及账本。结束 V1 后使用 V2 源码启动。首次启动从旧目录 latest.pt 读取评估后检查点。每个新进程都要等到 GPU 1 空闲显存至少 9 GiB、主机可用内存至少 18 GiB 且执行锁可用。
+[设计、分组、阈值及验收](multiskill_recovery_v2_sds.md) 记录本次联合实验。旧版第 800 轮必须先用其绑定源码 08ea847 完成开发评估，保留原目录及账本。结束 V1 后使用 V2 源码启动。首次启动从旧目录 latest.pt 读取评估后检查点。GPU 1 空闲显存至少 9 GiB 且执行锁可用时启动。启动前不检查主机可用内存。运行时沿用项目原有的 8 GiB 保护，触发后报错退出。
 
 ```bash
 cd ~/research/unitree_rl_mjlab_a2_multiskill
