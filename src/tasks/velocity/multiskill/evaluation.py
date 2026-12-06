@@ -21,6 +21,7 @@ import uuid
 import numpy as np
 
 from . import cases
+from .curriculum_v2 import motion_at
 
 PROTOCOL = 'a2-multiskill-r4-grader-v1'
 DT = .02
@@ -79,11 +80,15 @@ class EpisodeMetrics:
     """Streaming independent grader; memory is bounded per environment."""
     def __init__(self,case):
         self.case = copy.deepcopy(case)
-        self.training_lesson = (case.get('suite') == 'train' and case.get('training_profile') == 'recovery-v1'
+        self.training_lesson = (case.get('suite') == 'train' and case.get('training_profile') in ('recovery-v1','recovery-v2')
                                 and case['task'] in ('FLAT','ROUGH','STAND') and 'training_episode_steps' in case)
         self.expected_steps = case['training_episode_steps'] if self.training_lesson else 1000
         if self.training_lesson and (type(self.expected_steps) is not int or not 1 <= self.expected_steps <= case['max_steps']):
             raise ValueError('training lesson duration must fit the case step budget')
+        self.motion_segments = (self.case.get('motion_segments') if self.training_lesson
+                                and case['training_profile']=='recovery-v2'
+                                and case['task'] in ('FLAT','ROUGH') else None)
+        self.motion_index = 0
         self.hold_warmup_steps = self.expected_steps // 2
         self.hold_scoring_steps = self.expected_steps - self.hold_warmup_steps
         self.count = 0
@@ -119,7 +124,8 @@ class EpisodeMetrics:
         if s is None:return
         phase=s['phase']
         if phase in MOVING_PHASES and self.case['task']!='UP':
-            if s['scored'] < (10 if phase=='POST_WALK' else 50):
+            minimum = 10 if phase=='POST_WALK' else 25 if self.motion_segments else 50
+            if s['scored'] < minimum:
                 self.reasons.add(f'missing_motion_window:{phase}')
             else:
                 s['rmse_xy']=math.sqrt(s['error_xy2']/s['scored'])
@@ -160,8 +166,17 @@ class EpisodeMetrics:
     def _update(self,row):
         phase=row.get('phase')
         if phase not in PHASES:raise ValueError(f'unknown action-time phase {phase!r}')
+        if self.motion_segments:
+            # One assessment per plateau. Verify even the unscored ramp commands
+            # against the episode schedule, rather than trusting a phase flag.
+            index, _, target = motion_at(self.motion_segments, self.motion_index, self.count-1)
+            if index != self.motion_index:
+                self._close_segment()
+                self.motion_index = index
         if self.segment is None or self.segment['phase']!=phase:
             self._enter(phase)
+            if self.motion_segments:
+                self.segment['segment_index'] = self.motion_index
         s=self.segment;s['count']+=1
         c=_array(row,'command',(3,))
         request=_array(row,'request',(3,),default=c)
@@ -208,7 +223,11 @@ class EpisodeMetrics:
         if phase in MOVING_PHASES and self.case['task']!='UP':
             # New motion commands are yaw-frame horizontal velocities.  Use the
             # action-time frame for both velocity errors and integrated progress.
-            if s['count']>(0 if phase=='POST_WALK' else 100):
+            warmup = 0 if phase=='POST_WALK' else 100
+            if self.motion_segments:
+                segment = self.motion_segments[self.motion_index]
+                warmup = segment['hold_start']-segment['start']+25
+            if s['count']>warmup:
                 s['scored']+=1
                 s['error_xy2']+=float(np.square(vb-c[:2]).sum())
                 s['error_yaw2']+=(yaw_rate-c[2])**2
@@ -220,7 +239,10 @@ class EpisodeMetrics:
                     s['turn_drift']=max(s['turn_drift'],float(np.linalg.norm(p[:2]-s['turn_origin'])))
                 else:
                     s['turn_origin']=None
-            if self.case['task'] in ('FLAT','ROUGH') and not self.case.get('resample_commands',False):
+            if self.motion_segments:
+                s['command_match'] &= bool(np.allclose(c,target,rtol=0,atol=1e-6)
+                                           and np.allclose(request,target,rtol=0,atol=1e-6))
+            elif self.case['task'] in ('FLAT','ROUGH') and not self.case.get('resample_commands',False):
                 s['command_match'] &= bool(np.allclose(c,self.case['command'],rtol=0,atol=1e-6))
             if self.case['task']=='STOP':
                 s['command_match'] &= bool(np.allclose(c,self.case['pre_command'],rtol=0,atol=1e-6))
@@ -291,6 +313,8 @@ class EpisodeMetrics:
         expected={'UP':['CLIMB'],'DOWN':['DOWN'],'FLAT':['WALK'],'ROUGH':['WALK'],
                   'STAND':['STAND'],'STOP':['WALK']+ramp+['HOLD','RESTART'],
                   'CHAIN':['APPROACH','CLIMB','POST_WALK']+ramp+['HOLD','DOWN','RETURN']+ramp+['HOLD']}[task]
+        if self.motion_segments:
+            expected = ['WALK']*len(self.motion_segments)
         if phases!=expected:self.reasons.add('phase_order')
         if task in ('UP','CHAIN') and not self.top_seen:self.reasons.add('missing_top_endpoint')
         if task=='UP' and not self.last_top:self.reasons.add('missing_top_endpoint')
@@ -310,7 +334,8 @@ class EpisodeMetrics:
             top_verified=self.top_seen,bottom_verified=self.bottom_seen,
             terrain_seed=self.case['terrain']['terrain_seed'])
         if self.training_lesson:
-            self.finished.update(grading_scope='recovery-v1-training-lesson', expected_steps=self.expected_steps)
+            self.finished.update(grading_scope=self.case['training_profile']+'-training-lesson',
+                                 expected_steps=self.expected_steps)
         return copy.deepcopy(self.finished)
 
 

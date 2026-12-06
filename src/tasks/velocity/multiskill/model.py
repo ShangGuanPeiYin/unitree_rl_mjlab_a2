@@ -165,7 +165,7 @@ class MultiskillActorCritic(V10ActorCritic):
     def __init__(self,perception_arm='fpm', training_profile='legacy'):
         if perception_arm not in ARMS:
             raise ValueError('unknown R4 perception arm')
-        if training_profile not in ('legacy', 'recovery-v1'):
+        if training_profile not in ('legacy', 'recovery-v1', 'recovery-v2'):
             raise ValueError('unknown R4 training profile')
         super().__init__()
         self.training_profile = training_profile
@@ -173,7 +173,7 @@ class MultiskillActorCritic(V10ActorCritic):
         self.critic_map_encoder = map_encoder()
         self.critic_normalizer = CalibratingCriticNormalizer()
         self.fpm = FootPredictor().eval().requires_grad_(False)
-        if training_profile == 'recovery-v1':
+        if training_profile != 'legacy':
             self.critic_task_fusion = nn.Linear(16, self.critic[0].out_features, bias=False)
             nn.init.zeros_(self.critic_task_fusion.weight)
         self.register_buffer('perception_alpha',torch.tensor(0.))
@@ -208,7 +208,7 @@ class MultiskillActorCritic(V10ActorCritic):
         """Inputs used by each training consumer while this rollout's policy is fixed."""
         common = ('proprio', 'history', 'route_error')
         critic = common + ('privileged', 'full_heightmap')
-        if self.training_profile == 'recovery-v1':
+        if self.training_profile != 'legacy':
             critic += ('task_context',)
         legacy = ('heightmap',)
         new = (('published_heightmap',) if self.perception_arm == 'full' else

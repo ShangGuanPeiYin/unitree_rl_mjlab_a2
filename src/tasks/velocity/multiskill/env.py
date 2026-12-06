@@ -15,7 +15,7 @@ from . import geometry
 from .contacts import ActualContacts, FOOT_ORDER, TouchdownEvents
 from .map import (PerceptionMap, NATIVE_KEYS, grid, sample_cells, fk_in_yaw,
                   local_perception_for as build_local_perception)
-from .spec import DT, PHYSICS_DT, role_counts
+from .spec import DT, PHYSICS_DT, role_counts, Curriculum, TRAINING_PROFILES
 from .tasks import TaskState, MOVING_PHASES, PHASES
 from .rewards import AirtimeTracker, compute_reward, contact_severity, world_to_yaw, yaw_to_world
 from src.tasks.velocity.v10.contacts import ContactFilter
@@ -125,7 +125,7 @@ class MultiskillEnv:
         self.num_envs, self.device, self.seed = int(num_envs), torch.device(device), int(seed)
         if self.num_envs < 1:
             raise ValueError('positive environment count required')
-        if training_profile not in ('legacy', 'recovery-v1'):
+        if training_profile not in TRAINING_PROFILES:
             raise ValueError('unknown training profile')
         self.training_profile = training_profile
         self.curriculum = self._curriculum_config(curriculum or {'stage': 'A', 'level': 0})
@@ -171,6 +171,10 @@ class MultiskillEnv:
         self._terrain_seeds = torch.zeros_like(self.episode_tensor)
         self._terrain_pool_indices = torch.full_like(self.episode_tensor, -1)
         self.airtime = AirtimeTracker(self.num_envs, self.device)
+        self.v2_rewards = None
+        if training_profile == 'recovery-v2' and self.fixed_cases is None:
+            from .rewards import V2RewardState
+            self.v2_rewards = V2RewardState(self.num_envs, self.device)
         self.widths = torch.full((self.num_envs,), .8, device=self.device)
         self.tile_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.command = torch.zeros(self.num_envs, 3, device=self.device)
@@ -194,8 +198,15 @@ class MultiskillEnv:
         self.reset()
 
     def _allocate_roles(self):
-        self.roles = ([c['task'] for c in self.fixed_cases] if self.fixed_cases is not None else
-                      [role for role, n in role_counts(self.num_envs, self.curriculum['stage']).items() for _ in range(n)])
+        if self.fixed_cases is not None:
+            self.roles = [c['task'] for c in self.fixed_cases]
+            return
+        counts = role_counts(self.num_envs, self.curriculum['stage'], training_profile=self.training_profile,
+                             unlocks=self.curriculum.get('unlocks'))
+        self.roles = [role for role, n in counts.items() for _ in range(n)]
+        if self.training_profile == 'recovery-v2':
+            for role in counts:
+                self.role_cursors.setdefault(role, 0)
 
     def _bind_geometry(self):
         import mujoco
@@ -264,7 +275,8 @@ class MultiskillEnv:
         self.role_cursors[role] += 1
         return case_module.training_case(role, self.curriculum['stage'], self.curriculum['level'], self.rng, index,
             training_profile=self.training_profile, training_round=self.training_round,
-            motor_level=self.curriculum.get('motor_level', 0))
+            motor_level=self.curriculum.get('motor_level', 0),
+            skill_levels=self.curriculum.get('skill_levels'), unlocks=self.curriculum.get('unlocks'))
 
     def _reset_ids(self, ids):
         from .evaluation import EpisodeMetrics
@@ -328,6 +340,8 @@ class MultiskillEnv:
         self.robot.write_joint_state_to_sim(joint, torch.zeros_like(joint), env_ids=ids)
         self.contacts.reset(ids); self.filter.reset(ids); self.airtime.reset(ids)
         self.touchdowns.reset(ids)
+        if self.v2_rewards is not None:
+            self.v2_rewards.reset(ids)
         for value in self.contact_state.values():
             value[ids] = 0
         self.previous_qdot[ids] = 0
@@ -416,7 +430,7 @@ class MultiskillEnv:
                       self.perception_map.clean_observation(legacy=True))
         self._observation = dict(proprio=prop, history=self.history_cache.history,
                                 heightmap=native_map, route_error=route, privileged=privileged)
-        if self.training_profile == 'recovery-v1':
+        if self.training_profile != 'legacy':
             self._observation['task_context'] = self._task_context()
         if self.perception_map is not None:
             self._observation['full_heightmap'] = self.perception_map.clean_observation()
@@ -536,15 +550,33 @@ class MultiskillEnv:
             raise ValueError('invalid curriculum')
         if type(motor_level) is not int or motor_level not in (0, 1):
             raise ValueError('invalid motor curriculum level')
+        if self.training_profile == 'recovery-v2':
+            from .curriculum_v2 import validate_config
+            defaults = Curriculum(training_profile='recovery-v2')
+            proposed.setdefault('skill_levels', defaults.skill_levels)
+            proposed.setdefault('unlocks', defaults.unlocks)
+            validate_config(proposed['skill_levels'], proposed['unlocks'])
+            return copy.deepcopy(proposed)
         if self.training_profile == 'recovery-v1':
             proposed['motor_level'] = motor_level
         elif motor_level:
             raise ValueError('motor curriculum requires recovery-v1')
         return proposed
 
-    def set_curriculum(self, stage, level=0, motor_level=0):
-        proposed = self._curriculum_config(stage if isinstance(stage, dict) else
-            dict(stage=stage, level=level, motor_level=motor_level))
+    def set_next_lesson_levels(self, skill_levels):
+        # Existing episodes own their schedules. Only future _new_case calls
+        # use the promoted difficulty, with the same terrain and role quotas.
+        if self.training_profile != 'recovery-v2' or self.fixed_cases is not None:
+            raise ValueError('in-place levels require V2 training worlds')
+        self.curriculum = self._curriculum_config(dict(self.curriculum, skill_levels=skill_levels))
+
+    def set_curriculum(self, stage, level=0, motor_level=0, *, skill_levels=None, unlocks=None):
+        values = dict(stage=stage, level=level, motor_level=motor_level)
+        if skill_levels is not None:
+            values['skill_levels'] = skill_levels
+        if unlocks is not None:
+            values['unlocks'] = unlocks
+        proposed = self._curriculum_config(stage if isinstance(stage, dict) else values)
         if proposed == self.curriculum:
             return
         if self.fixed_cases is not None:
@@ -566,10 +598,12 @@ class MultiskillEnv:
             raise ValueError('incompatible environment resume identity')
         if state.get('training_profile', 'legacy') != self.training_profile:
             raise ValueError('environment training profile differs from resume identity')
+        if self.training_profile == 'recovery-v2' and not {'skill_levels', 'unlocks'} <= state['curriculum'].keys():
+            raise ValueError('missing V2 sampler state')
         self.curriculum = self._curriculum_config(state['curriculum'])
-        self._allocate_roles()
         self.rng.setstate(state['rng'])
         self.role_cursors = dict(state['role_cursors'])
+        self._allocate_roles()
         self.episode_ids = list(state['episode_ids'])
         self.control_steps = int(state['control_steps'])
         self.physics_step_id = int(state.get('physics_step_id', self.control_steps*4))
@@ -755,7 +789,14 @@ class MultiskillEnv:
         rows = frame_rows(frame, self.num_envs)
         episodes, tops, bottoms, stops, dones, failures, timeouts, successes = [], [], [], [], [], [], [], []
         commands, requests, task_completions = [], [], []
-        band_rewards = [] if self.training_profile == 'recovery-v1' else None
+        band_rewards = [] if self.training_profile != 'legacy' else None
+        if self.v2_rewards is not None:
+            # Save action-time segment fields before advance() can switch commands.
+            v2_context = dict(
+                skill_level=torch.tensor([c.get('skill_level', 4) for c in self.current_cases], device=self.device),
+                segment_index=torch.tensor([s.segment_index for s in self.states], device=self.device),
+                in_ramp=torch.tensor([s.in_ramp for s in self.states], device=self.device))
+            frame.update(v2_context)
         for i, state in enumerate(self.states):
             if rows[i]['padding']:
                 tops.append(False); bottoms.append(False); stops.append(False); dones.append(False)
@@ -809,6 +850,8 @@ class MultiskillEnv:
                 endpoint_task=up_task | chain_task | tensor([c['task'] == 'DOWN' for c in self.current_cases]),
                 done=done, task_completed=task_completed, top=top, bottom=bottom, stop_event=stop,
                 descent_band_reward=torch.tensor(band_rewards, dtype=torch.float32, device=self.device))
+        if self.v2_rewards is not None:
+            self.v2_rewards.update(reward_frame)
         reward, terms = compute_reward(reward_frame)
         reward = torch.where(padding, 0., reward)
         frame.update(top_event=top, bottom_event=bottom, failure=failure, timeout=tensor(timeouts),

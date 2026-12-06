@@ -5,7 +5,8 @@ import torch
 from src.tasks.velocity.v10.rewards import AirtimeTracker
 from src.tasks.velocity.v10.rewards import compute_reward as original_reward
 
-DT = .02
+from .reward_v2 import V2RewardState, apply_v2_terms
+from .spec import DT
 
 
 def yaw_to_world(v, yaw):
@@ -94,6 +95,8 @@ def compute_reward(t):
     contact = t['contact_density']*torch.where(up, t['climb_phase'], torch.ones_like(up))*~t['padding']
     raw['nonfoot_contact'] = contact
     weighted['nonfoot_contact'] = -.02*contact
+    if 'v2_terms' in t:
+        apply_v2_terms(t, v, raw, weighted)
     reward = sum(weighted.values())
     if not torch.isfinite(reward).all():
         raise FloatingPointError('nonfinite multiskill reward')

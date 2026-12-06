@@ -3,6 +3,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import math
 
+from . import curriculum_v2 as v2
+
 ROOT = Path(__file__).resolve().parents[4]
 RECIPE = 'a2-multiskill-r4-anticipated-grounded-v1'
 SCHEMA = 'a2-multiskill-checkpoint-v2'
@@ -27,13 +29,13 @@ ROLE_WEIGHTS = {'A': (.30, .10, .35, .10, .15, 0.),
                 'B': (.25, .25, .20, .15, .15, 0.),
                 'C': (.16, .20, .16, .16, .12, .20)}
 STAGE_LIMITS = {'A': 500, 'B': 1500, 'C': 2000}
-TRAINING_PROFILES = ('legacy', 'recovery-v1')
+TRAINING_PROFILES = ('legacy', 'recovery-v1', 'recovery-v2')
 
 
 def stage_limits(training_profile='legacy'):
     if training_profile not in TRAINING_PROFILES:
         raise ValueError('unknown training profile')
-    return dict(STAGE_LIMITS, A=1500) if training_profile == 'recovery-v1' else dict(STAGE_LIMITS)
+    return dict(STAGE_LIMITS, A=1500) if training_profile != 'legacy' else dict(STAGE_LIMITS)
 
 
 DOWN_LEVELS = {
@@ -44,14 +46,20 @@ DOWN_LEVELS = {
 }
 
 
-def role_counts(n, stage='A'):
-    if n < 1 or stage not in ROLE_WEIGHTS:
+def role_counts(n, stage='A', *, training_profile='legacy', unlocks=None):
+    if n < 1 or stage not in ROLE_WEIGHTS or training_profile not in TRAINING_PROFILES:
         raise ValueError('invalid environment count/stage')
+    if training_profile == 'recovery-v2' and stage == 'A':
+        return v2.foundation_counts(n, unlocks)
     raw = [n * w for w in ROLE_WEIGHTS[stage]]
     counts = [math.floor(v) for v in raw]
     for i in sorted(range(len(counts)), key=lambda i: (-(raw[i]-counts[i]), i))[:n-sum(counts)]:
         counts[i] += 1
-    return dict(zip(ROLES, counts))
+    result = dict(zip(ROLES, counts))
+    if training_profile == 'recovery-v2':
+        result['STAND'] = result['STOP']//5
+        result['STOP'] -= result['STAND']
+    return result
 
 
 @dataclass(frozen=True)
@@ -100,15 +108,41 @@ class Curriculum:
     history: list = field(default_factory=list)
     training_profile: str = 'legacy'
     motor_level: int = 0
+    skill_levels: dict = field(default_factory=v2.initial_levels)
+    unlocks: dict = field(default_factory=v2.initial_unlocks)
+    last_diagnostic_round: int = -1
+    mastered_groups: list = field(default_factory=list)
+    guard_stop: bool = False
 
     def environment_config(self):
         result = dict(stage=self.stage, level=self.level)
         if self.training_profile == 'recovery-v1':
             result['motor_level'] = self.motor_level
+        if self.training_profile == 'recovery-v2':
+            result.update(skill_levels=self.skill_levels.copy(), unlocks=self.unlocks.copy())
         return result
+
+    def assess_diagnostic(self, successes, round_number):
+        """Each 25-round diagnostic advances each qualifying direction once."""
+        if (self.training_profile != 'recovery-v2' or type(round_number) is not int
+                or round_number <= 0 or round_number % 25 or round_number != self.completed_rounds
+                or round_number <= self.last_diagnostic_round):
+            raise ValueError('invalid or duplicate recovery-v2 diagnostic')
+        if (not isinstance(successes, dict) or set(successes) != set(v2.DIRECTIONS)
+                or any(type(v) is not int or not 0 <= v <= 20 for v in successes.values())):
+            raise ValueError('diagnostic requires five valid 20-case counts')
+        changed = []
+        for key in v2.DIRECTIONS:
+            if successes[key] >= 16 and self.skill_levels[key] < 4:
+                self.skill_levels[key] += 1
+                changed.append(key)
+        self.last_diagnostic_round = round_number
+        return changed
 
     def assess_motor(self, report):
         """Unlock descent only from the unchanged full development suite."""
+        if self.training_profile == 'recovery-v2':
+            return v2.update_unlocks(self.unlocks, report, self.stage, self.level)
         if self.training_profile != 'recovery-v1' or self.stage != 'A' or self.motor_level:
             return False
         from .cases import groups, build_manifest, digest
@@ -157,7 +191,11 @@ class Curriculum:
         return dict(changed=changed, eligible=eligible, exhausted=self.exhausted)
 
     def state_dict(self):
-        return asdict(self)
+        state = asdict(self)
+        if self.training_profile != 'recovery-v2':
+            for key in ('skill_levels', 'unlocks', 'last_diagnostic_round', 'mastered_groups', 'guard_stop'):
+                del state[key]
+        return state
 
     @classmethod
     def from_state(cls, state, training_profile=None):
@@ -165,6 +203,17 @@ class Curriculum:
         if training_profile is not None and result.training_profile != training_profile:
             raise ValueError('saved curriculum training profile differs')
         limits = stage_limits(result.training_profile)
+        if result.training_profile == 'recovery-v2':
+            required = {'skill_levels', 'unlocks', 'last_diagnostic_round', 'mastered_groups', 'guard_stop'}
+            if not required <= state.keys():
+                raise ValueError('missing V2 diagnostic or guard state')
+            v2.validate_config(result.skill_levels, result.unlocks)
+            last = result.last_diagnostic_round
+            if (type(last) is not int or (last != -1 and (last <= 0 or last % 25 or last > result.completed_rounds))
+                    or not isinstance(result.mastered_groups, list)
+                    or any(not isinstance(g, str) for g in result.mastered_groups)
+                    or type(result.guard_stop) is not bool):
+                raise ValueError('invalid recovery-v2 diagnostic/guard state')
         if type(result.motor_level) is not int or result.motor_level not in (0, 1):
             raise ValueError('invalid motor curriculum level')
         if result.stage not in STAGE_LIMITS or result.level not in DOWN_LEVELS:

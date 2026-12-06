@@ -2,9 +2,33 @@
 
 实现合同见 [multiskill_r4_spec.md](multiskill_r4_spec.md)。本分支为
 `train/a2-multiskill-stairs`，工作目录 `~/research/unitree_rl_mjlab_a2_multiskill`。
-独立使用 GPU 1；不改 main 的教师或训练状态。参考论文与官方仓库：
+按物理 UUID 锁定 GPU 1，V2 允许与已有非本项目任务共享。保留 main 的教师和训练状态。参考论文与官方仓库：
 [Watch Your Step](https://arxiv.org/html/2610.29612v1)、
 [foothold-prediction-model](https://github.com/leggedrobotics/foothold-prediction-model/tree/20009c33639a55c100c21e0c4747bec13b22f161)。
+
+## Recovery V2 从第 800 轮续训
+
+[设计、分组、阈值及验收](multiskill_recovery_v2_sds.md) 记录本次联合实验。旧版第 800 轮必须先用其绑定源码 08ea847 完成开发评估，保留原目录及账本。结束 V1 后使用 V2 源码启动。首次启动从旧目录 latest.pt 读取评估后检查点。每个新进程都要等到 GPU 1 空闲显存至少 9 GiB、主机可用内存至少 18 GiB 且执行锁可用。
+
+```bash
+cd ~/research/unitree_rl_mjlab_a2_multiskill
+tmux new-session -d -s a2_multiskill_v2 -c "$PWD" 'scripts/run_a2_multiskill_v2.sh --bootstrap'
+```
+
+首次启动按 801、802、805 轮分三个进程验收，每段核对迁移证明、累计计费、各技能样本、有限值、PPO 更新与模型变化。805 轮还要求完整恢复验证报告。任何一项失败都退出，保留原状供排查。通过后自动进入长训。已通过这三段验收的实验中断后，使用同一命令去掉 `--bootstrap` 续训。单独执行某一段可传 `--stop-after 轮号`。从 900 轮起每 100 轮执行保护检查，失败会将 guard_stop 持久化，普通重启会继续保持停止。
+
+```bash
+R=logs/a2_multiskill/recovery_v2_N4096_heuristic_from800
+A="$R/arms/heuristic"
+tail -F "$R/train.log" | grep --line-buffered -E '(^| )\[V2\]|training_error|protection_checked|training_stopped|Traceback'
+# 以下命令可在另一终端单独运行
+jq '{event,completed_rounds,round,reason,error,completed_groups,total_groups}' "$A/status.json"
+tail -1 "$A/skill_metrics.jsonl" | jq '{completed_rounds,kl,backward:.per_skill.BACKWARD.target_mean_vx,levels:.curriculum.skill_levels}'
+cat "$A/diagnostics/round_000825/motor/diagnostic.json"
+cat "$A/evaluations/round_000900/protection.json"
+```
+
+`status.json` 在评估期间显示组进度。最后一轮训练详情见 `progress.json`，当前课程与停止标记见 `curriculum_v2.json`。诊断和保护报告在相应轮次完成后才生成。项目根目录 `migration_check.json` 和 `evaluation_budget.json` 记录迁移校验和含历史费用的评估计划。
 
 ## 启动
 

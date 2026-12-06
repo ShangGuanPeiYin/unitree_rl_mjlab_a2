@@ -6,6 +6,7 @@ from enum import StrEnum
 import math
 
 from .geometry import support_bands
+from .curriculum_v2 import motion_at
 
 DT = .02
 
@@ -55,12 +56,18 @@ class TaskState:
         self.down_start_step = None
         self.max_steps = int(case['max_steps'])
         self.episode_steps = 1000
-        if (case.get('suite') == 'train' and case.get('training_profile') == 'recovery-v1'
+        self.segment_index = 0
+        self.in_ramp = False
+        self.motion_segments = None
+        if (case.get('suite') == 'train' and case.get('training_profile') in ('recovery-v1', 'recovery-v2')
                 and self.task in ('FLAT', 'ROUGH', 'STAND')
                 and 'training_episode_steps' in case):
             self.episode_steps = case['training_episode_steps']
             if type(self.episode_steps) is not int or not 1 <= self.episode_steps <= self.max_steps:
                 raise ValueError('training episode length must fit the case step budget')
+
+            if case['training_profile'] == 'recovery-v2' and self.task in ('FLAT','ROUGH'):
+                self.motion_segments = self.case.get('motion_segments')
 
     def _enter(self, phase, x, command=None):
         if phase not in PHASES:
@@ -157,6 +164,11 @@ class TaskState:
                 self._stop(x, 'RESTART')
             elif self.task in ('FLAT', 'ROUGH') and self.phase_steps >= self.episode_steps:
                 finished = True
+            elif self.motion_segments:
+                self.segment_index, self.in_ramp, cmd = motion_at(
+                    self.motion_segments, self.segment_index, self.phase_steps)
+                self.command = list(cmd)
+                self.request = self.command.copy()
             elif (self.case.get('suite') == 'train' and self.task in ('FLAT', 'ROUGH')
                   and self.phase_steps % 200 == 0):
                 schedule = self.case.get('command_schedule', [])

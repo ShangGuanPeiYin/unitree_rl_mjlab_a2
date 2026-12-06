@@ -90,7 +90,11 @@ def bind_run(output, expected):
         if json.loads(path.read_text()) != expected:
             raise ValueError('run identity changed; use a separate output directory')
     else:
-        if any(output.iterdir()):
+        # The V2 launcher opens its console before it waits for the GPU lease.
+        console_only = (expected.get('kind') == 'r4-checkpoint-continuation-project'
+                        and expected['config'].get('training_profile') == 'recovery-v2')
+        if any(not (console_only and p.name == 'train.log' and p.is_file() and not p.is_symlink())
+               for p in output.iterdir()):
             raise ValueError('nonempty output directory has no experiment identity')
         atomic_json(path, expected)
         atomic_json(output / 'sources.json', dict(

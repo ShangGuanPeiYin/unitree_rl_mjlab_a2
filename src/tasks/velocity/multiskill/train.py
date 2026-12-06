@@ -58,6 +58,27 @@ def append_metric(path, row):
         os.fsync(handle.fileno())
 
 
+def publish_skills(output, status):
+    number = status['completed_rounds']
+    metrics, collection = status['metrics'], status['collection']
+    row = dict(completed_rounds=number, time=status['time'], seconds=status['seconds'],
+               checkpoint_sha256=status['checkpoint_sha256'], curriculum=status['curriculum'],
+               per_skill=collection['per_skill'], optimizer_by_skill=metrics['per_skill'],
+               **{k: metrics[k] for k in ('action_std', 'kl', 'entropy', 'value',
+                                        'policy_clip_fraction', 'value_clip_fraction')})
+    append_metric(output / 'skill_metrics.jsonl', row)
+    speeds = []
+    for skill, axis in [('BACKWARD', 'vx'), ('LEFT', 'vy'), ('RIGHT', 'vy'),
+                        ('TURN_LEFT', 'yaw_rate'), ('TURN_RIGHT', 'yaw_rate')]:
+        if skill in row['per_skill']:
+            values = row['per_skill'][skill]
+            speed = values['target_mean_vx'] if skill == 'BACKWARD' else values['mean_actual_velocity'][axis]
+            speeds.append(f"{skill}={speed:+.3f}" if speed is not None else f"{skill}=待采样")
+    print(f"[V2] 第{number}轮 {status['curriculum']['stage']}{status['curriculum']['level']} "
+          f"{status['seconds']:.1f}秒 KL={metrics['kl']:.5f} "
+          f"完成{collection['completed_episodes']}回合 " + ' '.join(speeds), flush=True)
+
+
 def verify_metric_checkpoint(row, expected, ledger):
     path = Path(row['checkpoint'])
     if sha256(path) != row['checkpoint_sha256']:
@@ -75,7 +96,7 @@ def bind_project(config, project, gpu, *, continuation=False):
     expected['config'] = {k: v for k, v in expected['config'].items() if k != 'perception'}
     expected['kind'] = 'r4-checkpoint-continuation-project' if continuation else 'r4-three-arm-project'
     bind_run(project, expected)
-    if config.training_profile == 'recovery-v1':
+    if config.training_profile != 'legacy':
         existing = read_json(Path(project) / 'evaluation_budget.json', {})
         historical = existing.get('historical_charged', 0)
         bound = existing.get('historical_bound', False)
@@ -83,7 +104,8 @@ def bind_project(config, project, gpu, *, continuation=False):
             from .evaluation import EvaluationCosts
             historical = EvaluationCosts(Path(project) / 'evaluation_costs.jsonl').report()['charged_samples']
             bound = True
-        budget = recovery_evaluation_budget_plan(historical)
+        budget = (recovery_evaluation_budget_plan(historical, training_profile='recovery-v2')
+                  if config.training_profile == 'recovery-v2' else recovery_evaluation_budget_plan(historical))
         budget['historical_bound'] = bound
         from .cases import digest
         budget['plan_sha256'] = digest({k:v for k,v in budget.items() if k != 'plan_sha256'})
@@ -237,12 +259,13 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     if continue_from is not None:
         from .continuation import prepare_continuation
         continuation_state = prepare_continuation(project, config, continue_from, gpu=gpu)
-        if config.training_profile == 'recovery-v1':
+        if config.training_profile != 'legacy':
             # Bind the new plan after the immutable source journals are copied.
             from .experiments import recovery_evaluation_budget_plan
             budget = read_json(project / 'evaluation_budget.json', {})
             if not budget.get('historical_bound', False):
-                budget = recovery_evaluation_budget_plan(EvaluationCosts(project / 'evaluation_costs.jsonl').report()['charged_samples'])
+                historical = EvaluationCosts(project / 'evaluation_costs.jsonl').report()['charged_samples']
+                budget = recovery_evaluation_budget_plan(historical, training_profile=config.training_profile)
                 if not budget['passed']:
                     raise ValueError('inherited evaluation cost plus recovery plan exceeds the project cap')
                 budget['historical_bound'] = True
@@ -263,6 +286,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     pending_env_state = None
     qualification = None
     curriculum = Curriculum(stage=diagnostic_stage, level=diagnostic_level, training_profile=config.training_profile)
+    v2 = config.training_profile == 'recovery-v2'
     checkpoint, reason = None, 'not_started'
     last_audit = {}
     previous_seconds = read_json(output / 'active_time.json', {}).get('seconds', 0.)
@@ -276,9 +300,12 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                     scope='arm_training_and_evaluation_excludes_shared_teacher_qualification')
 
     def save(note):
-        return save_checkpoint(output, model=model, learner=learner, env=env,
+        path = save_checkpoint(output, model=model, learner=learner, env=env,
             curriculum=curriculum, identity=expected, ledger=ledger,
             qualification=qualification, note=note, env_state=pending_env_state)
+        if v2:
+            atomic_json(output / 'curriculum_v2.json', curriculum.state_dict())
+        return path
 
     def make_env(state=None):
         random_state = rng_state(config.device) if state is not None else None
@@ -306,27 +333,43 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             return
         suites = pilot_schedule(number) if pilot else (
             ['dev'] if number % 100 == 0 and curriculum.last_evaluation_round < number else [])
-        if not suites:
+        diagnostic_due = (v2 and curriculum.stage == 'A' and number % 25 == 0
+                          and curriculum.last_diagnostic_round < number)
+        if not suites and not diagnostic_due:
             return
-        directory = output / 'evaluations' / f'round_{number:06d}'
+        parent = 'evaluations' if suites else 'diagnostics'
+        directory = output / parent / f'round_{number:06d}'
         # Complete receipt follows the saved curriculum, so a crash replays cached evidence once.
         if pilot and (directory / 'complete.json').exists():
             return
         bound = _bound_checkpoint(directory, checkpoint, curriculum)
         random_state = rng_state(config.device)
-        if env is not None:
-            pending_env_state = env.state_dict()
-            env.close()
-            env = None
-        learner.clear_perception_evidence('evaluation_reset')
+        # A 25-round interval is just 1200 steps. Closing the live training
+        # worlds here would truncate every STOP restart and slow 40-step UP.
+        if suites:
+            if env is not None:
+                pending_env_state = env.state_dict()
+                env.close()
+                env = None
+            learner.clear_perception_evidence('evaluation_reset')
         release_host_memory()
         torch.cuda.empty_cache()
         before = curriculum.environment_config()
 
+        def progress(row):
+            atomic_json(output / 'status.json', emit('evaluation_progress', arm=config.perception,
+                        round=number, **row))
+            monitor.check()
+
+        if diagnostic_due:
+            from .diagnostics_v2 import run_diagnostics
+            diagnostic = run_diagnostics(bound, output / 'diagnostics' / f'round_{number:06d}' / 'motor',
+                curriculum, device=config.device, seed=config.seed, code_sha256=expected['code_sha256'],
+                ledger_path=project / 'evaluation_costs.jsonl', budget_limit=EVALUATION_SAMPLE_CAP,
+                progress=progress)
+            emit('motor_diagnostic', **diagnostic)
+
         def evaluate(suite):
-            def progress(row):
-                atomic_json(output / 'status.json', emit('evaluation_progress', arm=config.perception, **row))
-                monitor.check()
             result = run_evaluation(bound, directory / suite, suite='dev' if suite == 'a0' else suite,
                 stage=before['stage'], level=before['level'], device=config.device,
                 code_sha256=expected['code_sha256'], seed=config.seed,
@@ -340,10 +383,23 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             report = evaluate(suite)
             if suite != 'dev':
                 continue
+            if v2:
+                from .diagnostics_v2 import protection_gate
+                if (report['checkpoint_sha256'] != sha256(bound)
+                        or report['identity']['code_sha256'] != expected['code_sha256']
+                        or (report['stage'], report['level']) != (before['stage'], before['level'])):
+                    raise ValueError('V2 protection evidence does not match the scheduled checkpoint')
+                guard = protection_gate(report, directory / 'dev', curriculum.mastered_groups)
+                curriculum.mastered_groups = guard['passed_groups']
+                curriculum.guard_stop = not guard['passed']
+                guard.update(round=number, checkpoint_sha256=report['checkpoint_sha256'])
+                atomic_json(directory / 'protection.json', guard)
+                emit('protection_checked', **guard)
             if curriculum.assess_motor(report):
                 emit('motor_curriculum_unlocked', round=number, motor_level=curriculum.motor_level,
-                    evidence=str(directory / 'dev/result.json'))
-            gate = report['passed'] and last_audit.get('evidence_ready', config.perception != 'fpm')
+                    curriculum=curriculum.environment_config(), evidence=str(directory / 'dev/result.json'))
+            gate = (not curriculum.guard_stop and report['passed']
+                    and last_audit.get('evidence_ready', config.perception != 'fpm'))
             decision = curriculum.assess(gate)
             if decision['changed']:
                 learner.clear_perception_evidence('curriculum')
@@ -368,8 +424,11 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                         atomic_json(output / 'best.json', record)
             atomic_json(directory / 'selection.json', record)
             emit('development_complete', **record)
-        pending_env_state = dict(pending_env_state,
-            curriculum=curriculum.environment_config(), training_round=curriculum.completed_rounds)
+        if env is None:
+            pending_env_state = dict(pending_env_state,
+                curriculum=curriculum.environment_config(), training_round=curriculum.completed_rounds)
+        else:
+            env.set_next_lesson_levels(curriculum.skill_levels)
         restore_rng(random_state, config.device)
         checkpoint = save('after_evaluation')
         atomic_json(directory / 'complete.json', dict(checkpoint=str(bound), suites=suites))
@@ -441,6 +500,15 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
             elif checkpoint is None:
                 checkpoint = save('continued_checkpoint' if continue_from is not None else 'initial')
             monitor.check()
+            if v2 and not config.diagnostic and curriculum.completed_rounds == 800:
+                from .continuation import migration_fingerprints
+                actual = migration_fingerprints(load_checkpoint(checkpoint, expected, ledger))
+                original = read_json(project / 'continuation.json')['baseline']['source_fingerprints']
+                proof = dict(passed=actual == original, source=original, restored=actual,
+                             checkpoint_sha256=sha256(checkpoint))
+                atomic_json(project / 'migration_check.json', proof)
+                if not proof['passed']:
+                    raise RuntimeError('V2 import changed model, Adam, counters, sampler or RNG')
             admitted = set()
             for path in output.glob('resource_admission_*_*.json'):
                 receipt = read_json(path)
@@ -449,6 +517,9 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
 
             while curriculum.completed_rounds < stop:
                 evaluate_due()
+                if curriculum.guard_stop:
+                    reason = 'protection_stopped'
+                    break
                 if curriculum.stage_rounds >= stage_limits(config.training_profile)[curriculum.stage]:
                     reason = 'completed_curriculum' if curriculum.stage == 'C' else 'stage_budget_exhausted'
                     break
@@ -499,6 +570,8 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                 checkpoint = save('round')
                 status.update(checkpoint=str(checkpoint.resolve()), checkpoint_sha256=sha256(checkpoint))
                 append_metric(output / 'metrics.jsonl', status)
+                if v2 and not config.diagnostic:
+                    publish_skills(output, status)
                 atomic_json(output / 'progress.json', status)
                 key = (curriculum.stage, curriculum.level)
                 if last_audit.get('alpha', 0) >= 1.-1e-8 and key not in admitted:
@@ -511,6 +584,8 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
                 reason = 'pilot_complete' if pilot and stop == PILOT_ROUNDS else (
                     'stop_after' if stop < config.rounds else 'round_ceiling')
             evaluate_due()
+            if curriculum.guard_stop:
+                reason = 'protection_stopped'
             checkpoint = save('stopped')
             if pilot and curriculum.completed_rounds == PILOT_ROUNDS:
                 timing_env = MultiskillEnv(num_envs=1, seed=config.seed, device=config.device,
@@ -540,7 +615,7 @@ def train(config, output, *, project=None, gpu=None, stop_after=None, pilot=Fals
     del model, learner, teachers, frozen_s1, env
     release_host_memory()
     torch.cuda.empty_cache()
-    if complete and not config.diagnostic:
+    if complete and not config.diagnostic and not curriculum.guard_stop:
         best_record = read_json(output / 'best.json')
         if not best_record:
             final = dict(passed=False, reason='no_development_and_pressure_eligible_candidate')

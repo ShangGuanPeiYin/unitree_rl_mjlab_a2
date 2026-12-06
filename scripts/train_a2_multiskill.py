@@ -22,16 +22,16 @@ def parser():
     p.add_argument('--device', default='cuda:1')
     p.add_argument('--num-envs', type=int, default=8096)
     p.add_argument('--rollout', type=int, default=48)
-    p.add_argument('--rounds', type=int, default=None, help='Default: 4000 legacy, 5000 recovery-v1')
-    p.add_argument('--training-profile', choices=('legacy', 'recovery-v1'), default='legacy',
-        help='Explicit training objective/curriculum revision; recovery-v1 imports an exhausted A/0 round-500 checkpoint')
+    p.add_argument('--rounds', type=int, default=None, help='Default: 4000 legacy, 5000 recovery-v1/v2')
+    p.add_argument('--training-profile', choices=('legacy', 'recovery-v1', 'recovery-v2'), default='legacy',
+        help='Explicit training objective/curriculum revision; recovery-v1 imports round 500, recovery-v2 imports evaluated V1 round 800')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--threads', type=int, default=8)
     p.add_argument('--output', type=Path, default=ROOT / 'logs/a2_multiskill/r4_N8096', help='Shared project root; arm runs live under arms/<arm>')
     p.add_argument('--checkpoint', type=Path, help='A paired R4 checkpoint for eval/play; its stored arm and FPM are authoritative')
     p.add_argument('--continue-from', type=Path,
         help='Continue one checkpoint in a new project, preserving learning state while changing environment count')
-    p.add_argument('--stop-after', type=int, help='Stop training at this completed global round without changing the 4000-round run identity')
+    p.add_argument('--stop-after', type=int, help='Stop training at this completed global round without changing the run identity')
     p.add_argument('--diagnostic', action='store_true', help='Separate engineering run, never formal resource or skill admission')
     p.add_argument('--diagnostic-stage', choices=('A', 'B', 'C'), default='A')
     p.add_argument('--diagnostic-level', type=int, choices=range(4), default=0)
@@ -46,9 +46,9 @@ def parser():
 
 def validate_arguments(args):
     if args.rounds is None:
-        args.rounds = 5000 if args.training_profile == 'recovery-v1' else 4000
-    if args.training_profile == 'recovery-v1' and args.mode == 'pilot':
-        raise ValueError('recovery-v1 is a checkpoint continuation, not a new pilot')
+        args.rounds = 5000 if args.training_profile != 'legacy' else 4000
+    if args.training_profile != 'legacy' and args.mode == 'pilot':
+        raise ValueError(f'{args.training_profile} is a checkpoint continuation, not a new pilot')
     if args.threads < 1 or args.stop_after is not None and args.stop_after < 0:
         raise ValueError('positive thread count and nonnegative stop-after required')
     if args.pilot_only and args.mode != 'pilot':
@@ -191,10 +191,10 @@ def check_report(config, project):
         models[arm] = dict(source_exact=True, initial_value_zero=True, alpha_one_forward_finite=True,
                            parameters=sum(p.numel() for p in model.parameters()))
         del model, teacher
-    if config.training_profile == 'recovery-v1':
+    if config.training_profile != 'legacy':
         bound = Path(project) / 'evaluation_budget.json'
         prior = json.loads(bound.read_text()) if bound.exists() else {}
-        budget = recovery_evaluation_budget_plan(prior.get('historical_charged', 0))
+        budget = recovery_evaluation_budget_plan(prior.get('historical_charged', 0), training_profile=config.training_profile)
     else:
         budget = evaluation_budget_plan()
     if not budget['passed']:
@@ -205,7 +205,7 @@ def check_report(config, project):
     return dict(passed=True, executed_training=False, executed_physical_samples=0,
         identity=expected, output=str(project), models=models, sample_cap=config.sample_cap,
         project_learning_cap=PROJECT_SAMPLE_CAP, evaluation_budget=budget,
-        roles={s:role_counts(config.num_envs,s) for s in 'ABC'}, suites=suites,
+        roles={s:role_counts(config.num_envs,s,training_profile=config.training_profile) for s in 'ABC'}, suites=suites,
         resource_status='unverified_requires_actual_arm_alpha1_joint_PPO_restore_and_FPM_path_measurements')
 
 

@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 
-from src.tasks.velocity.v10.checkpoint import BudgetLedger, atomic_json
+from src.tasks.velocity.v10.checkpoint import BudgetLedger, atomic_json, sha256, state_fingerprint
 from .spec import Curriculum, FORMAL_ENV_COUNTS, stage_limits
 from .state import identity, load_checkpoint
 
@@ -27,6 +27,46 @@ def continuation_source(project, requested=None):
     return recorded
 
 
+def _v2_baseline(arm, state, old, ledger):
+    """The post-evaluation checkpoint must contain the very policy graded at 800."""
+    from .diagnostics_v2 import protection_gate
+    directory = arm / 'evaluations' / 'round_000800'
+    binding = json.loads((directory / 'checkpoint.json').read_text())
+    completed = json.loads((directory / 'complete.json').read_text())
+    report = json.loads((directory / 'dev' / 'result.json').read_text())
+    path = Path(binding['checkpoint']).resolve()
+    if (path.parent != arm or binding['round'] != 800 or completed['suites'] != ['dev']
+            or completed['checkpoint'] != str(path) or binding['checkpoint_sha256'] != sha256(path)
+            or report['checkpoint_sha256'] != binding['checkpoint_sha256']
+            or report['identity']['code_sha256'] != old['code_sha256']
+            or (report['stage'], report['level']) != ('A', 0)):
+        raise ValueError('evaluated V1 baseline identity mismatch')
+    evaluated = load_checkpoint(path, old, ledger)
+    if (evaluated['completed_rounds'] != 800 or evaluated['perception'] != state['perception']
+            or state_fingerprint(evaluated['model']) != state_fingerprint(state['model'])):
+        raise ValueError('source weights differ from evaluated V1 policy')
+    guard = protection_gate(report, directory / 'dev')
+    course = Curriculum.from_state(state['curriculum'], training_profile='recovery-v1')
+    course.training_profile = 'recovery-v2'
+    course.motor_level = 0
+    course.mastered_groups = guard['passed_groups']
+    course.last_diagnostic_round = 800
+    course.assess_motor(report)
+    return dict(evaluated_sha256=binding['checkpoint_sha256'], result_sha256=sha256(directory / 'dev' / 'result.json'),
+                manifest_sha256=report['manifest_sha256'], initial_course=course.state_dict(),
+                source_fingerprints=migration_fingerprints(state))
+
+
+def migration_fingerprints(state):
+    """Compare model and all training data that must survive the profile change."""
+    learner = state['learner']
+    return {key: state_fingerprint(value) for key, value in (
+        ('model', state['model']), ('optimizer', learner['optimizer']), ('learner_rng', learner['rng']),
+        ('global_rng', state['rng']), ('perception', state['perception']),
+        ('counters', (learner['last_round'], learner['policy_updates'], learner['value_updates'])),
+        ('sampler', (state['env']['rng'], state['env']['episode_ids'], state['env']['role_cursors'])))}
+
+
 def load_continuation(path, config, gpu=None):
     source = Path(path).expanduser().resolve(strict=True)
     arm_dir = source.parent
@@ -43,8 +83,8 @@ def load_continuation(path, config, gpu=None):
     target = dict(new['config'], training_profile=target_profile)
     compatible = dict(old['config'], training_profile=source_profile, num_envs=config.num_envs)
     if upgrade:
-        if (source_profile, target_profile, compatible['rounds'], config.rounds) != (
-                'legacy', 'recovery-v1', 4000, 5000):
+        if (source_profile, target_profile, compatible['rounds'], config.rounds) not in (
+                ('legacy', 'recovery-v1', 4000, 5000), ('recovery-v1', 'recovery-v2', 5000, 5000)):
             raise ValueError('unsupported checkpoint training profile transition')
         compatible.update(training_profile=target_profile, rounds=config.rounds)
     if compatible != target:
@@ -56,17 +96,26 @@ def load_continuation(path, config, gpu=None):
     for name in JOURNALS:
         if not (source_project / name).is_file():
             raise ValueError(f'missing source journal: {name}')
-    state = load_checkpoint(source, old, BudgetLedger(source_project / JOURNALS[0]))
+    source_ledger = BudgetLedger(source_project / JOURNALS[0])
+    state = load_checkpoint(source, old, source_ledger)
     curriculum = Curriculum.from_state(state['curriculum'], training_profile=source_profile)
     if state['env'].get('training_profile', 'legacy') != source_profile:
         raise ValueError('source environment and checkpoint training profiles differ')
-    if upgrade and (curriculum.stage, curriculum.level, curriculum.completed_rounds,
+    if upgrade and target_profile == 'recovery-v1' and (curriculum.stage, curriculum.level, curriculum.completed_rounds,
                     curriculum.stage_rounds, curriculum.last_evaluation_round) != ('A', 0, 500, 500, 500):
         raise ValueError('recovery-v1 import requires an evaluated legacy A/0 round-500 checkpoint')
     if (not 0 <= state['completed_rounds'] <= config.rounds
             or state['completed_rounds'] != curriculum.completed_rounds
             or len(state['env']['episode_ids']) != old_count):
         raise ValueError('invalid source checkpoint round or environment counters')
+    if target_profile == 'recovery-v2':
+        if (not upgrade or config.perception != 'heuristic' or old_count != 4096 or config.num_envs != 4096
+                or (curriculum.stage, curriculum.level, curriculum.completed_rounds,
+                    curriculum.stage_rounds, curriculum.last_evaluation_round) != ('A', 0, 800, 800, 800)
+                or state['learner']['last_round'] != 800 or state['learner']['training_profile'] != source_profile
+                or state['perception']['alpha'] != 1. or state['perception']['arm'] != 'heuristic'):
+            raise ValueError('recovery-v2 requires evaluated V1 A/0 round 800, heuristic, 4096 environments')
+        baseline = _v2_baseline(arm_dir, state, old, source_ledger)
     previous = source_project / 'continuation.json'
     prior = json.loads(previous.read_text()) if previous.is_file() else {}
     delta = (old_count - config.num_envs) * config.rollout
@@ -83,7 +132,9 @@ def load_continuation(path, config, gpu=None):
     if upgrade:
         prior_a = stage_limits(source_profile)['A']
         new_a = stage_limits(target_profile)['A']
-        receipt.update(training_upgrade='legacy-to-recovery-v1',
+        if target_profile == 'recovery-v2':
+            receipt['baseline'] = baseline
+        receipt.update(training_upgrade=f'{source_profile}-to-{target_profile}',
             source_training_profile=source_profile, target_training_profile=target_profile,
             training_objective_change=dict(
                 source_total_round_limit=old['config']['rounds'], target_total_round_limit=config.rounds,
@@ -208,6 +259,9 @@ def prepare_continuation(project, config, source, gpu=None):
         state['training_upgrade'] = receipt['training_upgrade']
         state['env']['training_profile'] = config.training_profile
         curriculum = Curriculum.from_state(state['curriculum'])
+        if config.training_profile == 'recovery-v2':
+            curriculum = Curriculum.from_state(receipt['baseline']['initial_course'], training_profile='recovery-v2')
+            state['learner']['training_profile'] = config.training_profile
         curriculum.training_profile = config.training_profile
         curriculum.motor_level = 0
         curriculum.exhausted = curriculum.stage_rounds >= stage_limits(config.training_profile)[curriculum.stage]

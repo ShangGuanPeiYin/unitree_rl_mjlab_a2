@@ -5605,3 +5605,15 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 真机验收：两次从清除库覆盖的环境启动，系统NVML错误18后自动选匹配库；GPU1正常执行4096×48的774轮，再独立进程恢复775轮。各196608样本/20次PPO更新、退出0，无CUDA或遥测错误；本进程显存峰值6452/6450MiB，同卡其他进程2478MiB，RSS峰值最大7670398976字节。学习新增charged=executed393216、pending/uncertain0，heuristic/A累计210167808，旧774已花费用不清零。
 - 检查点：原773 SHA 6c19ad3a7c38e1464f7dc7d2a9f2fc8799215bd4afb105cfd747f938d9207878不变；当前round_000775_001.pt SHA 718030d178815a349bb05ecf4f25ca31d0f20afd30fa6fa75dcc37f5fcf160d0。继续命令从776开始，下次完整dev800。凭据为原运行目录driver_acceptance/20261205.json、logs/cuda_driver_runtime/及/tmp/a2_driver_resume{774,775}.memory.json。
 - 边界：未自动启动长训练，未做新技能完整开发/最终验收，不宣称策略达标；原其他任务和未提交的视频记录保留。当前机器私有库已部署，其他机器缺缓存或出现未经审核的新内核版本时明确退出，不能假定复制脚本即完成部署。
+
+## 2026-12-07 A2 多技能第 800 轮评估恢复与 Recovery V2 联合实验
+
+**目的**　针对第 800 轮上楼 540/540、平地前进 40/40，而纯倒走、侧移及转向合计 0/120 的现象，保留原策略结构、heuristic 感知和上楼奖励，按单线实验同时调整专项课程和运动奖惩。联合结果不能拆分成两个独立变量的贡献。
+
+**设计与入口**　新增 docs/multiskill_recovery_v2_sds.md，更新 docs/multiskill_r4_run.md。scripts/train_a2_multiskill.py、run_a2_multiskill_v2.sh、verify_a2_multiskill_v2.py 增加显式配置、共享资源等待、分进程启动和第 801、802、805 轮验收。新项目独立记账，首次导入只接受已评估的 V1 第 800 轮 A/0、4096 环境、heuristic 检查点。
+
+**具体修改**　src/tasks/velocity/multiskill 下 curriculum_v2、spec、cases、tasks、evaluation、env 实现方向分级、复合动作切换、粗糙地形及下楼解锁与分段评分。reward_v2 和 rewards 增加有界跟踪、带符号的短窗进度、起步、转向漂移和站稳奖励。model、learning、skill_metrics、diagnostics_v2、experiments、state、continuation、train 接入分技能统计、账本和迁移校验、25 轮独立诊断、900 轮起每百轮的完整开发保护及持久化停训。短诊断保留正在运行的长回合。三项子任务分别实施课程、奖励和诊断，集成时检查了迁移和控制器。
+
+**验证**　四个 tests/test_multiskill_v2_*.py 文件及既有多技能、捕获和驱动回归共 319 项通过，只有 PyTorch 既有弃用警告。项目 check 通过，采样为零，bash -n 和 git diff --check 通过。CPU 严格加载真实第 800 轮评估前模型，迁移前后模型、Adam、随机数、计数器和采样状态指纹一致，核对了 4096 个采样槽。用第 700 轮 2400 个真实开发案例回放保护规则，六个方向速度均被正确拦截。
+
+**运行边界**　启动 V1 的 --stop-after 800 续评，从 102 组恢复，主机可用内存低于 8 GiB 时按原保护停止。记录时已保存 115/120 组，后续使用原提交 08ea847 的独立源码快照，已核对源码、教师、包、设备身份。a2_multiskill_v2 会话等待完整报告和共享资源，验收后自动继续。此条记录时尚无 801 至 805 轮 GPU 验收和 900 轮保护结果。没有修改其他训练、提交权重、覆盖旧项目或发布策略。

@@ -158,6 +158,7 @@ class _RecoveryMeasurements:
                 self.sums[task].add_(row)
             else:
                 self.sums[task] = row.clone()
+        return values
 
     def publish(self, per_task):
         axes = ('vx', 'vy', 'yaw_rate')
@@ -216,7 +217,12 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     role_ids = torch.empty(total, dtype=torch.long)
     role_names = []
     per_task = {}
-    measurements = _RecoveryMeasurements() if getattr(model, 'training_profile', 'legacy') == 'recovery-v1' else None
+    profile = getattr(model, 'training_profile', 'legacy')
+    measurements = _RecoveryMeasurements() if profile in ('recovery-v1', 'recovery-v2') else None
+    skills = None
+    if profile == 'recovery-v2':
+        from .skill_metrics import SkillMeasurements
+        skills = SkillMeasurements(env, total)
     domain_counts = Counter()
     completed = successful = 0
     for control in range(horizon):
@@ -226,6 +232,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
                        hasattr(env, 'teacher_observe') else obs)
         start = control*n
         cases = _current_cases(env)
+        if skills is not None:
+            snapshot = skills.snapshot(start, cases)
         roles = [str(c.get('task', 'unknown')) for c in cases]
         for role, count in Counter(roles).items():
             if role not in role_names:
@@ -280,7 +288,9 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
         if on_step is not None:
             on_step(control, n)
         if measurements is not None:
-            measurements.add(info, role_ids[start:start+n], role_names)
+            measured = measurements.add(info, role_ids[start:start+n], role_names)
+            if skills is not None:
+                skills.add(snapshot, info, measured, measurements.reward_keys)
         if reward.shape != (n,) or done.shape != (n,) or done.dtype != torch.bool:
             raise ValueError('environment reward/done shape or dtype mismatch')
         _finite(reward, 'physical reward')
@@ -338,6 +348,8 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
                  bc_counts=bc_counts, empty_bc_domains=[name for name in ('S1', 'ETH') if not bc_counts[name]],
                  teacher_labels_enabled=not calibration and teachers is not None,
                  normalizer_saturation=saturation)
+    if skills is not None:
+        stats['per_skill'] = skills.publish(rollout)
     return rollout, stats
 
 
@@ -425,7 +437,10 @@ class MultiskillLearner:
             raise ValueError(f'rollout missing required {phase} observations: {sorted(missing)}')
         totals = dict(policy=0., value=0., entropy=0., s1_bc=0., eth_bc=0., kl=0., grad_norm=0.,
                       feature=0.,shadow=0.)
-        recovery = self.training_profile == 'recovery-v1'
+        v2 = self.training_profile == 'recovery-v2'
+        recovery = v2 or self.training_profile == 'recovery-v1'
+        if v2:
+            totals.update(policy_clip_fraction=0., value_clip_fraction=0.)
         if recovery:
             policy_parameters = [p for name, p in self.model.named_parameters()
                                  if name == 'std' or name.startswith('actor.')]
@@ -500,6 +515,9 @@ class MultiskillLearner:
                     batch['policy_grad_norm'] = float(policy_norm)
                     batch['value_grad_norm'] = float(value_norm)
                     grad_norm = math.hypot(batch['policy_grad_norm'], batch['value_grad_norm'])
+                    if v2:
+                        batch['policy_clip_fraction'] = float(batch['policy_grad_norm'] > PPO_SETTINGS['max_grad_norm'])
+                        batch['value_clip_fraction'] = float(batch['value_grad_norm'] > PPO_SETTINGS['max_grad_norm'])
                 else:
                     grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
                 self.optimizer.step()
@@ -527,6 +545,15 @@ class MultiskillLearner:
                        total_value_updates=self.value_updates, kl_stopped=stop_kl is not None, stop_kl=stop_kl,
                        on_policy_samples=n, bc_counts=counts,
                        empty_bc_domains=[name for name in ('S1', 'ETH') if not counts[name]], per_task=per_task)
+        if v2:
+            metrics['action_std'] = self.model.std.detach().cpu().tolist()
+            metrics['per_skill'] = {}
+            for i, name in enumerate(rollout.get('skill_names', ())):
+                mask = rollout['skill_ids'] == i
+                group = adv[mask]
+                metrics['per_skill'][name] = dict(samples=group.numel(),
+                    advantage_mean=float(group.mean()), advantage_std=float(group.std(unbiased=False)),
+                    sampled_action_std=rollout['actions'][mask].std(dim=0, unbiased=False).tolist())
         return metrics
 
     def state_dict(self):

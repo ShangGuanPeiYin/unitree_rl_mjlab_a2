@@ -265,7 +265,10 @@ def sample_command(rng):
 
 
 def training_case(role, stage='A', level=0, rng=None, index=0, *, training_profile='legacy',
-                  training_round=0, motor_level=0):
+                  training_round=0, motor_level=0, skill_levels=None, unlocks=None, dedicated_stop=False):
+    if training_profile == 'recovery-v2':
+        from .curriculum_v2 import training_case as v2_case
+        return v2_case(role, stage, level, rng, index, skill_levels, unlocks)
     if training_profile not in ('legacy', 'recovery-v1') or motor_level not in (0, 1):
         raise ValueError('invalid training profile or motor level')
     if training_profile == 'recovery-v1':
@@ -291,7 +294,7 @@ def training_case(role, stage='A', level=0, rng=None, index=0, *, training_profi
         t = (terrain('flat') if category==0 else
              rng.choice(ground_terrains(stage,level)[1:]) if category==1 else
              terrain('platform',width=w,height=rng.choice((2.,4.,8.))))
-        actual = 'STAND' if role=='STAND' or rng.random()<.2 else 'STOP'
+        actual = 'STAND' if role=='STAND' or (not dedicated_stop and rng.random()<.2) else 'STOP'
         g = _group(actual,t,stop_mode=rng.choice(('instant','ramp_2s')) if actual=='STOP' else 'none')
         if actual=='STOP':
             g['fixed_pre_command'] = [rng.uniform(.15,.6),0.,0.] if t['kind']=='platform' else sample_command(rng)
