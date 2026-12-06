@@ -5623,3 +5623,9 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 按用户要求，scripts/run_a2_multiskill_v2.sh 不再读取 MemAvailable 或等待 18 GiB，首次启动、分段验收和后续长训均生效。更新 docs/multiskill_r4_run.md 与 docs/multiskill_recovery_v2_sds.md。保留原 GPU 1 执行锁、显存检查与运行时 8 GiB 主机保护，运行错误会令 V2 退出。旧版续评的临时等待脚本也取消了主机内存预检，已从 116/120 组继续。
 
 bash -n 与 git diff --check 通过。在实际可用内存低于 18 GiB 时，用隔离目录和模拟 GPU、训练入口验证启动脚本顺序执行了 801、802、805 三个进程及对应验收和长训，共七次调用。此次没有更改模型、训练源码或测试身份，记录时真实 801 轮尚待旧评估结束。
+
+## 2026-12-07 01:27 Recovery V2 实机验收与长训启动
+
+补全 08ea847 上第 800 轮固定开发评估，120 组共 2400 案例，1335 通过，零无效。上楼 540/540，下楼 0/120，平地 40/240，粗糙地形 120/720，停车 395/520，独立站立 240/260。V1 评估后 round_000800_002.pt 的 SHA256 为 2d6b4607e656a91006cd9acf6418eda2e034738fe04bc05015401f528457fc7f。完整报告只解锁粗糙前进。V2 继承已扣评价样本 31811232，含 40 个未确认样本，继承 heuristic A 已扣 215083008，无费用重置。
+
+在 74529aa 运行 scripts/run_a2_multiskill_v2.sh --bootstrap，GPU 1 上 4096 个环境，每轮 48 控制步。migration_check.json 通过。801 至 805 轮每轮 196608 样本，策略和价值各更新 20 次，总计新增 983040 个样本，分技能统计与账本核对通过。resource_admission_A_0.json 验证模型、Adam、随机数状态完整恢复，第三段进程 RSS 峰值 7.20 GiB。805 轮停止点 SHA256 为 67f316f94854cf0b4f5fa2b243087a9cb0fa61dc89b6e1586b20fe543a877551。已在 a2_multiskill_v2 会话进入无 --stop-after 的第 806 轮并确认采样。实时输出见 logs/a2_multiskill/recovery_v2_N4096_heuristic_from800/train.log。尚未执行 825 轮方向诊断和 900 轮开发保护，不能据这五轮判断技能达标。此次只更新修改日志，不提交运行产物。
