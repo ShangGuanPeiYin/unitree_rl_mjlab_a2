@@ -5641,3 +5641,9 @@ bash -n 与 git diff --check 通过。在实际可用内存低于 18 GiB 时，�
 依据 4c16786，在 src/tasks/velocity/multiskill 下新增 curriculum_v3、reward_v3、diagnostics_v3、migration_v3，并接入配置、环境、案例、任务时钟、学习器、评分、分段统计、保存和恢复。固定 8096 槽位，优先训练静止倒走，使用有效支撑的 15 步净进度，独立诊断六方向并在 1000 和 1100 起分阶段保护。锁定 V2 两份模型及账本哈希，重放原始证据，仅首次迁移解除六项速度停训。A 和单臂偏移 −115200000，A/B 留出 C 的 2000 轮，沿用总费用上限。更新 scripts/train_a2_multiskill.py、V3 启动和验收脚本、docs/multiskill_r4_run.md 及四组 V3 测试。
 
 多技能及驱动 pytest 360 通过、默认跳过真实迁移 1 项。固定源码后 A2_REAL_V3_IMPORT=1 单独回归 4 通过，含 CPU 真实导入、模型/Adam/采样器、历史账本、独立本地恢复和错误前缀拒绝。最终控制器相关 24 通过。项目 check 零采样，评价上界 384544652，bash -n、编译与差异检查通过。源码指纹 d2546b6ad93c730214b1912944404201a9675635fb5d4771943ee6a8330de357。正式 GPU 分段验收和技能评估此时尚未执行。
+
+## 2026-12-08 21:30 A2 Recovery V3 正式五轮验收和长训启动
+
+在 ac6ff94 上运行 scripts/run_a2_multiskill_v3.sh --bootstrap，输出 logs/a2_multiskill/recovery_v3_N8096_heuristic_from900。GPU 1、8096 环境，三段进程 75790、89256、105268 分别完成 901、902、905。migration_check.json 七项通过，accepted_901/902/905.json 均通过，每轮 388608 样本，五轮新增 1943040，策略和价值各 100 次更新，分技能采集及优化访问次数与账本一致。resource_admission_A_0.json 覆盖 901～905，模型、Adam 和 RNG 恢复一致。五轮共享整卡峰值 20955 MiB，进程 CUDA reserved 峰值 4890558464 字节，RSS 峰值 13831487488 字节，主机可用最低 36673417216 字节，无遥测错误。905 停止检查点 round_000905_002.pt SHA256 为 57b5399bf55f77a35eb30126444d1b0992d82f97de4d2cd13f4a9e7599712c18。
+
+同一受锁会话 a2_multiskill_v3 自动启动长训，进程 136463 无 --stop-after，从 905 恢复，train.log 和 learning_costs.jsonl 已核对 906 的 round_begin、预留及执行。905 训练中慢、快倒走平均 vx 约 −0.0071、−0.0045 m/s，尚不能证明持续倒走达标。925 独立诊断和 1000 开发保护尚未执行。此次仅追加验收日志，保留第 773 轮视频记录未暂存，权重和运行产物不入库。
