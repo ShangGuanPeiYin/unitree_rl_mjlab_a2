@@ -92,7 +92,7 @@ def bind_run(output, expected):
     else:
         # The V2 launcher opens its console before it waits for the GPU lease.
         console_only = (expected.get('kind') == 'r4-checkpoint-continuation-project'
-                        and expected['config'].get('training_profile') == 'recovery-v2')
+                        and expected['config'].get('training_profile') in ('recovery-v2', 'recovery-v3'))
         if any(not (console_only and p.name == 'train.log' and p.is_file() and not p.is_symlink())
                for p in output.iterdir()):
             raise ValueError('nonempty output directory has no experiment identity')

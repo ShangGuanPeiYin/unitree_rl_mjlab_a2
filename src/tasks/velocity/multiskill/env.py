@@ -172,9 +172,10 @@ class MultiskillEnv:
         self._terrain_pool_indices = torch.full_like(self.episode_tensor, -1)
         self.airtime = AirtimeTracker(self.num_envs, self.device)
         self.v2_rewards = None
-        if training_profile == 'recovery-v2' and self.fixed_cases is None:
-            from .rewards import V2RewardState
-            self.v2_rewards = V2RewardState(self.num_envs, self.device)
+        if training_profile in ('recovery-v2', 'recovery-v3') and self.fixed_cases is None:
+            from .rewards import V2RewardState, V3RewardState
+            reward_state = V3RewardState if training_profile == 'recovery-v3' else V2RewardState
+            self.v2_rewards = reward_state(self.num_envs, self.device)
         self.widths = torch.full((self.num_envs,), .8, device=self.device)
         self.tile_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.command = torch.zeros(self.num_envs, 3, device=self.device)
@@ -204,6 +205,10 @@ class MultiskillEnv:
         counts = role_counts(self.num_envs, self.curriculum['stage'], training_profile=self.training_profile,
                              unlocks=self.curriculum.get('unlocks'))
         self.roles = [role for role, n in counts.items() for _ in range(n)]
+        if self.training_profile == 'recovery-v3':
+            from .curriculum_v3 import OLD_CURSORS, NEW_CURSORS
+            for role in (*sorted(OLD_CURSORS), *NEW_CURSORS):
+                self.role_cursors.setdefault(role, 0)
         if self.training_profile == 'recovery-v2':
             for role in counts:
                 self.role_cursors.setdefault(role, 0)
@@ -273,6 +278,12 @@ class MultiskillEnv:
         role = self.roles[i]
         index = self.role_cursors[role]
         self.role_cursors[role] += 1
+        if self.training_profile == 'recovery-v3' and role in ('LATERAL', 'TURN'):
+            # A slot keeps its direction even when the opposite side resets
+            # faster. Rotate commands and seed combinations per side.
+            side = ('TURN_' if role == 'TURN' else '') + ('LEFT' if i % 2 == 0 else 'RIGHT')
+            index = 2 * self.role_cursors[side] + i % 2
+            self.role_cursors[side] += 1
         return case_module.training_case(role, self.curriculum['stage'], self.curriculum['level'], self.rng, index,
             training_profile=self.training_profile, training_round=self.training_round,
             motor_level=self.curriculum.get('motor_level', 0),
@@ -550,9 +561,12 @@ class MultiskillEnv:
             raise ValueError('invalid curriculum')
         if type(motor_level) is not int or motor_level not in (0, 1):
             raise ValueError('invalid motor curriculum level')
-        if self.training_profile == 'recovery-v2':
-            from .curriculum_v2 import validate_config
-            defaults = Curriculum(training_profile='recovery-v2')
+        if self.training_profile in ('recovery-v2', 'recovery-v3'):
+            if self.training_profile == 'recovery-v3':
+                from .curriculum_v3 import validate_config
+            else:
+                from .curriculum_v2 import validate_config
+            defaults = Curriculum(training_profile=self.training_profile)
             proposed.setdefault('skill_levels', defaults.skill_levels)
             proposed.setdefault('unlocks', defaults.unlocks)
             validate_config(proposed['skill_levels'], proposed['unlocks'])
@@ -566,8 +580,8 @@ class MultiskillEnv:
     def set_next_lesson_levels(self, skill_levels):
         # Existing episodes own their schedules. Only future _new_case calls
         # use the promoted difficulty, with the same terrain and role quotas.
-        if self.training_profile != 'recovery-v2' or self.fixed_cases is not None:
-            raise ValueError('in-place levels require V2 training worlds')
+        if self.training_profile not in ('recovery-v2', 'recovery-v3') or self.fixed_cases is not None:
+            raise ValueError('in-place levels require V2 or V3 training worlds')
         self.curriculum = self._curriculum_config(dict(self.curriculum, skill_levels=skill_levels))
 
     def set_curriculum(self, stage, level=0, motor_level=0, *, skill_levels=None, unlocks=None):
@@ -583,7 +597,9 @@ class MultiskillEnv:
             raise ValueError('cannot change curriculum of a frozen case suite')
         self.curriculum = proposed
         self._allocate_roles()
-        self.reset()
+        # V3 changes only the plan consulted at the next natural reset.
+        if self.training_profile != 'recovery-v3':
+            self.reset()
 
     def state_dict(self):
         return dict(schema='a2-multiskill-environment-v1', rng=self.rng.getstate(),
@@ -600,6 +616,9 @@ class MultiskillEnv:
             raise ValueError('environment training profile differs from resume identity')
         if self.training_profile == 'recovery-v2' and not {'skill_levels', 'unlocks'} <= state['curriculum'].keys():
             raise ValueError('missing V2 sampler state')
+        if self.training_profile == 'recovery-v3':
+            from .curriculum_v3 import validate_sampler
+            validate_sampler(state, self.num_envs)
         self.curriculum = self._curriculum_config(state['curriculum'])
         self.rng.setstate(state['rng'])
         self.role_cursors = dict(state['role_cursors'])
@@ -851,7 +870,12 @@ class MultiskillEnv:
                 done=done, task_completed=task_completed, top=top, bottom=bottom, stop_event=stop,
                 descent_band_reward=torch.tensor(band_rewards, dtype=torch.float32, device=self.device))
         if self.v2_rewards is not None:
+            if self.training_profile == 'recovery-v3':
+                reward_frame['motion_task'] = tensor([c['task'] in ('FLAT', 'ROUGH') for c in self.current_cases])
             self.v2_rewards.update(reward_frame)
+            if self.training_profile == 'recovery-v3':
+                for key in ('direction_active', 'direction_q', 'direction_mature', 'valid_support'):
+                    frame[key] = reward_frame[key]
         reward, terms = compute_reward(reward_frame)
         reward = torch.where(padding, 0., reward)
         frame.update(top_event=top, bottom_event=bottom, failure=failure, timeout=tensor(timeouts),

@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import math
+from copy import deepcopy
 
 from . import curriculum_v2 as v2
 
@@ -29,7 +30,7 @@ ROLE_WEIGHTS = {'A': (.30, .10, .35, .10, .15, 0.),
                 'B': (.25, .25, .20, .15, .15, 0.),
                 'C': (.16, .20, .16, .16, .12, .20)}
 STAGE_LIMITS = {'A': 500, 'B': 1500, 'C': 2000}
-TRAINING_PROFILES = ('legacy', 'recovery-v1', 'recovery-v2')
+TRAINING_PROFILES = ('legacy', 'recovery-v1', 'recovery-v2', 'recovery-v3')
 
 
 def stage_limits(training_profile='legacy'):
@@ -49,6 +50,9 @@ DOWN_LEVELS = {
 def role_counts(n, stage='A', *, training_profile='legacy', unlocks=None):
     if n < 1 or stage not in ROLE_WEIGHTS or training_profile not in TRAINING_PROFILES:
         raise ValueError('invalid environment count/stage')
+    if training_profile == 'recovery-v3' and stage == 'A':
+        from .curriculum_v3 import foundation_counts
+        return foundation_counts(n, unlocks)
     if training_profile == 'recovery-v2' and stage == 'A':
         return v2.foundation_counts(n, unlocks)
     raw = [n * w for w in ROLE_WEIGHTS[stage]]
@@ -56,7 +60,7 @@ def role_counts(n, stage='A', *, training_profile='legacy', unlocks=None):
     for i in sorted(range(len(counts)), key=lambda i: (-(raw[i]-counts[i]), i))[:n-sum(counts)]:
         counts[i] += 1
     result = dict(zip(ROLES, counts))
-    if training_profile == 'recovery-v2':
+    if training_profile in ('recovery-v2', 'recovery-v3'):
         result['STAND'] = result['STOP']//5
         result['STOP'] -= result['STAND']
     return result
@@ -89,6 +93,9 @@ class TrainConfig:
         ceiling = sum(stage_limits(self.training_profile).values())
         if not self.diagnostic and (self.num_envs not in FORMAL_ENV_COUNTS or self.rounds != ceiling):
             raise ValueError(f'formal R4 requires 4096 or 8096 environments and a {ceiling}-round ceiling')
+        if self.training_profile == 'recovery-v3' and not self.diagnostic and (
+                self.num_envs != 8096 or self.device != 'cuda:1' or self.perception != 'heuristic'):
+            raise ValueError('formal V3 requires 8096 heuristic environments on cuda:1')
         return self
 
     @property
@@ -114,20 +121,32 @@ class Curriculum:
     mastered_groups: list = field(default_factory=list)
     guard_stop: bool = False
 
+    def __post_init__(self):
+        if self.training_profile == 'recovery-v3' and self.skill_levels == v2.initial_levels():
+            from .curriculum_v3 import initial_levels
+            self.skill_levels = initial_levels()
+
     def environment_config(self):
         result = dict(stage=self.stage, level=self.level)
         if self.training_profile == 'recovery-v1':
             result['motor_level'] = self.motor_level
-        if self.training_profile == 'recovery-v2':
-            result.update(skill_levels=self.skill_levels.copy(), unlocks=self.unlocks.copy())
+        if self.training_profile in ('recovery-v2', 'recovery-v3'):
+            result.update(skill_levels=deepcopy(self.skill_levels), unlocks=self.unlocks.copy())
         return result
 
     def assess_diagnostic(self, successes, round_number):
         """Each 25-round diagnostic advances each qualifying direction once."""
-        if (self.training_profile != 'recovery-v2' or type(round_number) is not int
+        if (self.training_profile not in ('recovery-v2', 'recovery-v3') or type(round_number) is not int
                 or round_number <= 0 or round_number % 25 or round_number != self.completed_rounds
                 or round_number <= self.last_diagnostic_round):
             raise ValueError('invalid or duplicate recovery-v2 diagnostic')
+        if self.training_profile == 'recovery-v3':
+            from .curriculum_v3 import update_levels
+            if self.stage != 'A' or round_number < 925 or round_number != self.last_diagnostic_round + 25:
+                raise ValueError('V3 diagnostic out of sequence')
+            changed = update_levels(self.skill_levels, successes)
+            self.last_diagnostic_round = round_number
+            return changed
         if (not isinstance(successes, dict) or set(successes) != set(v2.DIRECTIONS)
                 or any(type(v) is not int or not 0 <= v <= 20 for v in successes.values())):
             raise ValueError('diagnostic requires five valid 20-case counts')
@@ -141,6 +160,9 @@ class Curriculum:
 
     def assess_motor(self, report):
         """Unlock descent only from the unchanged full development suite."""
+        if self.training_profile == 'recovery-v3':
+            from .curriculum_v3 import update_unlocks
+            return update_unlocks(self.unlocks, report, self.stage, self.level)
         if self.training_profile == 'recovery-v2':
             return v2.update_unlocks(self.unlocks, report, self.stage, self.level)
         if self.training_profile != 'recovery-v1' or self.stage != 'A' or self.motor_level:
@@ -192,7 +214,7 @@ class Curriculum:
 
     def state_dict(self):
         state = asdict(self)
-        if self.training_profile != 'recovery-v2':
+        if self.training_profile not in ('recovery-v2', 'recovery-v3'):
             for key in ('skill_levels', 'unlocks', 'last_diagnostic_round', 'mastered_groups', 'guard_stop'):
                 del state[key]
         return state
@@ -203,11 +225,24 @@ class Curriculum:
         if training_profile is not None and result.training_profile != training_profile:
             raise ValueError('saved curriculum training profile differs')
         limits = stage_limits(result.training_profile)
-        if result.training_profile == 'recovery-v2':
+        if result.training_profile in ('recovery-v2', 'recovery-v3'):
             required = {'skill_levels', 'unlocks', 'last_diagnostic_round', 'mastered_groups', 'guard_stop'}
             if not required <= state.keys():
                 raise ValueError('missing V2 diagnostic or guard state')
-            v2.validate_config(result.skill_levels, result.unlocks)
+            if result.training_profile == 'recovery-v3':
+                from .curriculum_v3 import validate_config
+                validate_config(state['skill_levels'], result.unlocks)
+                if not set(result.state_dict()) <= state.keys() or len(set(result.mastered_groups)) != len(result.mastered_groups):
+                    raise ValueError('missing or duplicated V3 curriculum state')
+                if result.completed_rounds >= 900:
+                    r = result.completed_rounds
+                    if (result.last_evaluation_round not in (r // 100 * 100, (r - 1) // 100 * 100)
+                            or result.last_evaluation_round < 900 or len(result.mastered_groups) < 29
+                            or result.last_diagnostic_round < 900
+                            or (result.stage == 'A' and r - result.last_diagnostic_round > 25)):
+                        raise ValueError('inconsistent V3 evaluation cursors or protection state')
+            else:
+                v2.validate_config(result.skill_levels, result.unlocks)
             last = result.last_diagnostic_round
             if (type(last) is not int or (last != -1 and (last <= 0 or last % 25 or last > result.completed_rounds))
                     or not isinstance(result.mastered_groups, list)

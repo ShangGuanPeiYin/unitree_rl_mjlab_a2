@@ -45,10 +45,17 @@ class LearningBudget(BudgetLedger):
 
     def limits(self, totals, stage):
         key = 'learning:' + self.course(stage)
-        return dict(
+        limits = dict(
             stage=(totals.get(key, 0), self.stage_limits[stage]),
             arm=(sum(v for k, v in totals.items() if k.startswith(f'learning:{self.arm}/')), self.arm_limit),
             project=(sum(v for k, v in totals.items() if k.startswith('learning:')), self.project_limit))
+
+        if self.config.training_profile == 'recovery-v3' and stage != 'C' and not self.config.diagnostic:
+            limits['C_reserve'] = (limits['project'][0], self.project_limit - 2000 * self.per_round)
+        return limits
+
+    def remaining(self, stage):
+        return {key: cap - spent for key, (spent, cap) in self.limits(self.totals(), stage).items()}
 
     def can_reserve(self, samples, stage):
         return all(spent + samples <= limit for spent, limit in self.limits(self.totals(), stage).values())

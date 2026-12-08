@@ -261,15 +261,20 @@ def evaluation_budget_plan(batch_size=20):
 
 def recovery_evaluation_budget_plan(historical_charged=0, batch_size=20, *, training_profile='recovery-v1'):
     """Upper bound for a single recovery arm, keeping every historical charge."""
-    if training_profile not in ('recovery-v1', 'recovery-v2'):
+    if training_profile not in ('recovery-v1', 'recovery-v2', 'recovery-v3'):
         raise ValueError('invalid recovery budget profile')
+    v3 = training_profile == 'recovery-v3'
     v2 = training_profile == 'recovery-v2'
-    definitions = [('recovery_A',7 if v2 else 10,cases.build_manifest('dev',stage='A',level=0)),
+    definitions = [('recovery_A',6 if v3 else 7 if v2 else 10,cases.build_manifest('dev',stage='A',level=0)),
         ('recovery_B',15,cases.build_manifest('dev',stage='B',level=3)),
         ('recovery_C',20,cases.build_manifest('dev',stage='C',level=3)),
         ('candidate_pressure',5,build_pressure_manifest()),('final',1,cases.build_manifest('final')),
         ('pressure_final',1,build_pressure_manifest('final'))]
     rows = {name:dict(calls=n,**cases.manifest_summary(manifest,batch_size)) for name,n,manifest in definitions}
+    if v3:
+        rows['motor_diagnostic'] = dict(calls=24, cases=120, groups=6,
+            evaluation_batch_size=batch_size, max_physical_samples=120_000,
+            max_effective_samples=120_000, max_padding_samples=0, retries_charge_additional_samples=True)
     if v2:
         # Rounds 825..1500, including coincidence with formal development suites.
         rows['motor_diagnostic'] = dict(calls=28, cases=100, groups=5,

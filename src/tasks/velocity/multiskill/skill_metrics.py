@@ -42,13 +42,34 @@ class SkillMeasurements:
         if not hasattr(env, '_v2_gait_metrics'):
             env._v2_gait_metrics = _Gait(env.num_envs)
         self.gait = env._v2_gait_metrics
+        self.v3 = getattr(env, 'training_profile', None) == 'recovery-v3'
+        self.env = env
+        self.support_sums = Counter()
+        self.dimensions = {}
         self.ids = torch.empty(total, dtype=torch.long)
         self.index = {}
         self.rows = {}
         self.sums = {}
 
     def snapshot(self, start, cases):
-        labels = [c.get('skill', c['task']) for c in cases]
+        if self.v3:
+            labels = []
+            for case, state in zip(cases, self.env.states, strict=True):
+                terrain = case['terrain']
+                ground = f"{terrain['kind']}:{terrain['amplitude']}:{terrain['slope_deg']}"
+                segment = state.phase
+                speed = case['speed_band']
+                if case['role'] == 'TRANSITION':
+                    segment = 'ramp' if state.in_ramp else f'hold{state.segment_index}'
+                    speed = 'ramp' if state.in_ramp else ','.join(f'{x:g}' for x in state.command)
+                fields = (case['role'], case['direction'], speed, case['variant'], ground, segment)
+                label = '|'.join(map(str, fields))
+                if label not in self.dimensions:
+                    self.dimensions[label] = dict(zip(('role', 'direction', 'speed_band', 'variant',
+                                                       'terrain', 'segment'), fields, strict=True))
+                labels.append(label)
+        else:
+            labels = [c.get('skill', c['task']) for c in cases]
         for label, n in Counter(labels).items():
             if label not in self.index:
                 self.index[label] = len(self.index)
@@ -71,6 +92,10 @@ class SkillMeasurements:
         support = frame['safe_support']
         contact_data = torch.cat((contacts, support, frame['foot_tangent_speed'],
                                   frame['stable'][:, None], frame['in_ramp'][:, None]), dim=1).cpu().double()
+        if self.v3:
+            supported = torch.bincount(ids, weights=frame['valid_support'].cpu().double(), minlength=len(self.index))
+            for label, index in self.index.items():
+                self.support_sums[label] += int(supported[index])
         lift, alternating = self.gait.update(step, contact_data[:, :4].bool())
         safe = contact_data[:, 4:8]
         slip = (safe * contact_data[:, 8:12]).sum(1)
@@ -112,6 +137,8 @@ class SkillMeasurements:
         end = 9 + len(self.reward_keys)
         for name, row in self.rows.items():
             n = row['physical_samples']
+            if self.v3:
+                row.update(self.dimensions[name], valid_support_fraction=self.support_sums[name] / n)
             total = self.sums[name]
             means = total / n
             row['mean_command'] = dict(zip(_AXES, means[:3].tolist(), strict=True))

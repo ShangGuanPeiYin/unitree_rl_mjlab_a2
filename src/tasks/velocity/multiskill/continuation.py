@@ -73,9 +73,16 @@ def load_continuation(path, config, gpu=None):
     old = json.loads((arm_dir / 'identity.json').read_text())
     new = identity(config, gpu=gpu)
     old_count = old['config']['num_envs']
+    v3 = config.training_profile == 'recovery-v3'
+    if v3:
+        from .migration_v3 import SOURCE
+        if (source.name != 'round_000900_002.pt' or sha256(source) != SOURCE
+                or old_count != 4096 or config.num_envs != 8096
+                or old['config'].get('training_profile') != 'recovery-v2'):
+            raise ValueError('only the pinned V2 round 900 source may expand to 8096')
     if (not config.skip_teacher_evaluation or config.diagnostic or arm_dir.name != config.perception
             or arm_dir.parent.name != 'arms' or old_count not in FORMAL_ENV_COUNTS
-            or config.num_envs > old_count):
+            or (config.num_envs > old_count and not v3)):
         raise ValueError('checkpoint continuation needs a compatible trusted formal arm and environment count')
     source_profile = old['config'].get('training_profile', 'legacy')
     target_profile = config.training_profile
@@ -84,6 +91,7 @@ def load_continuation(path, config, gpu=None):
     compatible = dict(old['config'], training_profile=source_profile, num_envs=config.num_envs)
     if upgrade:
         if (source_profile, target_profile, compatible['rounds'], config.rounds) not in (
+                ('recovery-v2', 'recovery-v3', 5000, 5000),
                 ('legacy', 'recovery-v1', 4000, 5000), ('recovery-v1', 'recovery-v2', 5000, 5000)):
             raise ValueError('unsupported checkpoint training profile transition')
         compatible.update(training_profile=target_profile, rounds=config.rounds)
@@ -116,6 +124,9 @@ def load_continuation(path, config, gpu=None):
                 or state['perception']['alpha'] != 1. or state['perception']['arm'] != 'heuristic'):
             raise ValueError('recovery-v2 requires evaluated V1 A/0 round 800, heuristic, 4096 environments')
         baseline = _v2_baseline(arm_dir, state, old, source_ledger)
+    if v3:
+        from .migration_v3 import baseline as verify_baseline
+        baseline = verify_baseline(source, state, old, source_ledger)
     previous = source_project / 'continuation.json'
     prior = json.loads(previous.read_text()) if previous.is_file() else {}
     delta = (old_count - config.num_envs) * config.rollout
@@ -132,7 +143,7 @@ def load_continuation(path, config, gpu=None):
     if upgrade:
         prior_a = stage_limits(source_profile)['A']
         new_a = stage_limits(target_profile)['A']
-        if target_profile == 'recovery-v2':
+        if target_profile in ('recovery-v2', 'recovery-v3'):
             receipt['baseline'] = baseline
         receipt.update(training_upgrade=f'{source_profile}-to-{target_profile}',
             source_training_profile=source_profile, target_training_profile=target_profile,
@@ -208,6 +219,9 @@ def prepare_continuation(project, config, source, gpu=None):
                     or existing['config'] != expected['config']
                     or existing['target_code_sha256'] != expected['code_sha256']):
                 raise ValueError('continuation provenance differs from existing output')
+            if config.training_profile == 'recovery-v3':
+                from .migration_v3 import validate_receipt
+                validate_receipt(existing)
             for name in JOURNALS:
                 entry = existing['journals'][name]
                 path = project / name
@@ -220,6 +234,9 @@ def prepare_continuation(project, config, source, gpu=None):
             if any(arm.glob('round_*_*.pt')):
                 # recover_latest verifies the committed local state and its ledger.
                 return None
+            if config.training_profile == 'recovery-v3' and any(
+                    (project / name).stat().st_size != existing['journals'][name]['bytes'] for name in JOURNALS):
+                raise ValueError('V3 local checkpoints missing after new physical charges')
         state, receipt = load_continuation(source, config, gpu)
         if existing:
             if any(existing.get(k) != v for k, v in receipt.items()):
@@ -244,6 +261,9 @@ def prepare_continuation(project, config, source, gpu=None):
                 receipt['journals'] = entries
                 atomic_json(pending, receipt)
                 os.fsync(fd)
+            if config.training_profile == 'recovery-v3':
+                from .migration_v3 import validate_receipt
+                validate_receipt(receipt)
             for name, handle in zip(JOURNALS, handles, strict=True):
                 _copy_journal(handle, project / name, receipt['journals'][name])
             ledger = BudgetLedger(project / JOURNALS[0])
@@ -257,10 +277,14 @@ def prepare_continuation(project, config, source, gpu=None):
     state['env']['episode_ids'] = state['env']['episode_ids'][:config.num_envs]
     if receipt.get('training_upgrade'):
         state['training_upgrade'] = receipt['training_upgrade']
+        if config.training_profile == 'recovery-v3':
+            from .curriculum_v3 import migrate_sampler
+            course = Curriculum.from_state(receipt['baseline']['initial_course'], config.training_profile)
+            state['env'] = migrate_sampler(state['env'], course.environment_config())
         state['env']['training_profile'] = config.training_profile
         curriculum = Curriculum.from_state(state['curriculum'])
-        if config.training_profile == 'recovery-v2':
-            curriculum = Curriculum.from_state(receipt['baseline']['initial_course'], training_profile='recovery-v2')
+        if config.training_profile in ('recovery-v2', 'recovery-v3'):
+            curriculum = Curriculum.from_state(receipt['baseline']['initial_course'], training_profile=config.training_profile)
             state['learner']['training_profile'] = config.training_profile
         curriculum.training_profile = config.training_profile
         curriculum.motor_level = 0

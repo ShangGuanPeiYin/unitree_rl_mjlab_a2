@@ -59,14 +59,14 @@ class TaskState:
         self.segment_index = 0
         self.in_ramp = False
         self.motion_segments = None
-        if (case.get('suite') == 'train' and case.get('training_profile') in ('recovery-v1', 'recovery-v2')
+        if (case.get('suite') == 'train' and case.get('training_profile') in ('recovery-v1', 'recovery-v2', 'recovery-v3')
                 and self.task in ('FLAT', 'ROUGH', 'STAND')
                 and 'training_episode_steps' in case):
             self.episode_steps = case['training_episode_steps']
             if type(self.episode_steps) is not int or not 1 <= self.episode_steps <= self.max_steps:
                 raise ValueError('training episode length must fit the case step budget')
 
-            if case['training_profile'] == 'recovery-v2' and self.task in ('FLAT','ROUGH'):
+            if case['training_profile'] in ('recovery-v2', 'recovery-v3') and self.task in ('FLAT','ROUGH'):
                 self.motion_segments = self.case.get('motion_segments')
 
     def _enter(self, phase, x, command=None):

@@ -125,12 +125,18 @@ def run_diagnostics(checkpoint, output, curriculum, **kwargs):
 def protection_gate(report, dev_dir, previous_passed=()):
     """Guard long training using only complete, matching formal dev evidence."""
     manifest = cases.build_manifest('dev', stage=report['stage'], level=report['level'])
+    groups = _verified_groups(report, dev_dir, manifest, formal=True)
+    return _guard_from_groups(groups, previous_passed)
+
+
+def _guard_from_groups(groups, previous_passed):
+    """Apply the common base protections and measure projected motion once."""
     mastered = set(previous_passed)
     basic = set()
     reasons = []
     up_total = up_ok = forward_total = forward_ok = flat_total = flat_falls = 0
     speeds = {}
-    for case, summary, records in _verified_groups(report, dev_dir, manifest, formal=True):
+    for case, summary, records in groups:
         task = case['task']
         if task not in ('UP', 'FLAT'):
             continue

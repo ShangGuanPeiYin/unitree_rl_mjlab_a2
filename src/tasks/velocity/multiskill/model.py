@@ -165,7 +165,7 @@ class MultiskillActorCritic(V10ActorCritic):
     def __init__(self,perception_arm='fpm', training_profile='legacy'):
         if perception_arm not in ARMS:
             raise ValueError('unknown R4 perception arm')
-        if training_profile not in ('legacy', 'recovery-v1', 'recovery-v2'):
+        if training_profile not in ('legacy', 'recovery-v1', 'recovery-v2', 'recovery-v3'):
             raise ValueError('unknown R4 training profile')
         super().__init__()
         self.training_profile = training_profile

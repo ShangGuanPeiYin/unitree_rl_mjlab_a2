@@ -266,6 +266,9 @@ def sample_command(rng):
 
 def training_case(role, stage='A', level=0, rng=None, index=0, *, training_profile='legacy',
                   training_round=0, motor_level=0, skill_levels=None, unlocks=None, dedicated_stop=False):
+    if training_profile == 'recovery-v3':
+        from .curriculum_v3 import training_case as v3_case
+        return v3_case(role, stage, level, rng, index, skill_levels, unlocks)
     if training_profile == 'recovery-v2':
         from .curriculum_v2 import training_case as v2_case
         return v2_case(role, stage, level, rng, index, skill_levels, unlocks)

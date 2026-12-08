@@ -218,9 +218,9 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     role_names = []
     per_task = {}
     profile = getattr(model, 'training_profile', 'legacy')
-    measurements = _RecoveryMeasurements() if profile in ('recovery-v1', 'recovery-v2') else None
+    measurements = _RecoveryMeasurements() if profile in ('recovery-v1', 'recovery-v2', 'recovery-v3') else None
     skills = None
-    if profile == 'recovery-v2':
+    if profile in ('recovery-v2', 'recovery-v3'):
         from .skill_metrics import SkillMeasurements
         skills = SkillMeasurements(env, total)
     domain_counts = Counter()
@@ -437,7 +437,10 @@ class MultiskillLearner:
             raise ValueError(f'rollout missing required {phase} observations: {sorted(missing)}')
         totals = dict(policy=0., value=0., entropy=0., s1_bc=0., eth_bc=0., kl=0., grad_norm=0.,
                       feature=0.,shadow=0.)
-        v2 = self.training_profile == 'recovery-v2'
+        v2 = self.training_profile in ('recovery-v2', 'recovery-v3')
+        v3 = self.training_profile == 'recovery-v3'
+        if v3:
+            clip_counts = torch.zeros((n, 3), dtype=torch.long)
         recovery = v2 or self.training_profile == 'recovery-v1'
         if v2:
             totals.update(policy_clip_fraction=0., value_clip_fraction=0.)
@@ -456,6 +459,8 @@ class MultiskillLearner:
                 self.optimizer.zero_grad(set_to_none=True)
                 count = len(ids)
                 batch = {key: 0. for key in totals if key != 'grad_norm'}
+                if v3:
+                    clipped_parts = []
                 for part in ids.split(self.microbatch):
                     obs = _obs_at(rollout['obs'], part, device, keys.get('replay'))
                     prediction = self.model.evaluate(obs).flatten()
@@ -474,6 +479,10 @@ class MultiskillLearner:
                         logp = dist.log_prob(rollout['actions'][part].to(device)).sum(-1)
                         log_ratio = logp-rollout['log_prob'][part].to(device)
                         ratio = log_ratio.exp()
+                        if v3:
+                            clipped_parts.append(torch.stack((
+                                (ratio.detach() - 1).abs() > PPO_SETTINGS['clip'],
+                                (prediction.detach() - old_value).abs() > PPO_SETTINGS['value_clip']), dim=1))
                         a = ((adv[part]-adv_mean)/(adv_std+1e-8)).to(device)
                         policy = -torch.minimum(ratio*a, ratio.clamp(1-PPO_SETTINGS['clip'], 1+PPO_SETTINGS['clip'])*a).sum()/count
                         entropy = dist.entropy().sum(-1).sum()/count
@@ -520,6 +529,9 @@ class MultiskillLearner:
                         batch['value_clip_fraction'] = float(batch['value_grad_norm'] > PPO_SETTINGS['max_grad_norm'])
                 else:
                     grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), PPO_SETTINGS['max_grad_norm'], error_if_nonfinite=True)
+                if v3 and joint:
+                    clip_counts[ids, :2] += torch.cat(clipped_parts).cpu().long()
+                    clip_counts[ids, 2] += 1
                 self.optimizer.step()
                 if joint:
                     self.model.constrain_std()
@@ -548,12 +560,19 @@ class MultiskillLearner:
         if v2:
             metrics['action_std'] = self.model.std.detach().cpu().tolist()
             metrics['per_skill'] = {}
+            if v3:
+                order = torch.argsort(rollout['skill_ids'])
+                groups = order.split(torch.bincount(rollout['skill_ids']).tolist())
             for i, name in enumerate(rollout.get('skill_names', ())):
-                mask = rollout['skill_ids'] == i
+                mask = groups[i] if v3 else rollout['skill_ids'] == i
                 group = adv[mask]
                 metrics['per_skill'][name] = dict(samples=group.numel(),
                     advantage_mean=float(group.mean()), advantage_std=float(group.std(unbiased=False)),
                     sampled_action_std=rollout['actions'][mask].std(dim=0, unbiased=False).tolist())
+                if v3:
+                    policy, value, visits = clip_counts[mask].sum(0).tolist()
+                    metrics['per_skill'][name].update(optimizer_visits=visits,
+                        ratio_clip_fraction=policy / max(visits, 1), value_clip_fraction=value / max(visits, 1))
         return metrics
 
     def state_dict(self):

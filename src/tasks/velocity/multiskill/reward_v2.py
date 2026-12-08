@@ -64,25 +64,16 @@ class V2RewardState:
         actual = torch.cat((delta_xy, t['yaw_rate'][:, None] * DT), -1) * sign
         # Unsupported or sliding progress cannot be cashed in on the next stance.
         actual = torch.where(grounded[:, None], actual, actual.clamp_max(0))
-        target = cmd.abs().clamp_min(.05) * axes * DT
+        target = self._target(t, axes)
         self.history.masked_fill_(changed[None, :, None], 0.)
         self.history[self.cursor] = torch.cat((actual, target), -1)
         self.cursor = (self.cursor + 1) % _WINDOW
         self.age = torch.where(changed, 1, self.age + 1)
         distance, request = self.history.sum(0).chunk(2, -1)
-        ratio = (distance / request.clamp_min(1e-9)).clamp(-1., 1.)
-        progress = (ratio * self.axis_weight).sum(-1) / axes.sum(-1).clamp_min(1)
-        progress = torch.where(grounded, progress, progress.clamp_max(0))
-        # A composite command needs progress on every requested axis.
-        weakest = ratio.masked_fill(~axes, 1.).amin(-1)
-        forward = walking & ~ramp & grounded & ((actual > 0) | ~axes).all(-1)
-        self.forward_streak = torch.where(forward, torch.where(changed, 1, self.forward_streak + 1), 0)
         self.started &= ~boundary
-        start = (self.forward_streak >= _WINDOW) & (weakest >= .30 - 1e-6) & ~self.started
+        progress, start, sustained, reverse = self._movement(
+            t, distance / request.clamp_min(1e-9), axes, actual, walking, grounded, changed, ramp)
         self.started |= start
-        mature = walking & ~ramp & (self.age >= _WINDOW)
-        sustained = mature & grounded & (weakest >= .60 - 1e-6)
-        reverse = mature & (weakest <= -.20)
 
         position = t['position'][:, :2]
         self.turn_origin = torch.where(changed[:, None], position - t['delta_world'][:, :2], self.turn_origin)
@@ -105,6 +96,23 @@ class V2RewardState:
             turn_drift=turn_drift, stable_duration=self.stable_streak.clamp_max(25) / 25.,
             stable_event=establish.float(), hold_drift=hold_drift * hold * self.established,
         )
+
+    def _target(self, t, axes):
+        return t['command'].abs().clamp_min(.05) * axes * DT
+
+    def _movement(self, t, net, axes, actual, walking, grounded, changed, ramp):
+        ratio = net.clamp(-1., 1.)
+        progress = (ratio * self.axis_weight).sum(-1) / axes.sum(-1).clamp_min(1)
+        progress = torch.where(grounded, progress, progress.clamp_max(0))
+        # A composite command needs progress on every requested axis.
+        weakest = ratio.masked_fill(~axes, 1.).amin(-1)
+        forward = walking & ~ramp & grounded & ((actual > 0) | ~axes).all(-1)
+        self.forward_streak = torch.where(forward, torch.where(changed, 1, self.forward_streak + 1), 0)
+        start = (self.forward_streak >= _WINDOW) & (weakest >= .30 - 1e-6) & ~self.started
+        mature = walking & ~ramp & (self.age >= _WINDOW)
+        sustained = mature & grounded & (weakest >= .60 - 1e-6)
+        reverse = mature & (weakest <= -.20)
+        return progress, start, sustained, reverse
 
 
 def apply_v2_terms(t, velocity, raw, weighted):

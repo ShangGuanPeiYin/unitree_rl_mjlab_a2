@@ -6,6 +6,7 @@ from src.tasks.velocity.v10.rewards import AirtimeTracker
 from src.tasks.velocity.v10.rewards import compute_reward as original_reward
 
 from .reward_v2 import V2RewardState, apply_v2_terms
+from .reward_v3 import V3RewardState, apply_v3_terms
 from .spec import DT
 
 
@@ -97,6 +98,8 @@ def compute_reward(t):
     weighted['nonfoot_contact'] = -.02*contact
     if 'v2_terms' in t:
         apply_v2_terms(t, v, raw, weighted)
+    if 'v3_terms' in t:
+        apply_v3_terms(t, v, raw, weighted)
     reward = sum(weighted.values())
     if not torch.isfinite(reward).all():
         raise FloatingPointError('nonfinite multiskill reward')

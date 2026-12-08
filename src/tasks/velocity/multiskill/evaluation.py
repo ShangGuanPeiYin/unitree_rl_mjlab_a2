@@ -6,7 +6,7 @@ select a model on the final suite.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import copy
 import fcntl
 import hashlib
@@ -80,14 +80,17 @@ class EpisodeMetrics:
     """Streaming independent grader; memory is bounded per environment."""
     def __init__(self,case):
         self.case = copy.deepcopy(case)
-        self.training_lesson = (case.get('suite') == 'train' and case.get('training_profile') in ('recovery-v1','recovery-v2')
+        self.training_lesson = (case.get('suite') == 'train' and case.get('training_profile') in ('recovery-v1','recovery-v2','recovery-v3')
                                 and case['task'] in ('FLAT','ROUGH','STAND') and 'training_episode_steps' in case)
         self.expected_steps = case['training_episode_steps'] if self.training_lesson else 1000
         if self.training_lesson and (type(self.expected_steps) is not int or not 1 <= self.expected_steps <= case['max_steps']):
             raise ValueError('training lesson duration must fit the case step budget')
         self.motion_segments = (self.case.get('motion_segments') if self.training_lesson
-                                and case['training_profile']=='recovery-v2'
+                                and case['training_profile'] in ('recovery-v2','recovery-v3')
                                 and case['task'] in ('FLAT','ROUGH') else None)
+        self.start_window = (deque(maxlen=15) if case.get('suite') == 'diagnostic'
+                             and case.get('diagnostic_profile') == 'recovery-v3' else None)
+        self.start_step = None
         self.motion_index = 0
         self.hold_warmup_steps = self.expected_steps // 2
         self.hold_scoring_steps = self.expected_steps - self.hold_warmup_steps
@@ -227,6 +230,17 @@ class EpisodeMetrics:
             if self.motion_segments:
                 segment = self.motion_segments[self.motion_index]
                 warmup = segment['hold_start']-segment['start']+25
+            if self.start_window is not None and self.count <= 100 and self.start_step is None:
+                # Measure the first supported start independently of the policy
+                # and reward buffers. Leave the original 900 scored steps intact.
+                axis = int(np.argmax(np.abs(c)))
+                projected = float(np.sign(c[axis]) * (db[axis] if axis < 2 else yaw_rate*DT))
+                supported = bool(support.any() and tangent[support].mean() <= .10)
+                self.start_window.append((projected if supported else min(0., projected), supported))
+                if (len(self.start_window) == 15 and supported and not self.physical_failure and not self.timeout
+                        and sum(ok for _, ok in self.start_window) >= 12
+                        and sum(d for d, _ in self.start_window) >= .30 * abs(c[axis]) * DT * 15):
+                    self.start_step = self.count
             if s['count']>warmup:
                 s['scored']+=1
                 s['error_xy2']+=float(np.square(vb-c[:2]).sum())
@@ -333,6 +347,8 @@ class EpisodeMetrics:
             stratum_id=self.case.get('stratum_id'),steps=self.count,segments=self.segments,
             top_verified=self.top_seen,bottom_verified=self.bottom_seen,
             terrain_seed=self.case['terrain']['terrain_seed'])
+        if self.start_window is not None:
+            self.finished['start_step'] = self.start_step
         if self.training_lesson:
             self.finished.update(grading_scope=self.case['training_profile']+'-training-lesson',
                                  expected_steps=self.expected_steps)

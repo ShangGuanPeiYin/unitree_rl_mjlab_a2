@@ -22,9 +22,9 @@ def parser():
     p.add_argument('--device', default='cuda:1')
     p.add_argument('--num-envs', type=int, default=8096)
     p.add_argument('--rollout', type=int, default=48)
-    p.add_argument('--rounds', type=int, default=None, help='Default: 4000 legacy, 5000 recovery-v1/v2')
-    p.add_argument('--training-profile', choices=('legacy', 'recovery-v1', 'recovery-v2'), default='legacy',
-        help='Explicit training objective/curriculum revision; recovery-v1 imports round 500, recovery-v2 imports evaluated V1 round 800')
+    p.add_argument('--rounds', type=int, default=None, help='Default: 4000 legacy, 5000 recovery-v1/v2/v3')
+    p.add_argument('--training-profile', choices=('legacy', 'recovery-v1', 'recovery-v2', 'recovery-v3'), default='legacy',
+        help='Explicit training objective/curriculum revision; recovery-v1 imports round 500, recovery-v2 imports evaluated V1 round 800, recovery-v3 imports stopped V2 round 900')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--threads', type=int, default=8)
     p.add_argument('--output', type=Path, default=ROOT / 'logs/a2_multiskill/r4_N8096', help='Shared project root; arm runs live under arms/<arm>')
@@ -194,7 +194,7 @@ def check_report(config, project):
     if config.training_profile != 'legacy':
         bound = Path(project) / 'evaluation_budget.json'
         prior = json.loads(bound.read_text()) if bound.exists() else {}
-        budget = recovery_evaluation_budget_plan(prior.get('historical_charged', 0), training_profile=config.training_profile)
+        budget = recovery_evaluation_budget_plan(prior.get('historical_charged', 34_955_252 if config.training_profile == 'recovery-v3' else 0), training_profile=config.training_profile)
     else:
         budget = evaluation_budget_plan()
     if not budget['passed']:
@@ -258,7 +258,7 @@ def main(argv=None):
     from src.tasks.velocity.multiskill.state import identity
     config = TrainConfig(num_envs=args.num_envs, rollout=args.rollout, seed=args.seed,
         rounds=args.rounds, device=args.device, diagnostic=args.diagnostic,
-        perception=args.perception or 'fpm', skip_teacher_evaluation=args.skip_teacher_evaluation,
+        perception=args.perception or ('heuristic' if args.training_profile == 'recovery-v3' else 'fpm'), skip_teacher_evaluation=args.skip_teacher_evaluation,
         training_profile=args.training_profile).validate()
     if args.mode == 'check':
         print(json.dumps(check_report(config, project), indent=2))

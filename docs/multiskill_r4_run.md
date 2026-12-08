@@ -6,6 +6,31 @@
 [Watch Your Step](https://arxiv.org/html/2610.29612v1)、
 [foothold-prediction-model](https://github.com/leggedrobotics/foothold-prediction-model/tree/20009c33639a55c100c21e0c4747bec13b22f161)。
 
+## Recovery V3 从第 900 轮续训
+
+按 [V3 设计](multiskill_recovery_v3_sds.md) 使用 8096 个环境、GPU 1 和 heuristic 单臂。先执行不采样的检查和真实 CPU 导入回归。后者需要旧 V2 目录及临时账本副本空间。源码、测试和 Python 验收脚本均参与训练身份校验，启动后保持不变。
+
+```bash
+cd ~/research/unitree_rl_mjlab_a2_multiskill
+py=$HOME/miniconda3/envs/a2/bin/python
+project=logs/a2_multiskill/recovery_v3_N8096_heuristic_from900
+arm=$project/arms/heuristic
+"$py" scripts/with_matched_cuda_driver.py --mode check --training-profile recovery-v3 --perception heuristic --skip-teacher-evaluation --output "$project"
+A2_REAL_V3_IMPORT=1 OMP_NUM_THREADS=2 MUJOCO_GL=egl "$py" -m pytest -q tests/test_multiskill_v3_migration.py
+tmux new-session -d -s a2_multiskill_v3 -c "$PWD" 'scripts/run_a2_multiskill_v3.sh --bootstrap'
+```
+
+启动器持有项目日志锁，每个进程另取物理 GPU UUID 执行锁。等待至少 9216 MiB 空闲显存，运行时主机可用内存低于 8 GiB 或遥测异常即退出。首次导入只读 V2 的 round_000900_002.pt、评估绑定模型和原始证据。不要并行推进旧分支。检查 continuation.json、migration_check.json 和 accepted_901.json、accepted_902.json、accepted_905.json。三段全部通过后自动进入无限定停止轮的长训。出错先排查并保留证据，手动恢复时使用同一命令，启动器按验收凭据跳过已完成阶段。已有本地检查点的恢复使用本地账本和采样器。
+
+```bash
+tail -F "$project/train.log" | grep --line-buffered -E '\[V3\]|round_begin|training_error|protection_checked|training_stopped|Traceback'
+jq '{event,completed_rounds,round,reason,error}' "$arm/status.json"
+jq '{skill_levels,unlocks,guard_stop,protection_reasons,remaining_samples,next_diagnostic,next_development}' "$arm/curriculum_v3.json"
+tail -1 "$arm/skill_metrics.jsonl" | jq '[.per_skill[] | select(.role=="BACKWARD") | {speed_band,terrain,physical_samples,mean_actual_velocity,start_events,valid_support_fraction}]'
+```
+
+第 925 轮起每 25 轮独立诊断六个方向。第 1000 轮检查倒走两档和另外至少两个方向的进步，1100 轮起六项均须达到完整速度门槛。保护失败停止且普通重启保留停止状态。每轮学习扣 388608 个物理样本，A/B 须保留 C 的 777216000 个样本，按当前历史支出 A 最晚到 1499。五轮验收只能证明运行、更新及恢复正常。
+
 ## Recovery V2 从第 800 轮续训
 
 [设计、分组、阈值及验收](multiskill_recovery_v2_sds.md) 记录本次联合实验。旧版第 800 轮必须先用其绑定源码 08ea847 完成开发评估，保留原目录及账本。结束 V1 后使用 V2 源码启动。首次启动从旧目录 latest.pt 读取评估后检查点。GPU 1 空闲显存至少 9 GiB 且执行锁可用时启动。启动前不检查主机可用内存。运行时沿用项目原有的 8 GiB 保护，触发后报错退出。
