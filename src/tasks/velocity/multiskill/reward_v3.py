@@ -14,8 +14,9 @@ _STATIC = math.exp(-(1 / .65)**2)
 class V3RewardState(V2RewardState):
     """Share the V2 displacement ring, reset boundaries and event latch."""
 
-    def __init__(self, num_envs, device='cpu'):
+    def __init__(self, num_envs, device='cpu', *, include_forward=False):
         super().__init__(num_envs, device)
+        self.include_forward = include_forward
         self.support = torch.zeros(_WINDOW, num_envs, dtype=torch.bool, device=device)
 
     def reset(self, ids):
@@ -24,7 +25,7 @@ class V3RewardState(V2RewardState):
 
     def _target(self, t, axes):
         cmd = t['command']
-        pure = (axes.sum(-1) == 1) & (cmd[:, 0] <= 0)
+        pure = (axes.sum(-1) == 1) & ((cmd[:, 0] <= 0) | self.include_forward)
         active = (t['recovery_training'] & t['motion_task'] & ~t['endpoint_task'] &
                   ~t['up_task'] & ~t['padding'] & t['cruise'] & ~t['in_ramp'] & pure)
         t['direction_active'] = active

@@ -118,7 +118,8 @@ def _generator(terrains, origins, seed):
 
 class MultiskillEnv:
     def __init__(self, num_envs=8096, device='cuda:1', seed=42, curriculum=None,
-                 cases=None, auto_reset=True, perception='legacy', training_round=0, training_profile='legacy'):
+                 cases=None, auto_reset=True, perception='legacy', training_round=0, training_profile='legacy',
+                 terrain_templates=None):
         from mjlab.envs import ManagerBasedRlEnv
         from src.tasks.velocity.v07.env_cfg import env_cfg
         from src.tasks.velocity.v09.map import ProprioHistory
@@ -146,7 +147,7 @@ class MultiskillEnv:
         self.control_steps = 0
         self.physics_step_id = 0
         self._allocate_roles()
-        self.terrains = terrain_catalog(self.fixed_cases)
+        self.terrains = terrain_catalog(self.fixed_cases if terrain_templates is None else terrain_templates)
         self._terrain_ids = {t: i for i, t in enumerate(self.terrains)}
         self._origins = geometry.atlas_origins(self.terrains)
         self.origins = torch.as_tensor(self._origins, dtype=torch.float32, device=device)

@@ -188,7 +188,7 @@ def collect_rollout(env, model, teachers=None, horizon=48, microbatch=256,
     if type(horizon) is not int or horizon < 1 or type(microbatch) is not int or microbatch < 1:
         raise ValueError('positive rollout horizon and microbatch required')
     number = getattr(model, 'training_round', 1) if round_number is None else round_number
-    phase = phase_for_round(number)
+    phase = getattr(model, 'phase_for_round', phase_for_round)(number)
     if getattr(model, 'training_round', number) != number or getattr(model, 'learning_phase', phase) != phase:
         raise ValueError('prepare model training round before sampling')
     n = int(env.num_envs)
