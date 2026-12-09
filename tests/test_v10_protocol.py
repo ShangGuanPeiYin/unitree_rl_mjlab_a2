@@ -91,6 +91,14 @@ def test_flat_stop_restart_is_five_seconds_not_five_meters():
             x+=r['command']*.02;r['position']=[x,0.];trace.append(r)
     assert grade_case(row,trace,completed=True)['passed']
 
+    # A stop is graded on sustained hold quality, even without an early stable streak.
+    hold = trace[400:1400]
+    for frame in hold[:150]:
+        frame['stable'] = False
+    assert grade_case(row, trace, completed=True)['passed']
+    hold[-1]['position'][1] = .2
+    assert grade_case(row, trace, completed=True)['reasons'] == ['stand_quality:stand_0']
+
 
 def test_stand_drift_uses_start_of_last_ten_seconds():
     from src.tasks.velocity.v10.evaluation import grade_case
@@ -100,6 +108,18 @@ def test_stand_drift_uses_start_of_last_ten_seconds():
         r=_trace_row();r.update(phase='STAND',command=0.,v_body=[0.,0.],v_world=[0.,0.],stable=True,position=[.11 if i>=500 else 0.,0.])
         trace.append(r)
     assert not grade_case(row,trace,completed=True)['passed']
+
+
+def test_standing_from_reset_still_requires_uninterrupted_stability():
+    from src.tasks.velocity.v10.evaluation import grade_case
+    case = next(c for c in cases.suite('D1', 'A', 1) if c['task'] == 'F_STAND')
+    trace = []
+    for step in range(1000):
+        row = _trace_row()
+        row.update(phase='STAND', command=0., v_body=[0., 0.], v_world=[0., 0.],
+                   stable=step % 5 != 0)
+        trace.append(row)
+    assert grade_case(case, trace, completed=True)['reasons'] == ['late_stabilization:stand_0']
 
 
 def test_gpu_execution_lock_survives_parent_restart_boundary(tmp_path):

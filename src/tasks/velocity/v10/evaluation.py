@@ -136,12 +136,15 @@ def grade_case(case,trace,*,completed):
         if phase in ('STAND','HOLD'):
             label=f'stand_{stand_index}';stand_index+=1
             if len(segment)!=1000: reasons.append('incomplete_hold:'+label)
-            # First fully stable 25-frame block must finish by 3 seconds.
-            streak=0; established=False
-            for r in segment[:150]:
-                streak=streak+1 if r['stable'] else 0
-                if streak>=25: established=True;break
-            if not established: reasons.append('late_stabilization:'+label)
+            if phase == 'STAND':
+                # Standing from reset must stabilize within the first three seconds.
+                streak = 0
+                for row in segment[:150]:
+                    streak = streak + 1 if row['stable'] else 0
+                    if streak == 25:
+                        break
+                else:
+                    reasons.append('late_stabilization:' + label)
             metric=_stand_window(segment[500:1000],origin=segment[499]['position'] if len(segment)>=500 else None)
             if metric is None: reasons.append('missing_window:'+label)
             else:
