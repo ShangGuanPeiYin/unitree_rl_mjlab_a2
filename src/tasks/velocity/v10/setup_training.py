@@ -159,7 +159,7 @@ def evaluate(policy,stairs,name,root,checkpoint,ident,ledger,budget,monitor,devi
         del env;release_host_memory()
 
 
-def train_setup(root,*,num_envs=8096,device='cuda:0',evaluation_ledger=None,expected_physical=None):
+def train_setup(root,*,num_envs=8096,device='cuda:0',evaluation_ledger=None,expected_physical=None,grading_migration=None):
     from .env import V10Env
     from .runtime import frozen_teachers
     from .resources import ResourceMonitor
@@ -167,10 +167,12 @@ def train_setup(root,*,num_envs=8096,device='cuda:0',evaluation_ledger=None,expe
     root=Path(root).resolve();root.mkdir(parents=True,exist_ok=True)
     certificate=root/'certificate.json'
     if certificate.exists():
-        row=validate_certificate(certificate)
+        row=validate_certificate(certificate,grading_migration=grading_migration)
         if row['identity']['num_envs']!=num_envs or expected_physical and row['identity']['physical_sha256']!=expected_physical:
             raise ValueError('setup certificate requested N/physics differs')
         return dict(passed=True,reused=True,certificate=str(certificate),checkpoint=row['checkpoint'],physical_samples_executed=0)
+    if grading_migration is not None:
+        raise ValueError('grading migration requires the preserved setup certificate')
     if (root/'B_opened.json').exists():
         # No tuning or resampling on independent B. A complete passing B may be adopted.
         opened=json.loads((root/'B_opened.json').read_text());bp=root/f'round_{opened["round"]:06d}'/'acceptance_B'/'result.json'

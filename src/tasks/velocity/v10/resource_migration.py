@@ -27,10 +27,18 @@ def verify(ref):
     return path
 
 
-def validate_bridge(path):
+def validate_bridge(path,*,grading_migration=None):
     row=read(path)
+    target_source = code_fingerprint()
+    if grading_migration is not None:
+        from .grading_migration import validate_ref
+        migration = validate_ref(grading_migration)
+        profile = read(verify(migration['original_profile']))
+        if bound(path) != profile['transition']['resource_source_bridge']:
+            raise ValueError('grading migration resource bridge differs from original profile')
+        target_source = migration['from_code_sha256']
     if (row.get('schema')!=SCHEMA or row.get('from_code_sha256')!=ORIGIN_SOURCE
-        or row.get('to_code_sha256')!=code_fingerprint() or row.get('resource_enforcement')!='observe_only'):
+        or row.get('to_code_sha256')!=target_source or row.get('resource_enforcement')!='observe_only'):
         raise ValueError('resource source bridge identity changed')
     for key in ('original_profile','checkpoint','checkpoint_metadata','time_budget'):verify(row[key])
     return row

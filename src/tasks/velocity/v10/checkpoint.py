@@ -92,9 +92,9 @@ def checkpoint_save(path,state,memory_trace=None):
     trace_memory(memory_trace,'save_disk_validated')
     return digest
 
-def checkpoint_validate(state,*,num_envs,physical_sha256):
+def checkpoint_validate(state,*,num_envs,physical_sha256,expected_code_sha256=None):
     if (state.get('schema')!=SCHEMA or state.get('sds_sha256')!=spec.SDS_SHA256 or state.get('recipe')!=spec.RECIPE
-        or state.get('code_sha256')!=code_fingerprint()
+        or state.get('code_sha256')!=(expected_code_sha256 if expected_code_sha256 is not None else code_fingerprint())
         or state.get('teachers')!=teacher_identity()):raise ValueError('checkpoint identity mismatch')
     if state.get('num_envs')!=num_envs or state.get('physical_sha256')!=physical_sha256:raise ValueError('checkpoint N/physics mismatch')
     return state

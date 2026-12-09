@@ -64,7 +64,7 @@ def load_policy(path,device='cpu',certificate=None):
     return policy.eval(),state
 
 
-def validate_certificate(path,checkpoint=None):
+def validate_certificate(path,checkpoint=None,*,grading_migration=None):
     import json
     row=json.loads(Path(path).read_text())
     if row.get('protocol')!=PROTOCOL or row.get('passed') is not True:
@@ -73,6 +73,18 @@ def validate_certificate(path,checkpoint=None):
     if checkpoint is not None and cp.resolve()!=Path(checkpoint).resolve():raise ValueError('setup certificate checkpoint mismatch')
     if sha256(cp)!=ref['sha256']:raise ValueError('setup checkpoint changed')
     expected=identity(row['identity']['num_envs'],row['identity']['physical_sha256'])
+    if grading_migration is not None:
+        from .grading_migration import validate_ref
+        migration = validate_ref(grading_migration)
+        # The archived P0 controller binds the accepted certificate by path and digest.
+        prior_ref = migration['prior_controller']
+        if sha256(prior_ref['path']) != prior_ref['sha256']:
+            raise ValueError('archived grading migration controller changed')
+        prior = json.loads(Path(prior_ref['path']).read_text())
+        reference = prior['setup_certificate']
+        if Path(path).resolve() != Path(reference['path']).resolve() or sha256(path) != reference['sha256']:
+            raise ValueError('grading migration requires the original accepted setup certificate')
+        expected = dict(expected, code_sha256=migration['from_code_sha256'])
     if row['identity']!=expected:raise ValueError('setup certificate source identity changed')
     from .evaluation import grade_absolute_group
     from . import cases

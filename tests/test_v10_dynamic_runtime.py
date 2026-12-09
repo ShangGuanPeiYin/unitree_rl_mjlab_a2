@@ -144,3 +144,39 @@ def test_fresh_worker_initial_save_then_one_round_and_reload(seam,monkeypatch):
  assert result['round']==1 and result['consumed']==2048*48
  restored=cp.checkpoint_load(result['checkpoint'],num_envs=2048,physical_sha256=PHYS,restore_random=False,execution_profile=p)
  assert restored['rounds']['D1']==1
+
+
+def test_grading_migration_accepts_only_pinned_p0_with_predecessor_provenance(tmp_path, monkeypatch):
+    from src.tasks.velocity.v10 import execution_restore as restore, grading_migration
+
+    checkpoint = tmp_path / 'P0_000100_boundary.pt'
+    checkpoint.write_bytes(b'original P0')
+    predecessor = dict(path=str(tmp_path / 'previous.json'), sha256='old-profile')
+    bridge = dict(from_code_sha256=OLD, original_profile=predecessor,
+                  checkpoint=dict(path=str(checkpoint), sha256=cp.sha256(checkpoint)),
+                  dagger_checkpoint=dict(sha256='accepted-dagger'))
+    profile = dict(path=str(tmp_path / 'next.json'), sha256='new-profile', num_envs=8096,
+                   origin_checkpoint=None, document=dict(physical_sha256=PHYS,
+                   transition=dict(grading_migration={'path': 'receipt.json'})))
+    monkeypatch.setattr(grading_migration, 'validate_ref', lambda ref: bridge)
+    monkeypatch.setattr(restore, 'code_fingerprint', lambda: NEW)
+    checked = []
+    monkeypatch.setattr(restore, 'validate_admission',
+                        lambda profile, snapshot, *, expected_profile_sha: checked.append(expected_profile_sha))
+    state = dict(schema=cp.SCHEMA, sds_sha256=cp.spec.SDS_SHA256, recipe=cp.spec.RECIPE,
+                 code_sha256=OLD, physical_sha256=PHYS, teachers=cp.teacher_identity(), num_envs=8096,
+                 model={}, learner={}, reservoir={}, rng={}, env={}, budgets={}, rounds=dict(PPO=100),
+                 course='P0', extra=dict(controller_state=dict(worker_operation_id='learning_P0'),
+                 execution_profile=dict(predecessor, num_envs=8096, origin_checkpoint=None),
+                 dagger_acceptance=dict(model_sha256='accepted-dagger')))
+    kwargs = dict(num_envs=8096, physical_sha256=PHYS)
+    restore.authorize_checkpoint(state, checkpoint, profile, **kwargs)
+    assert checked == ['old-profile']
+    assert restore.bind_profile(state, profile)['execution_profile'] == restore.provenance(profile)
+    checkpoint.write_bytes(b'changed')
+    with pytest.raises(ValueError, match='exact predecessor'):
+        restore.authorize_checkpoint(state, checkpoint, profile, **kwargs)
+    checkpoint.write_bytes(b'original P0')
+    state['extra']['execution_profile']['sha256'] = 'another-profile'
+    with pytest.raises(ValueError, match='exact predecessor'):
+        restore.authorize_checkpoint(state, checkpoint, profile, **kwargs)

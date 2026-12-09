@@ -165,8 +165,16 @@ class DynamicOrchestrator(Orchestrator):
         super().__init__(run_dir,AUTHORIZATION,device=device,resume_reason=resume_reason,runner=runner,
             learning_ledger=profile['learning_ledger_path'],evaluation_ledger=profile['evaluation_ledger_path'])
         existing=self.state.get('execution_profile_sha256')
-        if existing and existing!=profile['sha256']:raise StopTraining('dynamic_execution_profile_changed')
-        self.state['execution_profile_sha256']=profile['sha256']
+        self.grading_migration = profile['document'].get('transition', {}).get('grading_migration')
+        if existing and existing != profile['sha256']:
+            if not self.grading_migration:
+                raise StopTraining('dynamic_execution_profile_changed')
+            from .grading_migration import validate_ref
+            receipt = validate_ref(self.grading_migration)
+            if existing != receipt['original_profile']['sha256'] or self.state['code_sha256'] != receipt['from_code_sha256']:
+                raise StopTraining('unexpected grading migration origin')
+        else:
+            self.state['execution_profile_sha256'] = profile['sha256']
         self.state['resource_status']='unverified_for_requested_N'
 
     def _assert_identity(self):
@@ -186,7 +194,7 @@ class DynamicOrchestrator(Orchestrator):
                 if path.exists() and read_json(path)!=row:raise StopTraining('dynamic_frozen_cases_changed')
                 if not path.exists():atomic_json(path,row)
                 frozen['suites'][f'{course}_{suite}']=dict(sha256=digest,path=str(path),replicas=replicas,groups=len(cases.groups(course)),max_samples=sum(r['max_steps'] for r in manifest))
-        path=freeze/'execution_plan.json'
+        path=freeze/('execution_plan_hold_grading.json' if self.grading_migration else 'execution_plan.json')
         if path.exists() and read_json(path)!=frozen:raise StopTraining('dynamic_frozen_plan_changed')
         if not path.exists():atomic_json(path,frozen)
         self.frozen=frozen
@@ -199,7 +207,20 @@ class DynamicOrchestrator(Orchestrator):
             sample_caps=d['sample_caps'],historical_charged=d['accounting_origin']['charged'],resource_status=self.state['resource_status'],
             scenario_encodings=d['scenario_encodings'],evaluation_planned_max_samples=frozen['evaluation_plan']['max_samples']),sort_keys=True),flush=True)
 
-    def _migrate_controller_source(self):self._assert_identity()
+    def _migrate_controller_source(self):
+        if self.grading_migration and self.state['code_sha256'] != code_fingerprint():
+            from .grading_migration import validate_ref
+            receipt = validate_ref(self.grading_migration)
+            previous = receipt['prior_controller']
+            if file_sha(self.state_path) != previous['sha256'] or file_sha(previous['path']) != previous['sha256']:
+                raise StopTraining('grading migration requires the archived controller stop')
+            patch = dict(code_sha256=receipt['to_code_sha256'], execution_profile_sha256=self.profile['sha256'],
+                         source_transition=self.grading_migration)
+            self.commit_event('hold-grading-transition:' + self.profile['sha256'], patch,
+                              {previous['path']: previous['sha256'],
+                               self.grading_migration['path']: self.grading_migration['sha256'],
+                               self.profile['path']: self.profile['sha256']})
+        self._assert_identity()
 
     def evaluate(self,key,course,suite,model_path,reference):
         print(json.dumps(dict(phase='evaluation',operation=key,course=course,suite=suite,reference=reference)),flush=True)

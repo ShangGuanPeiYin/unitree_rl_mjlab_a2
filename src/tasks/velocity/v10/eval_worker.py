@@ -48,7 +48,7 @@ def validate_trace_mode(manifest,reference,suite_name,replicas,stop_on_failed_gr
     return True
 
 
-def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledger_path,eval_limit,device='cuda:0',stop_on_failed_group=False,diagnostic_manifest=None,setup_certificate=None):
+def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledger_path,eval_limit,device='cuda:0',stop_on_failed_group=False,diagnostic_manifest=None,setup_certificate=None,grading_migration=None):
     """One bounded suite. Teachers use their task routing; candidates use only the student."""
     from .env import V10Env
     from .model import V10ActorCritic
@@ -57,7 +57,7 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
     setup_sha=None
     if setup_certificate:
         from .setup_policy import validate_certificate
-        validate_certificate(setup_certificate);setup_sha=sha256(setup_certificate)
+        validate_certificate(setup_certificate,grading_migration=grading_migration);setup_sha=sha256(setup_certificate)
         if reference=='teachers':raise ValueError('original teacher sampling disabled in transition protocol')
     diagnostic=validate_trace_mode(diagnostic_manifest,reference,suite_name,replicas,stop_on_failed_group)
     if not diagnostic and stop_on_failed_group and (reference!='teachers' or suite_name not in ('A','B') or replicas!=20):
@@ -68,6 +68,17 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
     atomic_json(out/'cases.json',dict(sds_sha256=spec.SDS_SHA256,sha256=suite_sha,cases=manifest))
     code_sha=code_fingerprint();rulings_sha=sha256(spec.ROOT/'doc/sds/reviews/v10_execution_rulings.md')
     model_sha=(cases.digest(teacher_identity()) if reference=='teachers' else sha256(model_path))
+    reference_source = None
+    if grading_migration is not None:
+        if not setup_certificate or course != 'PPO' or reference not in ('candidate', 'dagger'):
+            raise ValueError('grading migration is limited to PPO candidate and DAgger reference evaluation')
+        if reference == 'dagger':
+            from .grading_migration import validate_ref
+            migration = validate_ref(grading_migration)
+            expected = migration['dagger_checkpoint']
+            if Path(model_path).resolve() != Path(expected['path']).resolve() or model_sha != expected['sha256']:
+                raise ValueError('grading migration DAgger reference differs from accepted checkpoint')
+            reference_source = migration['from_code_sha256']
     model=V10ActorCritic.from_stairs(device=device)
     state=None
     if reference!='teachers':
@@ -101,7 +112,8 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
                 physical_sha=contract['sha256'];atomic_json(out/'physical_contract.json',contract)
             if physical_sha!=contract['sha256']:raise RuntimeError('physics changed within suite')
             if state is not None:
-                checkpoint_validate(state,num_envs=state['num_envs'],physical_sha256=physical_sha)
+                checkpoint_validate(state,num_envs=state['num_envs'],physical_sha256=physical_sha,
+                                    expected_code_sha256=reference_source)
             key=cases.digest(dict(model=model_sha,cases=cases.digest(batch),protocol=spec.SDS_SHA256,code=code_sha,rulings=rulings_sha,physics=physical_sha,setup=setup_sha))
             cache=out.parent/'cache'/f'{key}.json'
             if not diagnostic and cache.exists():
@@ -168,6 +180,8 @@ def run_suite(*,course,suite_name,replicas,model_path,reference,output_dir,ledge
                 results=results,groups=group_results,aborted_for_teacher_failure=aborted,complete=not aborted,diagnostic_only=diagnostic,
                 tested_case_count=len(results),planned_case_count=len(manifest),physical_samples=executed,effective_samples=effective,padding_samples=padding,
                 ledger_before=before,ledger_after=ledger.report(),elapsed_seconds=time.monotonic()-start,_new_caches=new_caches)
+    if grading_migration is not None:
+        result.update(grading_migration=grading_migration,model_code_sha256=reference_source or code_sha)
     atomic_json(out/'result_unadmitted.json',result)
     return result
 
@@ -188,18 +202,23 @@ def main():
     p.add_argument('--replicas',type=int,choices=(20,100),required=True)
     p.add_argument('--model-path',default=None)
     p.add_argument('--setup-certificate',default=None)
+    p.add_argument('--grading-migration')
+    p.add_argument('--grading-migration-sha256')
     p.add_argument('--stop-on-failed-group',action='store_true')
     p.add_argument('--reference',choices=('candidate','teachers','dagger'),required=True)
     p.add_argument('--output-dir',required=True);p.add_argument('--ledger',required=True)
     p.add_argument('--eval-limit',type=int,required=True);p.add_argument('--device',default='cuda:0')
     a=p.parse_args()
+    if bool(a.grading_migration) != bool(a.grading_migration_sha256):
+        p.error('grading migration needs both path and digest')
+    grading_migration = dict(path=a.grading_migration, sha256=a.grading_migration_sha256) if a.grading_migration else None
     from .resources import ResourceMonitor
     from .gpu_lock import gpu_execution_lock
     with gpu_execution_lock():
         with ResourceMonitor(a.device) as monitor:
             torch.cuda.reset_peak_memory_stats()
             result=run_suite(course=a.course,suite_name=a.suite,replicas=a.replicas,model_path=a.model_path,reference=a.reference,
-                      output_dir=a.output_dir,ledger_path=a.ledger,eval_limit=a.eval_limit,device=a.device,stop_on_failed_group=a.stop_on_failed_group,setup_certificate=a.setup_certificate)
+                      output_dir=a.output_dir,ledger_path=a.ledger,eval_limit=a.eval_limit,device=a.device,stop_on_failed_group=a.stop_on_failed_group,setup_certificate=a.setup_certificate,grading_migration=grading_migration)
             torch.cuda.synchronize()
         summary=monitor.summary()
         report=Path(a.output_dir).resolve()/'resource_report.json'

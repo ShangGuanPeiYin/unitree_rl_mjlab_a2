@@ -59,12 +59,21 @@ def validate_extension(document):
     if (evidence.get('protocol')!=PROTOCOL or evidence.get('teachers')!=teacher_identity()
         or evidence.get('physical_sha256')!=document['physical_sha256']):raise ValueError('teacher reuse evidence identity mismatch')
     for ref in evidence['reports']:checked(ref)
+    migration = ext.get('grading_migration')
+    if migration:
+        from .grading_migration import validate_ref
+        receipt = validate_ref(migration)
+        historical = read_json(receipt['original_profile']['path'])
+        expected = dict(historical, code_sha256=receipt['to_code_sha256'],
+                        transition=dict(historical['transition'], grading_migration=migration))
+        if document != expected:
+            raise ValueError('grading migration changed unrelated execution settings')
     if ext.get('resource_source_bridge'):
         from .resource_migration import validate_bridge
-        validate_bridge(checked(ext['resource_source_bridge']))
+        validate_bridge(checked(ext['resource_source_bridge']), grading_migration=migration)
     certificate=Path(ext['certificate'])
     if certificate.exists():
-        receipt=validate_certificate(certificate)
+        receipt=validate_certificate(certificate, grading_migration=migration)
         if (receipt['identity']['num_envs']!=document['num_envs']
             or receipt['identity']['physical_sha256']!=document['physical_sha256']):
             raise ValueError('setup certificate execution profile differs')
@@ -80,6 +89,9 @@ def prepare_profile(root,n,*,check_only=False):
             raise StopTraining('setup_N_change_requires_explicit_migration; time and costs cannot reset')
     if profile.exists() and read_json(profile).get('transition'):
         if read_json(profile)['code_sha256']!=code_fingerprint():
+            from .grading_migration import OLD_SOURCE, prepare
+            if n == 8096 and read_json(profile)['code_sha256'] == OLD_SOURCE:
+                return prepare(root, check_only=check_only)
             from .resource_migration import migrate
             migration=migrate(root,n,check_only=check_only)
             if check_only:return migration
@@ -137,7 +149,9 @@ class SetupOrchestrator(DynamicOrchestrator):
 
     def teacher_admission(self):
         evidence=validate_extension(self.profile['document'])
-        certificate=self.profile['document']['transition']['certificate'];row=validate_certificate(certificate)
+        extension = self.profile['document']['transition']
+        certificate = extension['certificate']
+        row = validate_certificate(certificate, grading_migration=extension.get('grading_migration'))
         if self.state.get('setup_certificate') and self.state['setup_certificate']!=bound(certificate):
             raise StopTraining('accepted setup changed on resume')
         # Explicit new authorization. Never set the old six-suite admission bit.
@@ -165,6 +179,9 @@ class SetupOrchestrator(DynamicOrchestrator):
                  '--replicas',str(replicas),'--reference',reference,'--model-path',model_path,'--output-dir',out,
                  '--ledger',self.evaluation_ledger,'--eval-limit',str(self.state['evaluation_max_samples']),
                  '--device',self.device,'--setup-certificate',self.profile['document']['transition']['certificate']]
+        migration = self.profile['document']['transition'].get('grading_migration')
+        if migration:
+            command += ['--grading-migration', migration['path'], '--grading-migration-sha256', migration['sha256']]
         result=self._launch(key,command,out/'result.json')
         if not self._evaluation_identity_matches(result,course,suite,reference,model_path):raise StopTraining('setup evaluation identity mismatch')
         return result
@@ -193,6 +210,7 @@ def run_setup_execution(*,run_dir,num_envs=8096,device='cuda:0',mode='all',resum
         from .setup_training import train_setup
         dynamic=root/f'dynamic_N{num_envs}'
         result=train_setup(dynamic/'setup',num_envs=num_envs,device=device,
-            evaluation_ledger=profile['evaluation_ledger_path'],expected_physical=profile['document']['physical_sha256'])
+            evaluation_ledger=profile['evaluation_ledger_path'],expected_physical=profile['document']['physical_sha256'],
+            grading_migration=profile['document']['transition'].get('grading_migration'))
         if not result['passed'] or mode=='setup':return result
         return SetupOrchestrator(dynamic,profile,device,resume_reason).run()

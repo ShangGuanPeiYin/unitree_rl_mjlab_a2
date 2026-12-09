@@ -5586,3 +5586,9 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 按用户要求调整 src/tasks/velocity/v10/evaluation.py 中的 HOLD 评分。平地、平台及上楼后的停车通过持续保持、末十秒静止质量和重新起步等原有指标验收。只有从 reset 开始的 STAND 继续要求前三秒出现连续 25 帧稳定。训练回合终点评分与独立验收共用 grade_case。历史记录保留其原有评分口径。
 
 验证：tests/test_v10_protocol.py 增加早期没有稳定帧仍可停车通过、后期漂移仍失败、独立站立仍须及时稳定三项检查。协议及 setup 两组测试共 31 项通过。核对两个既有录像的评分 JSON，两者唯一失败原因均为本次删除的条件。未重新执行全量评估或启动训练。
+
+### 2026-12-09 — 从 P0 第 100 轮恢复到采用新版停车评分的 P1
+
+按用户要求在 GPU 0 继续 main 的 PPO。grading_migration.py、setup_execution.py 和 dynamic_execution.py 限定本次迁移的输入，保留原有 profile、冻结计划、历史证书、结果和账本；新的评分版本、控制器快照、迁移事件和新计划独立留存。execution_restore.py、checkpoint.py、resource_migration.py、setup_policy.py、setup_training.py 和 eval_worker.py 在核验原始摘要后接收指定 P0 检查点和历史 setup 证据，后续 PPO 门禁按新评分重新评估 DAgger 参考。新增回归覆盖见 test_v10_hold_grading_migration.py 和 test_v10_dynamic_runtime.py。
+
+验证：正式入口 --mode check 通过。协议、setup、动态训练、正式编排和原资源迁移共 69 项通过，另有迁移与归档一致性用例通过。既有核心测试有一项硬编码旧机器的教师路径，在临时副本中替换为项目自带的同 SHA 权重后通过。真实 GPU 0 已用 8096 个环境完成 entry_P1；比对 P0 与 P1 的第 100 轮检查点，53 个 model 和 53 个 keep 张量、优化器状态张量、优化器随机状态、轮数、预算及记账数据一致。P1 训练目标为下一门禁 250 轮，完整门禁评估待训练到达后执行。
