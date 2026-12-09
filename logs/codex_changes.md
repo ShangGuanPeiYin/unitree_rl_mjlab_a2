@@ -5592,3 +5592,9 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 按用户要求在 GPU 0 继续 main 的 PPO。grading_migration.py、setup_execution.py 和 dynamic_execution.py 限定本次迁移的输入，保留原有 profile、冻结计划、历史证书、结果和账本；新的评分版本、控制器快照、迁移事件和新计划独立留存。execution_restore.py、checkpoint.py、resource_migration.py、setup_policy.py、setup_training.py 和 eval_worker.py 在核验原始摘要后接收指定 P0 检查点和历史 setup 证据，后续 PPO 门禁按新评分重新评估 DAgger 参考。新增回归覆盖见 test_v10_hold_grading_migration.py 和 test_v10_dynamic_runtime.py。
 
 验证：正式入口 --mode check 通过。协议、setup、动态训练、正式编排和原资源迁移共 69 项通过，另有迁移与归档一致性用例通过。既有核心测试有一项硬编码旧机器的教师路径，在临时副本中替换为项目自带的同 SHA 权重后通过。真实 GPU 0 已用 8096 个环境完成 entry_P1；比对 P0 与 P1 的第 100 轮检查点，53 个 model 和 53 个 keep 张量、优化器状态张量、优化器随机状态、轮数、预算及记账数据一致。P1 训练目标为下一门禁 250 轮，完整门禁评估待训练到达后执行。
+
+### 2026-12-09 — P1 验收后自动接续 P2 鲁棒性微调
+
+独立分支 train/p2-robustness 以 P1 提交 d3cbbac 为起点。p2_stages.json、p2_env.py、p2_delay.py 和 V10Env 的可选扩展实现三级逐环境动力学和三个独立时延链路。新增 p2_train.py、p2_eval.py、p2_handoff.py 和 scripts/p2_autostart.py，提供冻结 P1 对照、逐阶段预算、独立评估与缓存、可恢复训练、模型导出和 P1 验收后的互斥接续。使用独立输出目录和用户 cron，不修改运行中的 P1。用法见 doc/p2_robustness.md。
+
+验证：62 项 CPU 回归通过，GPU 专项另行执行；GPU 双环境名义轨迹及真实接触摩擦、COM、惯量、控制增益检查通过。使用 20 个 GPU 环境完成 960 步采样和一次真实 PPO 更新，耗时 10.47 秒，策略参数已变化。旧录像测试的 AST 夹具缺少基线上早已存在的 setup_ready 和 handoff_event，在基线复现后同步了夹具并重新验证。调度器已安装，确认状态为 awaiting_p1_acceptance。8096 环境容量预检、完整训练和正式鲁棒性验收在 P1 正常完成后执行。

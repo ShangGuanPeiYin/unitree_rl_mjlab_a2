@@ -1,0 +1,198 @@
+"""Paired P2 gates. Each finished physical episode counts once, including failures."""
+from collections import Counter, defaultdict
+from dataclasses import asdict
+import json
+from pathlib import Path
+
+import torch
+
+from . import cases, spec
+from .checkpoint import atomic_json, sha256, state_fingerprint
+from .evaluation import grade_absolute_group, grade_group
+from .identity import code_fingerprint
+from .orchestration import EventJournal
+
+
+def _evaluate_batch(model, batch, stage, mode, device, config):
+    from .p2_env import P2Env
+    from .env import V10Env
+    options = dict(seed=spec.SEED, device=device, cases=batch, num_envs=len(batch),
+                   auto_reset=False, capture_metrics=True)
+    if mode == 'nominal':
+        # Use P1's original simulation path for formal nominal and baseline parity.
+        env = V10Env(course='PPO', setup_enabled=True, **options)
+    else:
+        env = P2Env(stage=stage, mode=mode, config=config, **options)
+    try:
+        obs = env.observe()
+        records = {}
+        with torch.no_grad():
+            for _ in range(max(c['max_steps'] for c in batch)):
+                obs, _, _, info = env.step(model(obs))
+                for episode in info['episodes']:
+                    i = episode['env_id']
+                    if i in records:
+                        raise RuntimeError('duplicate terminal episode')
+                    quality = episode['quality']
+                    if quality['case_sha256'] != batch[i]['case_sha256']:
+                        raise ValueError('evaluation case identity changed')
+                    flags = info['frame']['failure_masks']
+                    records[i] = dict(quality, terminal_phase=info['frame']['phase'][i],
+                                      physical_failures=[name for name, mask in flags.items() if bool(mask[i])])
+                if len(records) == len(batch):
+                    return [records[i] for i in range(len(batch))]
+        raise RuntimeError('evaluation did not terminate every scheduled case')
+    finally:
+        env.close()
+
+
+def _measure(model, manifest, stage, mode, device, batch_size, cache, config):
+    profile = asdict(config) if mode != 'nominal' else None
+    key = cases.digest(dict(domain=profile, weights=state_fingerprint(model.state_dict()), source=code_fingerprint(),
+                            manifest=cases.digest(manifest), stage=stage if mode != 'nominal' else None,
+                            mode=mode, batch_size=batch_size, seed=spec.SEED))
+    folder = Path(cache) / key
+    results = []
+    for start in range(0, len(manifest), batch_size):
+        batch = manifest[start:start + batch_size]
+        path = folder / f'{start:06d}.json'
+        if path.exists():
+            entry = json.loads(path.read_text())
+            rows = entry['rows']
+            if entry['digest'] != cases.digest(rows):
+                raise ValueError('damaged evaluation cache')
+        else:
+            rows = _evaluate_batch(model, batch, stage, mode, device, config)
+            atomic_json(path, dict(digest=cases.digest(rows), rows=rows))
+        if [r['case_sha256'] for r in rows] != [c['case_sha256'] for c in batch]:
+            raise ValueError('evaluation batch does not match the scheduled cases')
+        results.extend(rows)
+    return results
+
+
+def _failure_segments(case, row):
+    """Attribute scored windows even when the endpoint is several phases later."""
+    end_phase = row['terminal_phase']
+    phase_names = dict(CLIMB='climb', SETUP='platform_transition', POST_WALK='platform_walk',
+                       DECEL='stop', HOLD='stop', STAND='stand', RESTART='restart',
+                       WALK='platform_walk' if case['task'].startswith('P_') else 'flat_walk')
+    # Truncated episodes cannot attempt any later required windows.
+    if 'incomplete_task' in row['reasons']:
+        return {phase_names[end_phase]}
+    stages = set()
+    for reason in row['reasons']:
+        kind, _, window = reason.partition(':')
+        if kind in ('missing_top', 'missing_top_endpoint'):
+            stages.add('climb')
+        elif kind in ('missing_handoff', 'setup_handoff_failed'):
+            stages.add('platform_transition')
+        elif window in ('first_meter', 'post_meter') or kind == 'missing_first_meter':
+            stages.add('platform_walk')
+        elif window == 'walk_0':
+            stages.add(phase_names['WALK'])
+        elif window == 'walk_1':
+            stages.add('restart')
+        elif window.startswith('stand_') or kind in ('hold_duration', 'decel_duration'):
+            stages.add('stand' if case['task'] == 'F_STAND' else 'stop')
+    return stages or {'episode_quality'}
+
+
+def _summary(manifest, rows):
+    if len(manifest) != len(rows):
+        raise ValueError('incomplete evaluation denominator')
+    case_ids = [case['case_sha256'] for case in manifest]
+    if len(set(case_ids)) != len(case_ids):
+        raise ValueError('duplicated case in evaluation denominator')
+    counts, failures = defaultdict(list), Counter()
+    segments, physical = Counter(), Counter()
+    for case, row in zip(manifest, rows, strict=True):
+        if (row['case_sha256'] != case['case_sha256'] or row['group_id'] != case['group_id']
+                or type(row['passed']) is not bool):
+            raise ValueError('case grade does not match evaluation manifest')
+        counts[case['task']].append(row['passed'])
+        if case['task'] == 'S_ROUTE' and case['width'] == .8:
+            counts['narrow_stairs'].append(row['passed'])
+        if not row['passed']:
+            segments.update(_failure_segments(case, row))
+            physical.update(row['physical_failures'])
+            for reason in row['reasons']:
+                failures[f"{case['task']}/{row['terminal_phase']}/{reason}"] += 1
+    if set(counts) != set(spec.ROLES) | {'narrow_stairs'}:
+        raise ValueError('missing P2 evaluation task')
+    return dict(rates={k:sum(v)/len(v) for k,v in counts.items()},
+                counts={k:dict(passed=sum(v), total=len(v)) for k,v in counts.items()},
+                failures=dict(failures), failed_cases_by_segment=dict(segments),
+                physical_failures=dict(physical))
+
+
+def _formal_nominal(manifest, rows, p1_root):
+    # The accepted P1 run already evaluated the immutable DAgger reference on PPO_FINAL.
+    # Its evaluation journal binds those physical results and their case identifiers.
+    root = Path(p1_root)
+    events = {e['id']: e['payload'] for e in EventJournal(root/'controller_events.jsonl').read()}
+    event = events['acceptance:V10_DAGGER_PPO_ACCEPTED']
+    p1 = event['certificate']
+    dagger = events['acceptance:V10_DAGGER_ACCEPTED']['certificate']
+    refs = event['references']
+    paths = [Path(p) for p in refs if Path(p).parent.name == 'final_PPO_FINAL_dagger'
+             and Path(p).name == 'result.json']
+    if len(paths) != 1 or sha256(paths[0]) != refs[str(paths[0])]:
+        raise ValueError('P1 nominal DAgger final reference receipt missing or changed')
+    ref = json.loads(paths[0].read_text())
+    if (not ref['complete'] or ref['reference'] != 'dagger' or ref['suite'] != 'PPO_FINAL'
+            or ref['course'] != 'PPO' or ref['replicas'] != 100
+            or ref['planned_case_count'] != len(manifest) or ref['tested_case_count'] != len(manifest)
+            or ref['model_sha256'] != dagger['model_sha256'] or ref['code_sha256'] != p1['code_sha256']
+            or ref['physical_sha256'] != p1['physical_sha256'] or ref['sds_sha256'] != spec.SDS_SHA256
+            or ref['suite_sha256'] != cases.digest(manifest) or ref['suite_sha256'] != p1['suite_sha256']):
+        raise ValueError('incompatible nominal DAgger reference suite')
+    groups = defaultdict(list)
+    for case,row in zip(manifest,rows,strict=True):
+        groups[case['group_id']].append(row)
+    if set(groups) != set(ref['groups']):
+        raise ValueError('nominal group set changed')
+    grades = {}
+    for k, group in groups.items():
+        reference = ref['groups'][k]
+        if (len(reference) != 100 or {r['case_sha256'] for r in reference} != {r['case_sha256'] for r in group}
+                or any(r['group_id'] != k for r in reference)):
+            raise ValueError('nominal reference case identifiers differ')
+        absolute = grade_absolute_group(group, final=True)
+        relative = grade_group(group, ref['groups'][k], final=True)
+        grades[k] = dict(passed=absolute['passed'] and relative['passed'],
+                         reasons=sorted(set(absolute['reasons'] + relative['reasons'])))
+    return grades
+
+
+def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir, p1_root, cache_dir, config=None):
+    from .p2_env import STAGES, StageConfig
+    if config is None:
+        config = STAGES[stage]
+    elif isinstance(config, dict):
+        config = StageConfig(**config)
+    output_dir = Path(output_dir)
+    modes = {}
+    formal = {}
+    for mode in ('nominal','perturbed'):
+        suite, replicas = ('P2_DEV', 10)
+        if final:
+            suite, replicas = ('PPO_FINAL', 100) if mode == 'nominal' else ('P2_ROBUST_FINAL', 20)
+        manifest = cases.suite('PPO', suite, replicas)
+        comparison = {}
+        for name, model in [('candidate', actor), ('p1', baseline)]:
+            rows = _measure(model, manifest, stage, mode, device, num_envs, cache_dir, config)
+            comparison[name] = _summary(manifest, rows)
+            if final and mode == 'nominal' and name == 'candidate':
+                formal = _formal_nominal(manifest, rows, p1_root)
+        comparison['delta'] = {k:v-comparison['p1']['rates'][k] for k,v in comparison['candidate']['rates'].items()}
+        modes[mode] = comparison
+    nominal_ok = all(modes['nominal']['delta'][task] >= -.03-1e-12 for task in spec.ROLES)
+    rates = modes['perturbed']['candidate']['rates']
+    worst = min(rates[k] for k in spec.ROLES)
+    passed = nominal_ok and worst >= (.90 if final else .85)
+    if final:
+        passed = passed and rates['narrow_stairs'] >= .85 and all(g['passed'] for g in formal.values())
+    report = dict(stage=stage, configuration=asdict(config), final=final, passed=passed, score=worst, nominal_retention=nominal_ok,
+                  modes=modes, formal_nominal=formal)
+    atomic_json(output_dir/'evaluation.json', report)
+    return report

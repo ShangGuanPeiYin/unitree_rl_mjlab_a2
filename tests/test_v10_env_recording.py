@@ -16,13 +16,15 @@ def test_recording_node_preserves_physics_observations_teacher_input_and_rng():
         and isinstance(n.value.func,ast.Attribute) and isinstance(n.value.func.value,ast.Name)
         and n.value.func.value.id=='frame' and n.value.func.attr=='update']
     assert len(nodes)==1
-    expected=ast.parse('''frame.update(yaw=yaw.clone(),foot_position_local=feet_local.clone(),top_upward_force=upward.clone(),
+    expected=ast.parse('''frame.update(setup_ready=setup_ready,handoff_event=torch.tensor([s.handoff_x is not None and s.phase=='POST_WALK' and s.phase_steps==0 for s in self.states],device=self.device),yaw=yaw.clone(),foot_position_local=feet_local.clone(),top_upward_force=upward.clone(),
         failure_masks=dict(body_hit=body_hit.clone(),long_hit=long_hit.clone(),
             attitude=(roll.abs()>math.radians(70))|(pitch.abs()>math.radians(70)),
             route_fall=d.root_link_pos_w[:,2]<route_h-.5,bounds=~bounds,timeout=frame['timeout'].clone()))''').body[0]
     assert ast.dump(nodes[0],include_attributes=False)==ast.dump(expected,include_attributes=False)
     n=3
-    values=dict(yaw=torch.randn(n),feet_local=torch.randn(n,4,3),upward=torch.rand(n,4),
+    values=dict(torch=torch,setup_ready=torch.tensor([True,False,False]),
+        self=SimpleNamespace(device='cpu',states=[SimpleNamespace(handoff_x=None,phase='WALK',phase_steps=1)]*n),
+        yaw=torch.randn(n),feet_local=torch.randn(n,4,3),upward=torch.rand(n,4),
         body_hit=torch.tensor([False,True,False]),long_hit=torch.tensor([False,False,True]),
         roll=torch.tensor([0.,.1,1.5]),pitch=torch.tensor([0.,-.1,-1.5]),
         d=SimpleNamespace(root_link_pos_w=torch.tensor([[1.,0.,.4],[1.,0.,2.4],[1.,0.,1.]])),

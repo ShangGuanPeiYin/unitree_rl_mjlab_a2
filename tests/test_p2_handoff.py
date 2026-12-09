@@ -1,0 +1,71 @@
+import fcntl
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from scripts import p2_autostart
+from src.tasks.velocity.v10 import p2_handoff, spec
+from src.tasks.velocity.v10.checkpoint import atomic_json, sha256
+from src.tasks.velocity.v10.orchestration import EventJournal
+
+
+def fixture(tmp_path):
+    root = tmp_path/'p1'/'runs'/'dynamic_N8096'
+    cp = root/'learning/P1/P1_boundary.pt'
+    cp.parent.mkdir(parents=True)
+    cp.write_bytes(b'checkpoint fixture')
+    digest = sha256(cp)
+    verdict = root/'final_results/PPO_FINAL.json'
+    atomic_json(verdict, dict(status='passed', candidate_sha256=digest))
+    cert = dict(token='V10_DAGGER_PPO_ACCEPTED', passed=True, sds_sha256=spec.SDS_SHA256,
+                code_sha256='P1', model_sha256=digest, result_sha256=sha256(verdict))
+    atomic_json(root/'V10_DAGGER_PPO_ACCEPTED.json', cert)
+    EventJournal(root/'controller_events.jsonl').append('acceptance:'+cert['token'], dict(
+        certificate=cert,references={str(cp):digest,str(verdict):cert['result_sha256']}))
+    atomic_json(root/'controller_state.json',dict(status='complete',accepted_ppo=str(cp),
+                code_sha256='P1',accepted_dagger='dagger'))
+    return root, cp
+
+
+def test_only_completed_accepted_source(tmp_path):
+    root, cp = fixture(tmp_path)
+    assert p2_handoff.verify_accepted(cp)['checkpoint_sha256'] == sha256(cp)
+    state = root/'controller_state.json'
+    data = json.loads(state.read_text())
+    atomic_json(state,dict(data,status='running'))
+    with pytest.raises(ValueError):
+        p2_handoff.verify_accepted(cp)
+    atomic_json(state,data)
+    cp.write_bytes(b'changed')
+    with pytest.raises(ValueError):
+        p2_handoff.verify_accepted(cp)
+
+
+def test_watch_waits_for_release_selects_gpu_and_never_restarts_finished_run(tmp_path,monkeypatch):
+    root, cp = fixture(tmp_path)
+    out = tmp_path/'p2'
+    args = ['--p1-repo',str(tmp_path/'p1'),'--p1-run',str(root),'--output-dir',str(out)]
+    path = root/'controller_state.json'
+    state = json.loads(path.read_text())
+    atomic_json(path,dict(state,status='running'))
+    assert p2_autostart.main(args)==0
+    phase = lambda: json.loads((out/'handoff_status.json').read_text())['phase']
+    assert phase()=='awaiting_p1_acceptance'
+    atomic_json(path,state)
+    with (root/'controller.lock').open('a+') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        assert p2_autostart.main(args)==0 and phase()=='waiting_for_p1_release'
+    monkeypatch.setattr(p2_autostart,'select_device',lambda minimum:None)
+    assert p2_autostart.main(args)==0 and phase()=='waiting_for_free_gpu'
+    monkeypatch.setattr(p2_autostart,'select_device',lambda minimum:(20000,1,'GPU-test'))
+    launches=[]
+    def run(command,**options):
+        launches.append(command)
+        assert options['env']['CUDA_VISIBLE_DEVICES']=='GPU-test'
+        assert '--checkpoint' in command and str(cp) in command
+        atomic_json(out/'result.json',{'passed':True})
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(p2_autostart.subprocess,'run',run)
+    assert p2_autostart.main(args)==0 and phase()=='finished'
+    assert p2_autostart.main(args)==0 and len(launches)==1

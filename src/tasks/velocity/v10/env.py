@@ -38,7 +38,7 @@ def _generator(terrains,origins,seed):
 
 
 class V10Env:
-    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True):
+    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True,domain=None):
         from mjlab.envs import ManagerBasedRlEnv
         from src.tasks.velocity.v07.env_cfg import env_cfg
         from src.tasks.velocity.v07.contacts import ActualContacts
@@ -93,6 +93,12 @@ class V10Env:
         self.previous_qdot=torch.zeros(num_envs,12,device=self.device)
         self.control_steps=0;self._observation=None
         self.contact_state={k:torch.zeros(num_envs,4,dtype=torch.bool,device=self.device) for k in ('contact_raw','reward_contact','safe_support')}
+        self.domain = domain
+        self.delay = None
+        if domain is not None:
+            from .p2_delay import P2Delay
+            domain.bind(self)
+            self.delay = P2Delay(num_envs, self.device, capacity_ms=domain.cfg.max_delay_ms)
         self.reset()
 
     def __getattr__(self,name):
@@ -142,16 +148,22 @@ class V10Env:
             # Compact numeric traces avoid millions of Python dicts while retaining exact windows.
             from .evaluation import EpisodeMetrics
             self.metrics[i]=EpisodeMetrics(row) if self.capture_metrics else None
+        if self.domain is not None:
+            self.domain.reset(ids, self.current_cases)
         self.robot.write_root_state_to_sim(root,ids)
         self.robot.write_joint_state_to_sim(joint,torch.zeros_like(joint),env_ids=ids)
         self.contacts.reset(ids);self.filter.reset(ids);self.airtime.reset(ids)
         for value in self.contact_state.values():value[ids]=False
         self.previous_qdot[ids]=0
         self.scene.write_data_to_sim();self.sim.forward();self.sim.sense()
-        prop=self._proprio();self.history_cache.reset(prop,ids)
+        prop=self._proprio()
         from src.tasks.velocity.v07.events import euler_heading
         yaw=euler_heading(self.robot.data.root_link_quat_w)[2]
         self.map_cache.reset(self.robot.data.root_link_pos_w,yaw,self.tile_ids,ids)
+        if self.delay is not None:
+            self.delay.reset(ids, prop, self.map_cache.map, *self.domain.delay_parameters(ids))
+            prop = self.delay.proprio
+        self.history_cache.reset(prop,ids)
         local_feet=(self.robot.data.site_pos_w[:,self.foot_ids]-self.origins[self.tile_ids,None]).detach().cpu().numpy()
         for i in ids.tolist():
             if self.roles[i]=='S_ROUTE':
@@ -172,7 +184,13 @@ class V10Env:
         from src.tasks.velocity.v07.events import euler_heading
         d=self.robot.data;prop=self._proprio();yaw=euler_heading(d.root_link_quat_w)[2]
         if advance:
-            self.history_cache.update(prop);self.map_cache.update(d.root_link_pos_w,yaw,self.tile_ids)
+            self.map_cache.update(d.root_link_pos_w,yaw,self.tile_ids)
+            if self.delay is not None:
+                self.delay.advance(prop, self.map_cache.map, self.map_cache.steps == 0)
+        if self.delay is not None:
+            prop = self.delay.proprio
+        if advance:
+            self.history_cache.update(prop)
         feet=d.site_pos_w[:,self.foot_ids];h,valid=self.query_surface(feet[:,:,:2],self.tile_ids)
         clearance=torch.where(valid,feet[:,:,2]-.032-h,1.5).clamp(-.05,1.5)
         force=quat_apply_inverse(d.root_link_quat_w[:,None].expand(-1,4,-1).reshape(-1,4),self.contacts.foot_force.reshape(-1,3)).reshape(self.num_envs,12)
@@ -180,7 +198,7 @@ class V10Env:
         privileged=torch.cat((d.root_link_lin_vel_b,self.contact_state['contact_raw'].float(),force,clearance,torque),-1)
         local=d.root_link_pos_w-self.origins[self.tile_ids]
         route=torch.stack(((local[:,1]/.2).clamp(-4,4),yaw.sin(),yaw.cos()),-1)
-        self._observation=dict(proprio=prop,history=self.history_cache.history,heightmap=self.map_cache.map,route_error=route,privileged=privileged)
+        self._observation=dict(proprio=prop,history=self.history_cache.history,heightmap=(self.delay.heightmap if self.delay is not None else self.map_cache.map),route_error=route,privileged=privileged)
         if not all(torch.isfinite(v).all() for v in self._observation.values()):raise FloatingPointError('nonfinite observation')
 
     def observe(self):return {k:v.detach().clone() for k,v in self._observation.items()}
@@ -212,16 +230,22 @@ class V10Env:
         cruise=torch.tensor([p in CRUISE for p in phase],device=self.device)
         padding=self.terminal_done.clone()
         actions=torch.where(padding[:,None],torch.zeros_like(actions),actions)
-        self.action_manager.process_action(actions)
-        actual=self.action_manager.action.detach().clone()
+        if self.delay is None:
+            self.action_manager.process_action(actions)
+        else:
+            self.delay.issue(actions)
         body_hit=torch.zeros(self.num_envs,dtype=torch.bool,device=self.device);long_hit=body_hit.clone()
-        for _ in range(4):
+        for substep in range(4):
+            if self.delay is not None:
+                self.action_manager.process_action(self.delay.action_for_substep(substep))
             self.physics._sim_step_counter+=1
             self.action_manager.apply_action();self.scene.write_data_to_sim();self.sim.step();self.sim.forward()
             self.scene.update(dt=.005)
             self.contacts.sample(self.tile_ids,physics_dt=.005)
             body_hit|=(self.contacts.link_force[:,self.contacts.body_link_mask].norm(dim=-1)>0).any(-1)
             long_hit|=(self.contacts.nonfoot_duration>=.1-1e-6).any(-1)
+        actual=self.action_manager.action.detach().clone()
+        requested = self.delay.actions.current if self.delay is not None else actions
         self.contacts.sample(self.tile_ids,control=True);self.sim.sense()
         self.control_steps+=1;self.physics.common_step_counter+=1
         if not torch.isfinite(self.sim.data.qpos).all() or not torch.isfinite(self.sim.data.qvel).all():raise FloatingPointError('nonfinite physics state')
@@ -304,7 +328,9 @@ class V10Env:
             delta_x=local[:,0]-before_x,top=top,success=success,failure=failure,timeout=tensor(timeouts),phase=phase,
             position=local.clone(),v_body=d.root_link_lin_vel_b.clone(),v_world=d.root_link_lin_vel_w.clone(),roll_deg=roll*180/math.pi,pitch_deg=pitch*180/math.pi,
             clearance=clearance,step=tensor(steps,torch.long),top_event=top,feet_local=feet_local.clone(),foot_force=self.contacts.foot_force.clone(),upward_force=upward,
-            action_clip=(actual-actions).abs().amax(-1),padding=padding)
+            action_clip=(actual-requested).abs().amax(-1),padding=padding)
+        if self.delay is not None:
+            frame['issued_action'] = self.delay.issued.clone()
         # Recording only: expose already-computed physical signals without changing
         # termination, reward, command, observation, or task state.
         frame.update(setup_ready=setup_ready,handoff_event=torch.tensor([s.handoff_x is not None and s.phase=='POST_WALK' and s.phase_steps==0 for s in self.states],device=self.device),yaw=yaw.clone(),foot_position_local=feet_local.clone(),top_upward_force=upward.clone(),
