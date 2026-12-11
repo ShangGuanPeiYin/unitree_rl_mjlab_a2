@@ -70,7 +70,14 @@ def _check_output(output, manifest):
 def _resume(output, manifest, run_id, ledger):
     latest = output/'latest.json'
     if not latest.exists():
-        return _load(Path(manifest['base_checkpoint'])), 0
+        state = _load(Path(manifest['base_checkpoint']))
+        if 'initial_weights' in manifest:
+            path = Path(manifest['initial_weights'])
+            if sha256(path) != manifest['initial_weights_sha256']:
+                raise ValueError('imported weights changed')
+            state['model'] = _load(path)['model']
+            state['rounds'] = dict(state['rounds'], PPO=0)
+        return state, 0
     receipt = _read(latest)
     n = receipt['round']
     path = output/f'P1_focus_{n:06d}.pt'
@@ -78,7 +85,7 @@ def _resume(output, manifest, run_id, ledger):
         raise ValueError('invalid P1 focus recovery checkpoint')
     state = _load(path)
     checkpoint_validate(state, num_envs=manifest['num_envs'], physical_sha256=manifest['physical_sha256'])
-    if (state['course'] != 'P1' or state['rounds']['PPO'] != 250+n
+    if (state['course'] != 'P1' or state['rounds']['PPO'] != manifest.get('ppo_offset', 250)+n
             or state['extra']['p1_focus'] != dict(manifest_sha256=run_id, round=n)):
         raise ValueError('P1 focus checkpoint belongs to another run or round')
     ledger.assert_checkpoint_not_ahead(state['budgets'])
@@ -108,7 +115,8 @@ def _train(output, manifest, stop_round, device):
         keep = copy.deepcopy(model).eval().requires_grad_(False)
         keep.load_state_dict(state['keep'])
         learner = PPOLearner(model)
-        learner.load_state_dict(state['learner'])
+        if start or 'initial_weights' not in manifest:
+            learner.load_state_dict(state['learner'])
         bank = TaskReservoir(state['reservoir']['capacity'])
         bank.take_state_dict(state.pop('reservoir'))
         if start:
@@ -136,7 +144,7 @@ def _train(output, manifest, stop_round, device):
             release_host_memory()
             if n in EARLY_CHECKPOINTS or n % SAVE_EVERY == 0 or n == stop_round or charged + samples > cap:
                 path = output/f'P1_focus_{n:06d}.pt'
-                rounds['PPO'] = 250+n
+                rounds['PPO'] = manifest.get('ppo_offset', 250)+n
                 extra['p1_focus'] = dict(manifest_sha256=run_id, round=n)
                 digest = save_worker(path, model, learner, bank, env, ledger, rounds, physics, keep, extra)
                 atomic_json(output/'latest.json', dict(round=n, sha256=digest))
@@ -148,6 +156,7 @@ def _train(output, manifest, stop_round, device):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, required=True)
+    parser.add_argument('--initial-weights', type=Path, help='Initialize actor and critic from a compatible external model with fresh Adam state')
     parser.add_argument('--approval', type=Path, required=True, help='Existing P2 aggregate_approval.json')
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--num-envs', type=int, default=8096)
@@ -159,6 +168,13 @@ def main(argv=None):
         parser.error(f'each task needs at least one environment and the new round must be in 1..{MAX_ROUNDS}')
     output = args.output_dir.resolve()
     manifest = origin_manifest(args.checkpoint.resolve(), args.approval.resolve(), args.num_envs)
+    if args.initial_weights:
+        path = args.initial_weights.resolve(strict=True)
+        weights = _load(path)['model']
+        V10ActorCritic().load_state_dict(weights, strict=True)
+        if not all(torch.isfinite(t).all() for t in weights.values()):
+            raise ValueError('nonfinite imported model')
+        manifest.update(initial_weights=str(path), initial_weights_sha256=sha256(path), ppo_offset=0)
     _check_output(output, manifest)
     if args.check:
         print(json.dumps(dict(manifest=manifest, stop_round=args.stop_round, executed=False), indent=2))
