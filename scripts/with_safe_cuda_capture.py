@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the unchanged multiskill CLI with a verified, process-local CUDA capture fix.
+"""Verified process-local CUDA capture fix used by the Watch Your Step CLI.
 
 Only cyclic garbage collection during mjlab Simulation.create_graph is deferred.
 The experiment's existing source/checkpoint identities remain authoritative;
@@ -78,65 +78,3 @@ def install_capture_guard():
         raise RuntimeError('CUDA capture guard found a different Simulation.create_graph implementation')
     verified['installed_this_invocation'] = wrap_create_graph(Simulation)
     return verified
-
-
-def _load_entrypoint():
-    path = ROOT / 'scripts/train_a2_multiskill.py'
-    spec = importlib.util.spec_from_file_location('_a2_original_multiskill_cli', path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f'cannot load original training CLI: {path}')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def runtime_metadata():
-    # Importing the fingerprint implementation is CPU-only. The original CLI
-    # retains responsibility for selecting and leasing the requested CUDA GPU.
-    from src.tasks.velocity.multiskill.state import code_fingerprint
-    return dict(code_sha256=code_fingerprint(), packages={
-        name: importlib.metadata.version(name)
-        for name in ('torch', 'mjlab', 'mujoco', 'mujoco-warp', 'warp-lang')})
-
-
-def write_runtime_receipt(args, argv, dependency, *, root=ROOT):
-    now = datetime.now(timezone.utc)
-    directory = Path(root) / 'logs/cuda_capture_guard'
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / (now.strftime('%Y%m%dT%H%M%S.%fZ') + '_' + uuid.uuid4().hex + '.json')
-    launcher = Path(__file__).resolve()
-    entrypoint = ROOT / 'scripts/train_a2_multiskill.py'
-    receipt = dict(protocol=PROTOCOL, time_utc=now.isoformat(), pid=os.getpid(),
-        scope=SCOPE, launcher=dict(path=str(launcher), sha256=file_sha256(launcher)),
-        entrypoint=dict(path=str(entrypoint), sha256=file_sha256(entrypoint)),
-        dependency=dependency, output=str(args.output.expanduser().resolve()),
-        argv=list(argv), **runtime_metadata())
-    # Exclusive creation gives each launch its own record without touching the
-    # project's identity, checkpoints, qualification receipt, caches, or costs.
-    with path.open('x') as handle:
-        json.dump(receipt, handle, indent=2, ensure_ascii=False)
-        handle.write('\n')
-        handle.flush()
-        os.fsync(handle.fileno())
-    return path
-
-
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    entrypoint = _load_entrypoint()
-    args = entrypoint.validate_arguments(entrypoint.parser().parse_args(argv))
-    # --help exits in the original parser above. Check mode never imports mjlab
-    # or installs a GPU runtime modification.
-    if args.mode == 'check':
-        return entrypoint.main(argv)
-    os.environ.pop('DISPLAY', None)
-    os.environ.setdefault('MUJOCO_GL', 'egl')
-    dependency = install_capture_guard()
-    receipt = write_runtime_receipt(args, argv, dependency)
-    print(json.dumps(dict(event='cuda_capture_gc_guard', receipt=str(receipt),
-                          scope=SCOPE)), flush=True)
-    return entrypoint.main(argv)
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

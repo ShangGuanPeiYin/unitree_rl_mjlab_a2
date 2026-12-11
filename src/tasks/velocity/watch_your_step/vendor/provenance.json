@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/leggedrobotics/foothold-prediction-model",
+  "commit": "284555bddc9ef4817d82be0a3f6491fbe7a32af4",
+  "files": [
+    "fpm/foot_pred/model.py",
+    "fpm/foot_pred/labels.py"
+  ],
+  "adaptation": "Four feet; explicit unavailable-target masking; A2 dynamics"
+}

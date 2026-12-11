@@ -1,0 +1,105 @@
+{
+  "note": "Historical ledgers are separate and never credited to the new WYS budgets. Totals may overlap inherited ledgers; do not sum across paths.",
+  "ledgers": [
+    {
+      "path": "logs/a2_multiskill/comparison_main_d3_vs_round175/evaluation_costs.jsonl",
+      "sha256": "7747e5d71839c674d2aec6d857df9e5d3c10f4745b417fed7a124a247f1c7c02",
+      "rows": 5050,
+      "charged": {
+        "evaluation": 575700
+      },
+      "executed": {
+        "evaluation": 575700
+      },
+      "uncertain": {
+        "evaluation": 0
+      }
+    },
+    {
+      "path": "logs/a2_multiskill/d3_gravel_platform_N8096/evaluation_costs.jsonl",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rows": 0,
+      "charged": {},
+      "executed": {},
+      "uncertain": {}
+    },
+    {
+      "path": "logs/a2_multiskill/d3_gravel_platform_N8096/learning_costs.jsonl",
+      "sha256": "fc9bd9e6effae8a62b28de5e06f46e9c6beed546bd8acb052b7f127b5d720cac",
+      "rows": 390,
+      "charged": {
+        "learning:ground_first": 1562528
+      },
+      "executed": {
+        "learning:ground_first": 1554432
+      },
+      "uncertain": {
+        "learning:ground_first": 8096
+      }
+    },
+    {
+      "path": "logs/a2_multiskill/d3_ground_first_N8096/evaluation_costs.jsonl",
+      "sha256": "f009c524805162b49d8b6196c9c383e8eec75ecad6f60ec521621ea78388d0c7",
+      "rows": 304154,
+      "charged": {
+        "evaluation": 2698727
+      },
+      "executed": {
+        "evaluation": 2698727
+      },
+      "uncertain": {
+        "evaluation": 0
+      }
+    },
+    {
+      "path": "logs/a2_multiskill/d3_ground_first_N8096/learning_costs.jsonl",
+      "sha256": "02d2a3bda12eac0ab18b8d506ae06c05b544d26521d47b38bd41ed537d8273ca",
+      "rows": 19400,
+      "charged": {
+        "learning:ground_first": 77721600
+      },
+      "executed": {
+        "learning:ground_first": 77721600
+      },
+      "uncertain": {
+        "learning:ground_first": 0
+      }
+    },
+    {
+      "path": "logs/a2_multiskill/d3_ground_first_N8096_initial_graph_oom/learning_costs.jsonl",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rows": 0,
+      "charged": {},
+      "executed": {},
+      "uncertain": {}
+    },
+    {
+      "path": "logs/a2_multiskill/d3_stair_routes_N8096/evaluation_costs.jsonl",
+      "sha256": "2fb1d041b317997d779dbddcf4c4d7e8615aa8df145c9c82c7f7c6f83cef5874",
+      "rows": 138000,
+      "charged": {
+        "evaluation": 1019000
+      },
+      "executed": {
+        "evaluation": 1019000
+      },
+      "uncertain": {
+        "evaluation": 0
+      }
+    },
+    {
+      "path": "logs/a2_multiskill/d3_stair_routes_N8096/learning_costs.jsonl",
+      "sha256": "a7b2c71cba9a07d6953738f3c1b16812771bd56bab9307cb5a6718b0e73b652b",
+      "rows": 13773,
+      "charged": {
+        "learning:ground_first": 55182336
+      },
+      "executed": {
+        "learning:ground_first": 55182336
+      },
+      "uncertain": {
+        "learning:ground_first": 0
+      }
+    }
+  ]
+}

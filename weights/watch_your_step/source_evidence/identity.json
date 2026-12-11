@@ -1,0 +1,28 @@
+{
+  "action_mode": "deterministic_mean",
+  "checkpoint_sha256": "a9e52486bda04b3c95ee60f33c3b5971ebcd0f41680320e1c0a6877f88bbb376",
+  "code_sha256": "ceabcf2a42be7922b5b76015f05f5830e42a34d58fee0214387aa0a71c86c9ea",
+  "control_dt": 0.02,
+  "device": "cuda:1",
+  "manifest_sha256": "c99f6b509eae3247a5ec37dc244ffc1494bac90cf3ba2e353ced96ac51c16fb6",
+  "packages": {
+    "mjlab": "1.2.0",
+    "mujoco": "3.5.0",
+    "mujoco-warp": "3.5.0",
+    "torch": "2.15.0"
+  },
+  "policy_identity": {
+    "code": "ceabcf2a42be7922b5b76015f05f5830e42a34d58fee0214387aa0a71c86c9ea",
+    "historical_evaluation": 38169092,
+    "historical_learning": 390187008,
+    "horizon": 48,
+    "num_envs": 8096,
+    "protocol": "ground-first-v1",
+    "runner": "d42734dfe0f1490f9a775ce013c1b352724cac8824df79159e4b8052a965d76e",
+    "seed": 42,
+    "source": "3edb9e39786d6295d061f536e018133df2bbb0abcae5a1c81fca5f67455cbeb6",
+    "uuid": "GPU-f948f612-bdc7-7c1c-0e5f-a2bb0584c03d"
+  },
+  "protocol": "a2-multiskill-r4-grader-v1",
+  "worker_batch_size": 20
+}

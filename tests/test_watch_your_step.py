@@ -1,0 +1,198 @@
+import copy
+import json
+from pathlib import Path
+import pytest
+import torch
+from src.tasks.velocity.watch_your_step.model import Policy, ACTOR_KEYS, transfer_state
+from src.tasks.velocity.watch_your_step.perception import Predictor, future_labels, gather_scan
+from src.tasks.velocity.watch_your_step.curriculum import LEVELS, lesson_groups, manifest, Curriculum
+from src.tasks.velocity.watch_your_step.common import cases
+from src.tasks.velocity.watch_your_step.conversion import initialize
+from src.tasks.velocity.watch_your_step.runtime import ROOT, save_checkpoint, load_checkpoint, Ledger
+from src.tasks.velocity.watch_your_step.learning import Learner, advantages
+
+def observation(n=4):
+    return dict(proprio=torch.randn(n,45),history=torch.randn(n,5,45),
+                route_error=torch.randn(n,3),foothold_scan=torch.randn(n,204),
+                privileged=torch.randn(n,35),critic_heightmap=torch.randn(n,3,40,30))
+
+def test_source_transfer_and_actor_isolation():
+    policy,teacher,report=initialize(ROOT/'weights/watch_your_step/full175.pt')
+    assert report['copied_equal'] and len(report['copied'])==45
+    assert not any('map_encoder' in k for k in policy.actor.state_dict())
+    obs=observation();before=policy(obs)
+    obs['critic_heightmap'].fill_(float('nan'));obs['privileged'].fill_(float('nan'))
+    torch.testing.assert_close(before,policy(obs),rtol=0,atol=0)
+    with pytest.raises(KeyError):policy({k:v for k,v in obs.items() if k!='foothold_scan'})
+
+def test_actor_freeze_schedule():
+    p=Policy();p.adaptation_parameters(50)
+    assert all(v.requires_grad==k.startswith('actor.local_encoder.') for k,v in p.named_parameters())
+    p.adaptation_parameters(51)
+    assert all(v.requires_grad==k.startswith('actor.') for k,v in p.named_parameters())
+    p.enable_ppo();assert all(v.requires_grad for v in p.parameters())
+
+def test_future_labels_mask_boundaries_and_stance():
+    contact=torch.ones(9,1,4,dtype=torch.bool);contact[2:4]=False;contact[6:7]=False
+    feet=torch.zeros(9,1,4,3);feet[4:6,:,:,0]=4;feet[7:,:,:,0]=7
+    root=torch.zeros(9,1,3);quat=torch.tensor([1.,0,0,0]).expand(9,1,4)
+    episode=torch.zeros(9,1,dtype=torch.long);episode[8:]=1
+    labels,mask=future_labels(contact,root,quat,feet,episode)
+    assert labels[0,0,0,0]==4 and labels[4,0,0,0]==7
+    assert not mask[7:].any() and mask[:7].all()
+
+def test_future_labels_match_official_where_observed():
+    from src.tasks.velocity.watch_your_step.vendor.official_labels import compute_strictly_future_contact_positions
+    contact=torch.ones(12,2,4,dtype=torch.bool);contact[2:4]=False;contact[7:9]=False
+    root=torch.randn(12,2,3);q=torch.tensor([.9238795,0.,0.,.3826834]).expand(12,2,4)
+    feet=torch.randn(12,2,4,3)
+    labels,mask=future_labels(contact,root,q,feet,torch.zeros(12,2,dtype=torch.long))
+    poses=torch.cat((feet,torch.zeros(12,2,4,4)),dim=-1).flatten(2)
+    official=compute_strictly_future_contact_positions(contact.transpose(0,1),torch.cat((root,q),-1).transpose(0,1),poses.transpose(0,1),torch.zeros(2,12)).transpose(0,1).reshape(12,2,4,3)
+    torch.testing.assert_close(labels[mask],official[...,:2][mask])
+
+def test_patch_gathers_actual_cells_and_replicates_edges():
+    h=torch.zeros(1,3,40,30);h[:,1]=1
+    h[:,0]=torch.arange(1200).reshape(40,30)/1200
+    p=torch.tensor([[0.,0.,.4]]);q=torch.tensor([[1.,0.,0.,0.]])
+    xy=torch.tensor([[[0.,0.],[.2,.1],[-100.,0.],[100.,100.]]])
+    scan,ids,valid=gather_scan(h,p,torch.zeros(1),p,q,xy)
+    assert scan.shape==(1,204) and valid.all()
+    torch.testing.assert_close(scan.reshape(1,4,51)[...,2:],-h[:,0].flatten(1)[:,ids[0]]*1.5-.4)
+    assert (ids[0,2]//30==0).all() and (ids[0,3]==1199).all()
+
+def test_map_frame_rotation_and_translation():
+    h=torch.zeros(1,3,40,30);h[:,1]=1
+    old=torch.tensor([[1.,2.,.4]]);base=torch.tensor([[1.,2.,.4]])
+    yaw=torch.tensor([torch.pi/2]);q=torch.tensor([[2**-.5,0.,0.,2**-.5]])
+    xy=torch.tensor([[[.1,.2]]*4])
+    a=gather_scan(h,old,yaw,base,q,xy)[1]
+    b=gather_scan(h,torch.tensor([[0.,0.,.4]]),torch.zeros(1),torch.tensor([[0.,0.,.4]]),torch.tensor([[1.,0.,0.,0.]]),xy)[1]
+    assert torch.equal(a,b)
+
+def test_no_sideways_or_turns_in_any_curriculum():
+    assert len(LEVELS)==23
+    for level in range(len(LEVELS)):
+        for row in manifest(level):
+            assert row['command'][1:]==[0.,0.] or tuple(row['command'][1:])==(0.,0.)
+            assert row['max_steps']>0
+            if row['task']=='STOP':assert row['command']==row['pre_command']
+    stops=[r for r in manifest(0) if r['task']=='STOP']
+    assert set(r['command'][0] for r in stops)=={.3,.6,-.15,-.3,-.5}
+
+def test_train_and_eval_geometry_streams_disjoint():
+    g=lesson_groups(1)[0]
+    train=set(cases.training_seed_pool(g['terrain']))
+    dev={cases.case_from_group(g,i)['terrain']['terrain_seed'] for i in range(20)}
+    final={cases.case_from_group(g,i,suite='final')['terrain']['terrain_seed'] for i in range(100)}
+    assert not train&dev and not final&dev and not train&final
+
+def test_gate_needs_two_complete_passes():
+    expected=manifest(0);c=Curriculum()
+    result=dict(manifest_sha256=cases.digest(expected),invalid_count=0,summaries={x['group_id']:dict(passed=True,denominator=20,successes=20) for x in expected})
+    assert not c.assess(result,expected)
+    assert c.assess(result,expected) and c.level==1
+    result['manifest_sha256']='wrong'
+    with pytest.raises(ValueError):c.assess(result,expected)
+
+def test_gae_terminal_does_not_leak_reset_values():
+    r=torch.tensor([[1.],[2.]]);v=torch.tensor([[10.],[1000.]])
+    a,ret=advantages(r,v,torch.tensor([[True],[True]]),torch.tensor([9999.]))
+    torch.testing.assert_close(ret,r)
+
+def test_update_and_checkpoint_are_reproducible(tmp_path):
+    torch.manual_seed(42);p=Policy();f=Predictor();f.version.fill_(1);learner=Learner(p,microbatch=2)
+    obs=observation(8);batch=dict(obs={k:obs[k] for k in ACTOR_KEYS},version=1,samples=8,target=torch.randn(8,12),features=torch.randn(8,64))
+    learner.update(batch,f,1)
+    state=dict(phase='adaptation',round=1)
+    path=save_checkpoint(tmp_path,p,f,learner,state)
+    next_path=save_checkpoint(tmp_path,p,f,learner,state)
+    assert path!=next_path and path.exists()
+    q,f2,saved=load_checkpoint(path,'cpu');other=Learner(q,microbatch=2)
+    other.optimizer.load_state_dict(saved['optimizer']);other.rng.set_state(saved['learner_rng']);other.updates=saved['updates']
+    learner.update(batch,f,2);other.update(batch,f2,2)
+    for a,b in zip(p.parameters(),q.parameters()):torch.testing.assert_close(a,b,rtol=0,atol=0)
+    with pytest.raises(ValueError):learner.update(dict(batch,version=2),f,3)
+
+def test_budget_uncertain_not_refunded(tmp_path):
+    p=tmp_path/'ledger';l=Ledger(p,'adaptation',10);l.reserve(7,{})
+    l=Ledger(p,'adaptation',10)
+    assert l.report()['uncertain']['learning:adaptation']==7
+    with pytest.raises(RuntimeError):l.reserve(4,{})
+
+def test_partial_suite_and_early_final_rejected(tmp_path):
+    from src.tasks.velocity.watch_your_step.evaluation import evaluate
+    p=Policy();f=Predictor();f.version.fill_(1)
+    with pytest.raises(ValueError):evaluate(None,tmp_path,p,f,manifest(0)[:20],device='cpu',ledger_path=tmp_path/'cost')
+    with pytest.raises(ValueError):evaluate(None,tmp_path,p,f,manifest(0,True),device='cpu',ledger_path=tmp_path/'cost',final=True)
+
+def test_resume_services_pending_gate_before_next_rollout(tmp_path,monkeypatch):
+    import src.tasks.velocity.watch_your_step.training as training
+    from types import SimpleNamespace
+    p=Policy();f=Predictor();f.version.fill_(1);l=Learner(p)
+    state=dict(phase='adaptation',round=25,assessed=0,adaptation_streak=0,
+               curriculum=Curriculum().state_dict(),num_envs=2,seed=42,fpm_refit_at=25)
+    save_checkpoint(tmp_path,p,f,l,state)
+    events=[]
+    class Env:
+        def __init__(self,*a,**k):pass
+        def close(self):pass
+    monkeypatch.setattr(training,'Environment',Env)
+    monkeypatch.setattr(training,'load_teacher',lambda *a:object())
+    monkeypatch.setattr(training,'evaluate',lambda *a,**k: events.append('evaluated') or {'passed':False})
+    monkeypatch.setattr(Learner,'collect',lambda *a,**k: pytest.fail('must evaluate before sampling'))
+    training.train(SimpleNamespace(output=tmp_path,device='cpu',num_envs=2,stop_after=25))
+    receipt=json.loads((tmp_path/'latest.json').read_text())
+    assert events==['evaluated'] and receipt['state']['assessed']==25
+
+def test_restart_requires_actual_signed_distance():
+    from src.tasks.velocity.watch_your_step.common.tasks import TaskState
+    for v in (.3,-.3):
+        g=cases._group('STOP',cases.terrain(),(v,0,0),restart_m=3.,stop_mode='ramp_2s')
+        t=TaskState(cases.case_from_group(g));t._enter('RESTART',0.)
+        row=dict(position=[0.,0.,.4],failure=False)
+        for _ in range(251):assert not t.advance(row)['done']
+        row['position'][0]=3.01 if v>0 else -3.01
+        assert t.advance(row)['success']
+
+def test_success_reward_cannot_mask_physical_failure():
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward
+    n=2
+    frame=dict(command=torch.tensor([[.3,0,0],[-.3,0,0]]),body_velocity=torch.tensor([[.3,0,0],[-.3,0,0]]),
+      body_angular_velocity=torch.zeros(n,3),reward_contact=torch.ones(n,4,dtype=torch.bool),
+      physical_failure=torch.ones(n,dtype=torch.bool),delta_world=torch.tensor([[.006,0,0],[-.006,0,0]]),
+      direction_xy=torch.tensor([[1.,0],[-1.,0]]),safe_support=torch.ones(n,4,dtype=torch.bool),
+      foot_tangent_speed=torch.zeros(n,4),q=torch.zeros(n,12),q0=torch.zeros(n,12),torque=torch.zeros(n,12),
+      qdot=torch.zeros(n,12),previous_qdot=torch.zeros(n,12),action=torch.zeros(n,12),previous_action=torch.zeros(n,12),
+      undesired_contact=torch.zeros(n,dtype=torch.bool),success=torch.zeros(n,dtype=torch.bool))
+    reward,terms=compute_reward(frame)
+    assert (reward<-19).all() and not terms['raw']['progress'].any()
+    frame['physical_failure'].fill_(False);r,_=compute_reward(frame)
+    assert r[0]==r[1]
+
+@pytest.mark.parametrize('speed',[.3,-.3])
+def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed):
+    from src.tasks.velocity.watch_your_step.common.tasks import TaskState
+    from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
+    group=cases._group('STOP',cases.terrain(),(speed,0,0),restart_m=3.,stop_mode='ramp_2s')
+    case=cases.case_from_group(group)
+    task=TaskState(case);grader=EpisodeMetrics(case);x=case['spawn_x']
+    for step in range(case['max_steps']):
+        c=list(task.command);phase=task.phase;x+=c[0]*.02
+        row=dict(phase=phase,command=c,request=list(task.request),position=[x,0,.4],
+                 v_world=[c[0],0,0],angular_velocity=[0,0,0],yaw_rate=0.,action_yaw=0.,yaw=0.,
+                 roll_deg=0.,pitch_deg=0.,relative_attitude_deg=[0.,0.],safe_support=[True]*4,
+                 foot_tangent_speed=[0.]*4,clearance=.4,failure=False,timeout=False,
+                 top_event=False,bottom_event=False,support_tread_index=[-1]*4,
+                 foot_position_local=[[-.9,0,0]]*4,foot_bottom_contact=[False]*4)
+        result=task.advance(row)
+        row.update(task_completed=result['success'],timeout=result['timeout'],failure=result['failure'])
+        grader.update(row)
+        if phase=='RESTART' and task.phase_steps==250:
+            premature=copy.deepcopy(grader)
+            premature.task_completed=True
+            assert 'insufficient_restart_distance' in premature.finish(completed=True)['reasons']
+        if result['done']:break
+    final=grader.finish(completed=result['success'])
+    assert final['passed'],final['reasons']
+    assert final['segments'][-1]['count']>=500

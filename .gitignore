@@ -21,3 +21,6 @@ __pycache__/
 /server_bundle/*.part*
 /server_bundle/*.gz
 /server_bundle/model_2000.pt
+
+# Local WYS source and generated policy artifacts.
+/weights/watch_your_step/*.pt

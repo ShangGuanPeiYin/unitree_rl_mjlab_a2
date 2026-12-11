@@ -1,0 +1,16 @@
+{
+  "checkpoints": {
+    "main_D3_1200": {
+      "path": "/home/xingshenxu/research/unitree_rl_mjlab_a2/logs/a2_v10/server_fresh/dynamic_N8096/learning/D3/D3_001200_boundary.pt",
+      "sha256": "3edb9e39786d6295d061f536e018133df2bbb0abcae5a1c81fca5f67455cbeb6"
+    },
+    "multiskill_175": {
+      "path": "/home/xingshenxu/research/unitree_rl_mjlab_a2_multiskill/logs/a2_multiskill/d3_ground_first_N8096/round_000175_eval000150.pt",
+      "sha256": "a9e52486bda04b3c95ee60f33c3b5971ebcd0f41680320e1c0a6877f88bbb376"
+    }
+  },
+  "code": "b135f7a9d36a86ab1515f06873172b217db5942c7894776d5bf6667706557b99",
+  "device": "cuda:1",
+  "manifest_sha256": "6b1b9c631d652e93502f104362a2ad43cd3110a65389a6755d9e6afa5ee8dec4",
+  "purpose": "paired diagnostic, three cases per group, not full acceptance"
+}

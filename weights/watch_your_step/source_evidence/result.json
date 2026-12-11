@@ -1,0 +1,686 @@
+{
+  "accounting": {
+    "charged_samples": 2145004,
+    "engineering_charged_samples": 1024,
+    "engineering_executed_samples": 1024,
+    "engineering_uncertain_samples": 0,
+    "executed_samples": 2145004,
+    "uncertain_samples": 0
+  },
+  "checkpoint_sha256": "a9e52486bda04b3c95ee60f33c3b5971ebcd0f41680320e1c0a6877f88bbb376",
+  "complete_suite": false,
+  "denominator": 740,
+  "elapsed_seconds": 5102.194714586018,
+  "formal_eligible": false,
+  "identity": {
+    "action_mode": "deterministic_mean",
+    "checkpoint_sha256": "a9e52486bda04b3c95ee60f33c3b5971ebcd0f41680320e1c0a6877f88bbb376",
+    "code_sha256": "ceabcf2a42be7922b5b76015f05f5830e42a34d58fee0214387aa0a71c86c9ea",
+    "control_dt": 0.02,
+    "device": "cuda:1",
+    "manifest_sha256": "c99f6b509eae3247a5ec37dc244ffc1494bac90cf3ba2e353ced96ac51c16fb6",
+    "packages": {
+      "mjlab": "1.2.0",
+      "mujoco": "3.5.0",
+      "mujoco-warp": "3.5.0",
+      "torch": "2.15.0"
+    },
+    "policy_identity": {
+      "code": "ceabcf2a42be7922b5b76015f05f5830e42a34d58fee0214387aa0a71c86c9ea",
+      "historical_evaluation": 38169092,
+      "historical_learning": 390187008,
+      "horizon": 48,
+      "num_envs": 8096,
+      "protocol": "ground-first-v1",
+      "runner": "d42734dfe0f1490f9a775ce013c1b352724cac8824df79159e4b8052a965d76e",
+      "seed": 42,
+      "source": "3edb9e39786d6295d061f536e018133df2bbb0abcae5a1c81fca5f67455cbeb6",
+      "uuid": "GPU-f948f612-bdc7-7c1c-0e5f-a2bb0584c03d"
+    },
+    "protocol": "a2-multiskill-r4-grader-v1",
+    "worker_batch_size": 20
+  },
+  "invalid_count": 0,
+  "level": 3,
+  "manifest_sha256": "c99f6b509eae3247a5ec37dc244ffc1494bac90cf3ba2e353ced96ac51c16fb6",
+  "passed": true,
+  "protocol": "a2-multiskill-r4-grader-v1",
+  "rank": [
+    1.0,
+    1.0
+  ],
+  "stage": "C",
+  "successes": 740,
+  "suite": "dev",
+  "summaries": {
+    "00f1b9c01cba66f4f15f77da3e15b5fb65509e184d74244b641fd95afe2fdc1c": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "18c3e1d571af5b8c5876d16a259a94549cac57c3ba764506da50603dfe121776": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": 20,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "ROUGH",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "22d2e92b95ef272e58253bf50e7462cfd3bcc79e4b1c7ee0b12053d81a059b98": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "FLAT",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "26757a7f10eeb482c2abb9db44eb0e0cf1c13cd95260feb77adb7cafa3262d1c": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "298ae579cf97def85d6cd8e6983510e4937fcbdbf2de27b0209dece894adc694": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "2c3b30aa10a6b295fbcad7e489fe9ea27a663d7eac0de30e78ae613b94383cc1": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "FLAT",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "4af4d8a3969de86e79a2cfb5d5d22e08a482bd3e61797305c7f877b60b8bb747": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": 20,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "ROUGH",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "4f194df2f93c5e0e9a7b6f44ecd73b6a76b2812035ba5892278bd07cc4d51606": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "4fa574bdbb31aaee6b730b32450a48f5bb84dc4bed8f885b6bc1b7a7a544c765": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": 20,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "ROUGH",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "5bdc4f98a200cceb0f2a614b4b0dfd7ecac5cb2774a939125bed1d60192ce513": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "FLAT",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "5f7697588110800e473158d33f86f8a7119c1c733f1f22a2a7a0dac89e9434da": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "6ade5cf83d0feb3002d0ee935976d719987736a0ab1f58fa52f0dd4e257ee1a2": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "718d85d50c7ec76a9c4710ad6f43c4ffd82b0ebed1bb8c82e3e675f55b6e8087": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "75be1564e13610c97b2350698f9ebfcc72cbc903f6e6d0a2d7610def2415f755": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": 20,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "ROUGH",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "794f33538cec7ca80ef873c0220ff13345334622142559d580e66bb4ade2c048": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "7a11e7072acbdffaa533a62e1b4dacae3c31e9ea4292fd4c08d7cabe994adb32": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "806a5fb7a7d375d6d35acba9a514e39cdf2f8967618c0c41828af4e0d1c154b6": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "829a4115a90b0b73ecd5e28d91976f7948346bf5ab8f2710ee0d31d8e3c20aa4": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "94cdb7c998a67748337e259caf3c34b8524150500cec2a1ffbf1b851ea7100ea": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "94d3fd498a9a0ee3402eb1b28a4560411529773d8c4ac80291c9524699559f77": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "9672a95e44f74838f107485b91e9aea410fc99dddabe6ad318d568b9382bd2ee": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "a3e668dce1f4e61c8a9437843a84bd8ec42c70c2138d034c8488e1563ee5d624": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "a8aff77c953e8db2b8a9eb9cd6946b4fb027911201fda967568296d756281a08": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "a9b0cc4af60593ac3fa3122e41f6a0dcbc19315950eb3b42ac207bd64cfc864b": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "adfcc429488fd4a92a01de923419f04da0e08075c76ec5c2d5531e1a76e8164a": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "b25839097f490875cab82285dd11ff85705a1347f6f3451a911afae9219873e9": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": 20,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "ROUGH",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "ba9f5ddabe0502be130033a1699d157b0423d11e4c3b65e87cb347a5dcc1adc1": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "FLAT",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "bc6a57a53daebcae95b06c55e5b654552a8ab4afaf6d94682bbb8d63c30c9ebb": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "bd64d714fec5f2ef953acf4f5647e70823d4eb6726cc29607b59ac8867432fd8": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "bf4cae71364e02b5108ceb094407b071ec4fb7b528d5e69452f5723b597fe364": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "c0b87b586d8a078d9378d68c6e44ed028215edf1d7c12ea94af9cb09a2490e11": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "c58632f8e33d49821922e69e401bdccacf97d49c4f8f03991c5cec483d2e3e78": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "c6e2eec12ca82c68912a1bbf0af4fc0becbc4ee55c97d59c872c168846a624c2": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "d24c6eb0df23afdfbc77b8db9f8a049fe4123098f05fddeb42bd7ffaeeacf129": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "e2adee9f4e71906c9c2266f07458d9644a46ddba487495fff7f4aedaa7c3d512": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "f3358b30dceae4913c2371b9fecfbc79b039170113e423c1523074286205d694": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "FLAT",
+      "threshold": 0.9,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    },
+    "f35107a876abdd4cccb7799936fa814cb1192ca9657e4a1a0cf9345f7b7cc42e": {
+      "denominator": 20,
+      "distinct_compiled_heightfields": null,
+      "geometry_reasons": [],
+      "invalid_count": 0,
+      "passed": true,
+      "reasons": {},
+      "strata": {},
+      "success_rate": 1.0,
+      "successes": 20,
+      "task": "UP",
+      "threshold": 0.95,
+      "wilson_95": [
+        0.8388748419471806,
+        1.0
+      ]
+    }
+  }
+}

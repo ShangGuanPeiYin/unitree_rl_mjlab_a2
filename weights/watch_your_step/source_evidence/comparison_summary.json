@@ -1,0 +1,105 @@
+{
+  "identity": {
+    "checkpoints": {
+      "main_D3_1200": {
+        "path": "/home/xingshenxu/research/unitree_rl_mjlab_a2/logs/a2_v10/server_fresh/dynamic_N8096/learning/D3/D3_001200_boundary.pt",
+        "sha256": "3edb9e39786d6295d061f536e018133df2bbb0abcae5a1c81fca5f67455cbeb6"
+      },
+      "multiskill_175": {
+        "path": "/home/xingshenxu/research/unitree_rl_mjlab_a2_multiskill/logs/a2_multiskill/d3_ground_first_N8096/round_000175_eval000150.pt",
+        "sha256": "a9e52486bda04b3c95ee60f33c3b5971ebcd0f41680320e1c0a6877f88bbb376"
+      }
+    },
+    "code": "b135f7a9d36a86ab1515f06873172b217db5942c7894776d5bf6667706557b99",
+    "device": "cuda:1",
+    "manifest_sha256": "6b1b9c631d652e93502f104362a2ad43cd3110a65389a6755d9e6afa5ee8dec4",
+    "purpose": "paired diagnostic, three cases per group, not full acceptance"
+  },
+  "per_task": {
+    "main_D3_1200": {
+      "flat_forward": {
+        "successes": 6,
+        "total": 6,
+        "physical_failures": 0
+      },
+      "flat_backward": {
+        "successes": 0,
+        "total": 9,
+        "physical_failures": 0
+      },
+      "rough_forward": {
+        "successes": 6,
+        "total": 6,
+        "physical_failures": 0
+      },
+      "rough_backward": {
+        "successes": 0,
+        "total": 9,
+        "physical_failures": 0
+      },
+      "stairs_10": {
+        "successes": 27,
+        "total": 27,
+        "physical_failures": 0
+      },
+      "stairs_20": {
+        "successes": 27,
+        "total": 27,
+        "physical_failures": 0
+      },
+      "stairs_40": {
+        "successes": 27,
+        "total": 27,
+        "physical_failures": 0
+      },
+      "stairs_then_walk_stop": {
+        "successes": 0,
+        "total": 3,
+        "physical_failures": 0
+      }
+    },
+    "multiskill_175": {
+      "flat_forward": {
+        "successes": 6,
+        "total": 6,
+        "physical_failures": 0
+      },
+      "flat_backward": {
+        "successes": 9,
+        "total": 9,
+        "physical_failures": 0
+      },
+      "rough_forward": {
+        "successes": 6,
+        "total": 6,
+        "physical_failures": 0
+      },
+      "rough_backward": {
+        "successes": 9,
+        "total": 9,
+        "physical_failures": 0
+      },
+      "stairs_10": {
+        "successes": 27,
+        "total": 27,
+        "physical_failures": 0
+      },
+      "stairs_20": {
+        "successes": 27,
+        "total": 27,
+        "physical_failures": 0
+      },
+      "stairs_40": {
+        "successes": 27,
+        "total": 27,
+        "physical_failures": 0
+      },
+      "stairs_then_walk_stop": {
+        "successes": 0,
+        "total": 3,
+        "physical_failures": 0
+      }
+    }
+  },
+  "note": "114 paired diagnostic cases per checkpoint, not a full acceptance suite"
+}

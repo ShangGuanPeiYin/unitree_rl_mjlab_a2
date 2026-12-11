@@ -1,0 +1,94 @@
+"""Deterministic course definitions shared by training and acceptance."""
+from dataclasses import dataclass, asdict
+from pathlib import Path
+import json
+from .common import cases
+
+DESCENTS = ((.08, 4), (.12, 8), (.16, 10), (.20, 10), (.20, 20), (.20, 40))
+LEVELS = ('ground_control', 'rough_02', 'rough_04', 'rough_06', 'rough_08', 'gravel_08',
+          'up_10', 'up_20', 'up_40',
+          *(f'forward_down_{i}' for i in range(6)),
+          *(f'reverse_down_{i}' for i in range(6)), 'through_route', 'return_route')
+
+
+def ground_groups(amplitude=0., gravel=False, stops=False):
+    terrain = cases.terrain('rough', amplitude=amplitude, gravel=gravel) if amplitude else cases.terrain()
+    task = 'ROUGH' if amplitude else 'FLAT'
+    rows = [cases._group(task, terrain, (v, 0., 0.)) for v in (.3, .6, -.15, -.3, -.5)]
+    if stops:
+        rows.extend(cases._group('STOP', terrain, (v, 0., 0.), stop_mode='ramp_2s', restart_m=3.)
+                    for v in (.3, .6, -.15, -.3, -.5))
+        rows.append(cases._group('STAND', terrain, (0., 0., 0.)))
+    return rows
+
+
+def lesson_groups(level):
+    if not 0 <= level < len(LEVELS):
+        raise ValueError('unknown Watch Your Step lesson')
+    if level == 0:
+        return ground_groups(stops=True) + ground_groups(.02, stops=True)
+    if level < 6:
+        return ground_groups((.02, .04, .06, .08, .08)[level - 1], gravel=level == 5, stops=True)
+    if level < 9:
+        return [cases._group('UP', cases.terrain('stairs', N=(10,20,40)[level-6], width=w),
+                            (v,0.,0.), post_walk_m=3., stop_mode='ramp_2s', restart_m=3.)
+                for w in (.8,1.2,1.6) for v in (.15,.3,.5)]
+    if level < 21:
+        forward = level < 15
+        rise, count = DESCENTS[(level-9) % 6]
+        return [cases._group('DOWN', cases.terrain('stairs', N=count, rise=rise, width=1.2,
+                            extended_ground=True, through=forward),
+                            (v if forward else -v,0.,0.), down_speed=v if forward else -v,
+                            bottom_walk_m=3., stop_mode='ramp_2s')
+                for v in ((.15,.3) if rise < .2 else (.15,.3,.5))]
+    forward = level == 21
+    return [cases._group('CHAIN', cases.terrain('stairs', N=n, width=1.2, rise=.2,
+                        extended_ground=True, through=forward, landing_length=3.),
+                        (.3,0.,0.), post_walk_m=3., bottom_walk_m=3.,
+                        down_speed=v if forward else -v, stop_mode='ramp_2s')
+            for n in (10,20,40) for v in (.15,.3,.5)]
+
+
+def cumulative_groups(level):
+    rows = {}
+    for i in range(level+1):
+        for row in lesson_groups(i):
+            rows[row['group_id']] = row
+    return list(rows.values())
+
+
+def manifest(level, final=False):
+    suite, count = ('final',100) if final else ('dev',20)
+    return [cases.case_from_group(g,i,suite=suite,seed=42)
+            for g in cumulative_groups(level) for i in range(count)]
+
+
+def adaptation_manifest(source_evidence):
+    return json.loads((Path(source_evidence)/'manifest.json').read_text())
+
+
+@dataclass
+class Curriculum:
+    level: int = 0
+    streak: int = 0
+    complete: bool = False
+
+    def assess(self, report, expected):
+        if report['manifest_sha256'] != cases.digest(expected) or report['invalid_count']:
+            raise ValueError('incomplete or invalid assessment')
+        kinds = {c['group_id']:c['task'] for c in expected}
+        if set(report['summaries']) != set(kinds):
+            raise ValueError('assessment groups differ')
+        passed = all(r['denominator']==20 and r['passed'] and
+                     r['successes'] >= (18 if kinds[k] in ('FLAT','ROUGH','STAND','STOP') else 19)
+                     for k,r in report['summaries'].items())
+        self.streak = self.streak + 1 if passed else 0
+        promoted = self.streak >= 2
+        if promoted:
+            self.complete = self.level == len(LEVELS)-1
+            self.level = min(self.level+1, len(LEVELS)-1)
+            self.streak = 0
+        return promoted
+
+    def state_dict(self):
+        return asdict(self)

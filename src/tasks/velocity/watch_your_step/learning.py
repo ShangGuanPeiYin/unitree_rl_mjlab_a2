@@ -1,0 +1,135 @@
+"""Local observation distillation and on-policy PPO with bounded GPU batches."""
+import torch
+from .model import ACTOR_KEYS, CRITIC_KEYS
+
+
+def select(obs, ids, device, keys):
+    return {k:obs[k][ids].to(device) for k in keys}
+
+
+def advantages(rewards, values, done, bootstrap):
+    result=torch.zeros_like(rewards)
+    carry=torch.zeros_like(bootstrap)
+    for t in range(len(rewards)-1,-1,-1):
+        following=bootstrap if t==len(rewards)-1 else values[t+1]
+        live=(~done[t]).float()
+        delta=rewards[t]+.99*live*following-values[t]
+        carry=delta+.99*.95*live*carry
+        result[t]=carry
+    return result, result+values
+
+
+class Learner:
+    def __init__(self, policy, seed=42, microbatch=256):
+        self.policy=policy
+        self.device=next(policy.parameters()).device
+        self.microbatch=microbatch
+        self.optimizer=torch.optim.Adam(policy.parameters(),lr=1e-4)
+        self.rng=torch.Generator().manual_seed(seed)
+        self.updates=0
+
+    @torch.no_grad()
+    def collect(self, env, ledger, *, horizon=48, teacher=None, adaptation_round=0):
+        if int(env.predictor.version)<1:
+            raise RuntimeError('student sampling requires a trained FPM')
+        version=int(env.predictor.version)
+        n=env.num_envs
+        adapting=teacher is not None
+        keys=ACTOR_KEYS if adapting else CRITIC_KEYS
+        store={}
+        actions=[]; logs=[]; values=[]; rewards=[]; dones=[]
+        targets=[]; features=[]
+        for step in range(horizon):
+            obs=env.observe()
+            for k in keys:
+                if step==0:store[k]=torch.empty((horizon*n,*obs[k].shape[1:]),dtype=obs[k].dtype)
+                store[k][step*n:(step+1)*n].copy_(obs[k])
+            a=[]; lp=[]; val=[]; target=[]; feat=[]
+            for ids in torch.arange(n).split(self.microbatch):
+                local=select(obs,ids,self.device,keys)
+                if adapting:
+                    source=select(env.teacher_observe(),ids,self.device,('proprio','history','heightmap','route_error'))
+                    target.append(teacher(source).cpu())
+                    feat.append(teacher.actor.map_encoder(source['heightmap']).cpu())
+                    a.append(target[-1].to(self.device) if adaptation_round <= 50 else self.policy(local))
+                else:
+                    distribution=self.policy.distribution(local)
+                    sample=distribution.sample()
+                    a.append(sample)
+                    lp.append(distribution.log_prob(sample).sum(-1).cpu())
+                    val.append(self.policy.evaluate(local).cpu())
+            action=torch.cat(a)
+            if not torch.isfinite(action).all():raise FloatingPointError('nonfinite action')
+            uid=ledger.reserve(n,dict(kind='adaptation' if adapting else 'ppo',step=step))
+            _, reward, done, _=env.step(action)
+            ledger.commit(uid)
+            rewards.append(reward.cpu());dones.append(done.cpu())
+            if adapting:
+                targets.append(torch.cat(target));features.append(torch.cat(feat))
+            else:
+                actions.append(action.cpu());logs.append(torch.cat(lp));values.append(torch.cat(val))
+        if version!=int(env.predictor.version):raise RuntimeError('FPM changed during rollout')
+        batch=dict(obs=store,version=version,samples=n*horizon)
+        if adapting:
+            batch.update(target=torch.cat(targets),features=torch.cat(features))
+        else:
+            last=torch.cat([self.policy.evaluate(select(env.observe(),ids,self.device,keys)).cpu()
+                            for ids in torch.arange(n).split(self.microbatch)])
+            value=torch.stack(values)
+            adv,returns=advantages(torch.stack(rewards),value,torch.stack(dones),last)
+            batch.update(actions=torch.cat(actions),log_prob=torch.cat(logs),values=value.flatten(),
+                         advantages=adv.flatten(),returns=returns.flatten())
+        return batch
+
+    def update(self,batch,predictor,adaptation_round=0):
+        if int(predictor.version)!=batch['version']:
+            raise ValueError('rollout FPM version mismatch')
+        adapting=adaptation_round>0
+        if adapting:self.policy.adaptation_parameters(adaptation_round)
+        else:self.policy.enable_ppo()
+        count=batch['samples']
+        losses=[];kls=[]
+        for epoch in range(5):
+            order=torch.randperm(count,generator=self.rng)
+            for mini in order.tensor_split(4):
+                self.optimizer.zero_grad(set_to_none=True)
+                total_loss=0.; total_kl=0.
+                if not adapting:
+                    adv_mean=batch['advantages'][mini].mean().to(self.device)
+                    adv_std=batch['advantages'][mini].std(unbiased=False).clamp_min(1e-8).to(self.device)
+                for ids in mini.split(self.microbatch):
+                    obs=select(batch['obs'],ids,self.device,ACTOR_KEYS if adapting else CRITIC_KEYS)
+                    if adapting:
+                        action_loss=(self.policy(obs)-batch['target'][ids].to(self.device)).square().mean()
+                        feature_loss=(self.policy.actor.features(obs)-batch['features'][ids].to(self.device)).square().mean()
+                        loss=action_loss+.1*feature_loss
+                    else:
+                        dist=self.policy.distribution(obs)
+                        log=dist.log_prob(batch['actions'][ids].to(self.device)).sum(-1)
+                        log_ratio=log-batch['log_prob'][ids].to(self.device)
+                        ratio=log_ratio.exp()
+                        adv=batch['advantages'][ids].to(self.device)
+                        adv=(adv-adv_mean)/adv_std
+                        policy_loss=-torch.minimum(ratio*adv,ratio.clamp(.8,1.2)*adv).mean()
+                        value=self.policy.evaluate(obs)
+                        old=batch['values'][ids].to(self.device)
+                        target=batch['returns'][ids].to(self.device)
+                        clipped=old+(value-old).clamp(-.2,.2)
+                        value_loss=torch.maximum((value-target).square(),(clipped-target).square()).mean()
+                        loss=policy_loss+value_loss-.005*dist.entropy().sum(-1).mean()
+                        total_kl+=float(((ratio-1)-log_ratio).mean().detach())*len(ids)/len(mini)
+                    if not torch.isfinite(loss):raise FloatingPointError('nonfinite learning loss')
+                    (loss*len(ids)/len(mini)).backward()
+                    total_loss+=float(loss.detach())*len(ids)/len(mini)
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(),1.,error_if_nonfinite=True)
+                self.optimizer.step();self.policy.constrain_std();self.updates+=1
+                losses.append(total_loss);kls.append(total_kl)
+            if not adapting and sum(kls[-4:])/4 > .02:
+                break
+        if not adapting:
+            kl=sum(kls)/len(kls)
+            for group in self.optimizer.param_groups:
+                if kl>.02:group['lr']=max(1e-5,group['lr']/1.5)
+                elif 0<kl<.005:group['lr']=min(1e-3,group['lr']*1.5)
+        return dict(loss=sum(losses)/len(losses),kl=sum(kls)/len(kls),updates=self.updates,
+                    learning_rate=self.optimizer.param_groups[0]['lr'])
