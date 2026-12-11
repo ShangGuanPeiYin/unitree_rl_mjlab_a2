@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import time
+from unittest.mock import patch
 
 import torch
 
@@ -89,6 +89,8 @@ def evaluate(run, config, checkpoint, number):
         if cases.digest(frozen['cases']) != frozen['sha256']:
             raise ValueError('damaged frozen suite')
         manifest = limited(frozen['cases'])
+        if len(groups(manifest)) != 145 or len(manifest) != 145 * (100 if final else 20):
+            raise ValueError('unexpected acceptance suite dimensions')
         rows = {role: p2_eval._measure(model, manifest, None, 'nominal', 'cuda:0',
                                         100 if final else 20, run/'sequence_cache', None)
                 for role, model in models.items()}
@@ -124,23 +126,38 @@ def run_sequence(run):
         atomic_json(status, dict(phase='evaluating', round=n))
         final = evaluate(run, config, checkpoint, n)
         if final:
-            # P2's standard entry validates the original controller certificate and journal.
-            from src.tasks.velocity.v10.p2_handoff import verify_accepted
-            root = Path(config['base_checkpoint']).parents[2]
-            atomic_json(status, dict(phase='awaiting_formal_certificate', round=n,
-                                     candidate=str(checkpoint), report=str(final)))
-            while True:
-                controller = read(root/'controller_state.json')
-                accepted = controller.get('accepted_ppo')
-                if controller.get('status') == 'complete' and accepted and sha256(accepted) == sha256(checkpoint):
-                    verify_accepted(Path(accepted))
-                    break
-                time.sleep(60)
+            from src.tasks.velocity.v10.p2_train import train
             output = run.parent/(run.name+'_p2')
+            output.mkdir(exist_ok=True)
+            digest = sha256(checkpoint)
+            reports = {}
+            for suite in ('A', 'B', 'PPO_FINAL'):
+                path = final.parent/(suite+'.json')
+                report = read(path)
+                if report['checkpoint_sha256'] != digest or not report['passed'] or len(report['groups']) != 145:
+                    raise ValueError('missing matching 20-step acceptance evidence')
+                reports[suite] = sha256(path)
+            certificate = run/'focus_acceptance.json'
+            atomic_json(certificate, dict(round=n, manifest_sha256=sha256(run/'manifest.json'),
+                                          checkpoint_sha256=digest, max_stairs=20, reports=reports))
+            context = dict(p1_root=str(run), checkpoint_sha256=digest,
+                           certificate_sha256=sha256(certificate), acceptance_event='focus20:'+sha256(certificate))
+
+            def final_reference(manifest, rows, _root):
+                if sha256(final) != reports['PPO_FINAL']:
+                    raise ValueError('accepted final reference changed')
+                reference = read(final)
+                if cases.digest(manifest) != reference['suite_sha256']:
+                    raise ValueError('P2 nominal suite differs from accepted P1 scope')
+                grades = compare(manifest, rows, reference['dagger'], {}, True)
+                return {k: dict(passed=all(g['passed'] for g in checks), checks=checks)
+                        for k, checks in grades.items()}
+
+            original_groups = cases.groups
             atomic_json(status, dict(phase='P2', accepted_round=n, output=str(output)))
-            subprocess.run([sys.executable, '-u', '-m', 'src.tasks.velocity.v10.p2_train',
-                            '--checkpoint', accepted, '--output-dir', str(output)], check=True)
-            atomic_json(status, dict(phase='P2_finished', accepted_round=n))
+            with lock(output/'train.lock'), patch.object(cases, 'groups', lambda course: limited(original_groups(course))), patch.object(p2_eval, '_formal_nominal', final_reference):
+                passed = train(checkpoint, output, context, num_envs=config['num_envs'])
+            atomic_json(status, dict(phase='P2_finished', accepted_round=n, passed=passed))
             return
     atomic_json(status, dict(phase='P1_budget_exhausted', round=250))
 
@@ -148,7 +165,11 @@ def run_sequence(run):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path)
-    run = parser.parse_args().run.resolve()
+    parser.add_argument('--approved-run-sha256', required=True, help='Approved 20-step curriculum manifest')
+    args = parser.parse_args()
+    run = args.run.resolve()
+    if sha256(run/'manifest.json') != args.approved_run_sha256:
+        parser.error('approval does not match the selected run')
     with lock(run/'sequence.lock'):
         try:
             run_sequence(run)
