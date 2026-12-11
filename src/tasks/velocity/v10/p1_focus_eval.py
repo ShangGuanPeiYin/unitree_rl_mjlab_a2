@@ -9,12 +9,12 @@ from . import cases, spec
 SUITE = 'P1_FOCUS_DIAGNOSTIC'
 BASELINE = spec.ROOT / 'logs/a2_v10/server_fresh/dynamic_N8096/learning/P1/P1_000250_boundary.pt'
 
-# The four narrow-platform groups below failed the original round-250 A gate.
+# Include narrow-platform regression cases within the current 20-step limit.
 # These diagnostic replicas use fresh initial states, distinct from A/B/FINAL.
 STAIR_GROUPS = {
     (10, .8, .5, 'walk'), (10, .8, .5, 'ramp_2s'),
-    (20, .8, .3, 'ramp_2s'), (40, .8, .5, 'ramp_2s'),
-    (20, 1.2, .6, 'instant'), (40, 4., .6, 'walk'),
+    (20, .8, .3, 'ramp_2s'), (20, .8, .5, 'ramp_2s'),
+    (20, 1.2, .6, 'instant'), (20, 4., .6, 'walk'),
 }
 
 

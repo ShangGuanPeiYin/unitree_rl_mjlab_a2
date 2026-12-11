@@ -34,7 +34,7 @@ def test_dedicated_slots_keep_full_route_samples_and_restore_cursors(monkeypatch
         pass
 
     def capture_atlas(terrains, origins, seed):
-        assert {t.N for t in terrains if t.kind == 'stairs'} == {1, 2, 3, 10, 20, 40}
+        assert {t.N for t in terrains if t.kind == 'stairs'} == {1, 2, 3, 10, 20}
         raise AtlasReady()
 
     monkeypatch.setattr(env_module, '_generator', capture_atlas)

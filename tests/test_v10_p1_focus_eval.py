@@ -16,6 +16,7 @@ def test_diagnostic_plan_is_fixed_independent_and_read_only(tmp_path, capsys):
     assert set(info['cases_by_task']) == set(spec.ROLES)
     assert not output.exists()
     stairs = [c for c in manifest if c['task'] == 'S_ROUTE']
+    assert max(c['stairs'] for c in stairs) == 20
     assert {(c['stairs'], c['width'], c['speed'], c['stop_mode']) for c in stairs} == STAIR_GROUPS
     assert len({c['case_sha256'] for c in manifest} & {c['case_sha256'] for c in cases.suite('PPO', 'A', 2)}) == 0
 

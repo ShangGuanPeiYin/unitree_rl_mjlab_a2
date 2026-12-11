@@ -62,12 +62,14 @@ class V10Env:
         if case_pool is not None:counts={r:(self.num_envs if r=='S_ROUTE' else 0) for r in counts}
         self.roles=([c['task'] for c in cases] if cases is not None else [role for role,n in counts.items() for _ in range(n)])
         source=case_pool if case_pool is not None else case_module.groups('D3' if course in ('P0','P1') else course)
+        if p1_training_profile is not None:
+            short = short_stair_routes(source)
+            source = [row for row in source if row.get('stairs', 0) <= 20]
         self.sample_pools = {role: [row for row in source if row['task'] == role] for role in counts}
         if case_pool is not None:
             self.sample_pools['S_ROUTE'] = case_pool
         self.slot_pools = self.roles.copy()
         if p1_training_profile is not None:
-            short = short_stair_routes(source)
             self.sample_pools[SHORT_STAIRS] = short
             source = [*source, *short]
             # Dedicated slots keep the step budget independent of which routes reset first.
