@@ -22,6 +22,7 @@ from .runtime import collect_rollout, seed_all
 
 STAGE_LIMITS = {'A': 400, 'B': 500, 'C': 600}
 GATE_INTERVAL = 100
+DIAGNOSTIC_ROUNDS = (0, 5, 10, 25)
 SCHEMA = 'a2-p2-ppo-v1'
 
 
@@ -176,6 +177,23 @@ def _snapshot(path, run_id, model, learner, bank, progress):
                      progress=progress))
 
 
+def _diagnostic(output, run_id, latest, rounds, model, baseline, config, device, eval_n):
+    from .p2_eval import evaluate_diagnostic
+    path = output/'diagnostics'/f'{rounds:06d}.json'
+    checkpoint_sha = sha256(latest)
+    if path.exists():
+        report = _read(path)
+        if report['checkpoint_sha256'] != checkpoint_sha or report['manifest_sha256'] != run_id:
+            raise ValueError('cached P2 diagnostic differs from the committed round')
+        return
+    state = rng_state()
+    try:
+        report = evaluate_diagnostic(model, baseline, config, device, eval_n, output/'eval_cache', rounds)
+    finally:
+        restore_rng(state)
+    atomic_json(path, dict(report, checkpoint_sha256=checkpoint_sha, manifest_sha256=run_id))
+
+
 def _evaluate(output, stage, final, model, baseline, context, device, eval_n, gate_dir, config):
     from .p2_eval import evaluate_gate
     # Camera, randomization and evaluation seeds are independent of the next training update.
@@ -221,7 +239,7 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
                     p1_sha256=context['checkpoint_sha256'], certificate_sha256=context['certificate_sha256'],
                     acceptance_event=context['acceptance_event'], seed=seed, num_envs=num_envs,
                     eval_batch=eval_n, rollout=spec.ROLLOUT, round_limits=STAGE_LIMITS,
-                    gate_interval=GATE_INTERVAL, curriculum={k:asdict(v) for k,v in curriculum.items()})
+                    gate_interval=GATE_INTERVAL, diagnostic_rounds=DIAGNOSTIC_ROUNDS, curriculum={k:asdict(v) for k,v in curriculum.items()})
     # Normalize tuples from dataclasses to their persisted JSON form.
     _write_once(output/'manifest.json', json.loads(json.dumps(manifest)))
     run_id = sha256(output/'manifest.json')
@@ -257,6 +275,9 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
         while progress['phase'] in ('train','gate','final'):
             stage, phase = progress['stage'], progress['phase']
             if phase == 'train':
+                if stage == 'A' and progress['round'] in DIAGNOSTIC_ROUNDS:
+                    _diagnostic(output, run_id, latest, progress['round'], model, baseline,
+                                curriculum[stage], device, eval_n)
                 cap = STAGE_LIMITS[stage] * num_envs * spec.ROLLOUT
                 charged = ledger.totals().get('P2-'+stage+':PPO', 0)
                 if charged + num_envs * spec.ROLLOUT > cap:
@@ -336,7 +357,7 @@ def main():
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--num-envs', type=int, default=8096)
     parser.add_argument('--eval-batch', type=int, default=100)
-    parser.add_argument('--config', type=Path, help='JSON physics and latency profiles keyed by A, B and C')
+    parser.add_argument('--config', type=Path, help='JSON dynamics, latency and map error profiles keyed by A, B and C')
     parser.add_argument('--approved-aggregate-result', type=Path,
                         help='Operator-approved completed P1 evaluation for this checkpoint')
     args = parser.parse_args()

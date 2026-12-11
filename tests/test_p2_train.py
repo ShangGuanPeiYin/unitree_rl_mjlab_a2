@@ -21,6 +21,8 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
     monkeypatch.setattr(train, 'GATE_INTERVAL', 1)
     monkeypatch.setattr(train, 'STAGE_LIMITS', dict(A=1, B=1, C=1))
     monkeypatch.setattr(train, '_preflight', lambda *a: None)
+    diagnostics = []
+    monkeypatch.setattr(train, '_diagnostic', lambda *a: diagnostics.append(a[3]))
 
     class Env:
         def __init__(self, **kwargs):
@@ -68,6 +70,7 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
     assert train.train(*args, num_envs=10, device='cpu')
     assert train.train(*args, num_envs=10, device='cpu')
     assert stages == ['A', 'B', 'C']
+    assert diagnostics == [0]
     assert seen[0] == seen[1]
     assert seen[-2][:2] == ('C', False) and seen[-1][:2] == ('C', True)
     assert seen[-2][2] == seen[-1][2]
@@ -92,3 +95,34 @@ def test_export_verifies_actor_and_time_contract(tmp_path):
     assert 'capture' in contract['heightmap']
     assert len(contract['joint_order']) == 12
     assert train.sha256(tmp_path/'deploy/student_actor.pt') == contract['actor_sha256']
+
+
+def test_fixed_early_diagnostic_and_retry(tmp_path, monkeypatch):
+    from src.tasks.velocity.v10 import p2_eval
+    from src.tasks.velocity.v10.p2_env import STAGES
+    rows = p2_eval.diagnostic_cases()
+    assert rows == p2_eval.diagnostic_cases()
+    assert len(rows) == 6
+    assert {r['task'] for r in rows} == {'F_WALK', 'F_STOP', 'S_ROUTE'}
+    assert {r['suite'] for r in rows} == {'P2_DIAGNOSTIC'}
+    assert train.DIAGNOSTIC_ROUNDS == (0,5,10,25)
+    latest = tmp_path/'latest.pt'
+    latest.write_bytes(b'committed')
+    calls = []
+    def measure(model, manifest, stage, mode, device, batch_size, cache, config):
+        calls.append((model, mode))
+        assert manifest == rows and batch_size <= len(rows)
+        return [dict(case_sha256=r['case_sha256'], passed=True, reasons=[],
+                     expected_windows=['walk_0'], windows={'walk_0': {'rmse': .17}},
+                     terminal_phase='WALK', physical_failures=[]) for r in rows]
+    monkeypatch.setattr(p2_eval, '_measure', measure)
+    args = (tmp_path, 'run', latest, 0, 'actor', 'p1', STAGES['A'], 'cpu', 100)
+    train._diagnostic(*args)
+    train._diagnostic(*args)
+    assert len(calls) == 6
+    report = train._read(tmp_path/'diagnostics'/'000000.json')
+    case = report['modes']['nominal']['candidate']['F_WALK']['cases'][0]
+    assert case['windows'] == {'walk_0': {'rmse': .17}}
+    latest.write_bytes(b'different')
+    with pytest.raises(ValueError, match='diagnostic'):
+        train._diagnostic(*args)

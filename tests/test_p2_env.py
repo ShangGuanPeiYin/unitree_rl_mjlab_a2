@@ -15,8 +15,11 @@ def test_seeded_episode_profiles_and_ladder():
         sample = [draw_episode(i, 42, stage, 'train', cfg) for i in ids]
         assert len(set(s.jitter_seed for s in sample)) == len(ids)
         assert .1 < sum(not s.latency and not s.dynamics for s in sample) / len(sample) < .4
-        assert all((s.latency != s.dynamics) if stage == 'A' else (s.latency and s.dynamics)
-                   for s in sample if s.dynamics or s.latency)
+        combinations = {(s.latency, s.dynamics) for s in sample}
+        if stage == 'A':
+            assert combinations == {(False, False), (False, True), (True, False), (True, True)}
+        else:
+            assert combinations == {(False, False), (True, True)}
         assert all(cfg.friction_range[0] <= s.friction <= cfg.friction_range[1] for s in sample)
         assert all(1-cfg.mass_fraction <= s.mass_scale <= 1+cfg.mass_fraction for s in sample)
         assert all(all(abs(v) <= cfg.com_xy_m for v in s.com_xy_m) for s in sample)
@@ -93,3 +96,55 @@ def test_nominal_trajectory_and_stage_c_fields():
         assert contacted
     finally:
         env.close()
+
+
+def test_legacy_config_and_exact_a_sampling():
+    import random
+    from src.tasks.velocity.v10.p2_env import StageConfig
+    cfg = StageConfig((.5,.75), .05, .005, .05, (10,20,20), (0,0,0), .25)
+    for i in range(64):
+        rng = random.Random(cases.digest(['P2-domain-v1', 'A', 42, i]))
+        active = rng.random() >= .25
+        dynamics = active and rng.random() < .5
+        sample = draw_episode(i, 42, 'A', 'train', cfg)
+        assert (sample.dynamics, sample.latency) == (dynamics, active and not dynamics)
+
+
+def test_map_errors_only_on_captured_packet_and_targeted_bursts():
+    from src.tasks.velocity.v10.p2_map import MapErrors
+    from src.tasks.velocity.v10.p2_delay import P2Delay
+    cfg = STAGES['C']
+    ids = torch.arange(4)
+    errors = MapErrors(cfg, len(ids), 'cpu')
+    samples = [draw_episode(i, 42, 'C', 'perturbed', cfg) for i in ids.tolist()]
+    errors.reset(ids, samples, [dict(task='S_ROUTE', stairs=10)] * len(ids))
+    # A clean world, a shifted world with a blind spot, a first-step freeze, and landing-edge loss.
+    errors.profiles[:] = torch.tensor([(0,0,0,0,0,0,0,0),(1,0,2,20,15,0,0,10),
+                                      (0,0,0,0,0,0,1,10),(0,0,0,0,0,0,2,10)])
+    transport = P2Delay(4, 'cpu')
+    prop = torch.zeros(4, 45)
+    grid = torch.ones(4, 3, 40, 30)
+    grid[:, 0] = torch.arange(1,41).view(1,40,1)
+    source = grid.clone()
+    x = torch.full((4,), -1.)
+    cell_x = torch.full((4,40,30), 1.)
+    cell_x[3,21:24] = 1.95
+    transform = lambda selected, packet: errors.capture(selected, packet, x[selected], cell_x[selected])
+    transport.reset(ids, prop, grid, (0,0,0), (0,0,0), (0,0,0), ids+20, transform=transform)
+    assert torch.equal(transport.heightmap[0,:2], source[0,:2])
+    assert torch.equal(transport.heightmap[1,:,0,4], torch.tensor([0.,0.,1.]))
+    assert torch.equal(transport.heightmap[1,:,20,15], torch.tensor([0.,0.,1.]))
+    assert transport.heightmap[1,0,10,5] == source[1,0,9,5]
+    x[2:] = torch.tensor([-.3, 1.75])
+    for step in range(1, 26):
+        refreshed = torch.full((4,), step % 5 == 0, dtype=torch.bool)
+        transport.advance(prop, grid, refreshed, transform=transform)
+        if step in (5,10,15,20):
+            assert transport.maps.last_capture[2] == 0
+            assert transport.heightmap[2,2,0,0] == step / 25
+            assert torch.equal(transport.heightmap[3,:,22,0], torch.tensor([0.,0.,1.]))
+    assert transport.maps.last_capture[2] == 500
+    assert transport.heightmap[3,1,22,0] == 1
+    assert torch.equal(grid, source)
+    errors.reset(ids[1:2], samples[1:2], [dict(task='F_WALK')])
+    assert errors.capture_count.tolist() == [6,0,6,6]

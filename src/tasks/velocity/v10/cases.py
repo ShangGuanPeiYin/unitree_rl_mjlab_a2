@@ -58,7 +58,7 @@ def max_steps(row):
 
 
 def suite(course,name,replicas):
-    if name not in ('A','B','DAGGER_FINAL','PPO_FINAL','TRAIN','P2_DEV','P2_ROBUST_FINAL'):
+    if name not in ('A','B','DAGGER_FINAL','PPO_FINAL','TRAIN','P2_DEV','P2_ROBUST_FINAL','P2_DIAGNOSTIC'):
         raise ValueError(name)
     if replicas <= 0:
         raise ValueError(replicas)

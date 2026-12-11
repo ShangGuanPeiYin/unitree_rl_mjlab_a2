@@ -22,7 +22,7 @@ def _evaluate_batch(model, batch, stage, mode, device, config):
         # Use P1's original simulation path for formal nominal and baseline parity.
         env = V10Env(course='PPO', setup_enabled=True, **options)
     else:
-        env = P2Env(stage=stage, mode=mode, config=config, **options)
+        env = P2Env(stage=stage, mode='nominal' if mode == 'p2_nominal' else mode, config=config, **options)
     try:
         obs = env.observe()
         records = {}
@@ -68,6 +68,38 @@ def _measure(model, manifest, stage, mode, device, batch_size, cache, config):
             raise ValueError('evaluation batch does not match the scheduled cases')
         results.extend(rows)
     return results
+
+
+def diagnostic_cases():
+    """Two deterministic independent replicas of each of three complete route types."""
+    rows = cases.suite('PPO', 'P2_DIAGNOSTIC', 2)
+    return [row for row in rows if row['speed'] == .5 and (
+        row['task'] == 'F_WALK' or
+        row['task'] == 'F_STOP' and row['stop_mode'] == 'instant' or
+        row['task'] == 'S_ROUTE' and row['stairs'] == 10 and row['width'] == .8
+        and row['stop_mode'] == 'instant')]
+
+
+def evaluate_diagnostic(actor, baseline, config, device, batch_size, cache, round_number):
+    manifest = diagnostic_cases()
+    modes = ['nominal', 'perturbed']
+    if round_number == 0:
+        modes.append('p2_nominal')  # Compare the zero-delay path with original P1 physics.
+    comparisons = {}
+    for mode in modes:
+        reports = {}
+        for label, model in (('p1', baseline), ('candidate', actor)):
+            rows = _measure(model, manifest, 'A', mode, device, min(batch_size, len(manifest)), cache, config)
+            tasks = defaultdict(list)
+            for case, row in zip(manifest, rows, strict=True):
+                tasks[case['task']].append({key: row[key] for key in (
+                    'case_sha256', 'passed', 'reasons', 'expected_windows', 'windows',
+                    'terminal_phase', 'physical_failures')})
+            reports[label] = {task: dict(passed=sum(row['passed'] for row in results),
+                                         total=len(results), cases=results) for task, results in tasks.items()}
+        comparisons[mode] = reports
+    return dict(round=round_number, suite='P2_DIAGNOSTIC', suite_sha256=cases.digest(manifest),
+                modes=comparisons)
 
 
 def _failure_segments(case, row):

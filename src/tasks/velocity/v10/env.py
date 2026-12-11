@@ -126,6 +126,17 @@ class V10Env:
         row['case_sha256']=case_module.digest(row)
         return row
 
+    def _map_packet_transform(self):
+        errors = self.domain.map_errors
+        if errors is None:
+            return None
+        def capture(ids, packet):
+            origin_x = self.origins[self.tile_ids[ids], 0]
+            local_x = self.map_cache.sample_position[ids, 0] - origin_x
+            cell_x = self.map_cache.sample_points_world[ids, :, :, 0] - origin_x[:, None, None]
+            return errors.capture(ids, packet, local_x, cell_x)
+        return capture
+
     def _reset_ids(self,ids):
         ids=torch.as_tensor(ids,dtype=torch.long,device=self.device)
         if not ids.numel():return
@@ -161,7 +172,8 @@ class V10Env:
         yaw=euler_heading(self.robot.data.root_link_quat_w)[2]
         self.map_cache.reset(self.robot.data.root_link_pos_w,yaw,self.tile_ids,ids)
         if self.delay is not None:
-            self.delay.reset(ids, prop, self.map_cache.map, *self.domain.delay_parameters(ids))
+            self.delay.reset(ids, prop, self.map_cache.map, *self.domain.delay_parameters(ids),
+                             transform=self._map_packet_transform())
             prop = self.delay.proprio
         self.history_cache.reset(prop,ids)
         local_feet=(self.robot.data.site_pos_w[:,self.foot_ids]-self.origins[self.tile_ids,None]).detach().cpu().numpy()
@@ -186,7 +198,8 @@ class V10Env:
         if advance:
             self.map_cache.update(d.root_link_pos_w,yaw,self.tile_ids)
             if self.delay is not None:
-                self.delay.advance(prop, self.map_cache.map, self.map_cache.steps == 0)
+                self.delay.advance(prop, self.map_cache.map, self.map_cache.steps == 0,
+                                   transform=self._map_packet_transform())
         if self.delay is not None:
             prop = self.delay.proprio
         if advance:

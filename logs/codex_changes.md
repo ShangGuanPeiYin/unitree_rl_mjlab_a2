@@ -5598,3 +5598,11 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 独立分支 train/p2-robustness 以 P1 提交 d3cbbac 为起点。p2_stages.json、p2_env.py、p2_delay.py 和 V10Env 的可选扩展实现三级逐环境动力学和三个独立时延链路。新增 p2_train.py、p2_eval.py、p2_handoff.py 和 scripts/p2_autostart.py，提供冻结 P1 对照、逐阶段预算、独立评估与缓存、可恢复训练、模型导出和 P1 验收后的互斥接续。使用独立输出目录和用户 cron，不修改运行中的 P1。用法见 doc/p2_robustness.md。
 
 验证：62 项 CPU 回归通过，GPU 专项另行执行；GPU 双环境名义轨迹及真实接触摩擦、COM、惯量、控制增益检查通过。使用 20 个 GPU 环境完成 960 步采样和一次真实 PPO 更新，耗时 10.47 秒，策略参数已变化。旧录像测试的 AST 夹具缺少基线上早已存在的 setup_ready 和 handoff_event，在基线复现后同步了夹具并重新验证。调度器已安装，确认状态为 awaiting_p1_acceptance。8096 环境容量预检、完整训练和正式鲁棒性验收在 P1 正常完成后执行。
+
+### 2026-12-11 — P2 联合地图扰动与早期能力复测
+
+在 p2_stages.json、p2_env.py、p2_map.py、p2_delay.py 和 env.py 中加入 A 档轻度联合采样、地图偏移和局部连续缺测；C 档楼梯按回合抽取首级前丢帧或顶部平台前缘缺测事件。按采集时钟传输地图，保留碰撞、评分和奖励使用的物理量。旧配置省略新增字段时沿用原采样。新增范围是仿真假设。
+
+cases.py、p2_eval.py、p2_train.py 在 A 档第 0/5/10/25 轮执行固定小样本配对评估，保存每例评分窗口和失败原因，首轮额外比较 P2 零扰动环境。原 100 轮晋级与独立终验继续使用。说明和回归见 doc/p2_robustness.md、tests/test_p2_env.py、tests/test_p2_train.py。
+
+验证：P2 相关测试在 CPU 通过 24 项，跳过 1 项显式 GPU 物理测试；另启 GPU 运行整个 test_p2_env.py，4 项通过。P2 与 V10 扩展回归 74 项通过、2 项跳过、1 项因既有测试硬编码其他机器的教师路径失败；在测试进程中映射到仓库内 SHA-256 匹配的教师权重后该项通过。未执行完整训练或实机标定。独立静态审查奖励时复查 A 档第 100 轮历史缓存，30 个名义平地行走用例全部是速度 RMSE 超限，俯仰 RMS 和 P99 均通过，本次不修改奖励公式。

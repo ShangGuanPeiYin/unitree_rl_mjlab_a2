@@ -22,10 +22,26 @@ class StageConfig:
     jitter_ms: tuple[int, int, int]
     nominal_fraction: float
 
+    joint_fraction: float = 0.  # Among active A episodes, remaining cases split evenly.
+    map_shift_cells: int = 0
+    map_patch_cells: int = 0
+    map_patch_frames: int = 0
+    stair_event_fraction: float = 0.  # Among active stair episodes.
+
     def __post_init__(self):
         # JSON round trips tuples as lists; use one representation in checkpoints.
         for field in ('friction_range', 'max_delay_ms', 'jitter_ms'):
             object.__setattr__(self, field, tuple(getattr(self, field)))
+        if not (0 <= self.joint_fraction <= 1 and 0 <= self.stair_event_fraction <= 1):
+            raise ValueError('invalid P2 episode mixture')
+        for value, limit in ((self.map_shift_cells, 29), (self.map_patch_cells, 30),
+                             (self.map_patch_frames, 19)):
+            if type(value) is not int or not 0 <= value <= limit:
+                raise ValueError('invalid P2 map corruption extent')
+        if bool(self.map_patch_frames) != bool(self.map_patch_cells):
+            raise ValueError('map patch requires both a size and a duration')
+        if self.stair_event_fraction and not self.map_patch_frames:
+            raise ValueError('stair events require a nonzero frame duration')
         lo, hi = self.friction_range
         if not (0 < lo <= hi and np.isfinite(hi)
                 and 0 <= self.mass_fraction < 1 and 0 <= self.gain_fraction < 1
@@ -67,8 +83,10 @@ def draw_episode(case_id, seed, stage, mode, cfg):
     rng = random.Random(cases.digest(['P2-domain-v1', stage, seed, case_id]))
     active = mode == 'perturbed' or (mode == 'train' and rng.random() >= cfg.nominal_fraction)
     if active and stage == 'A':
-        dynamics = rng.random() < .5
-        latency = not dynamics
+        draw = rng.random()
+        single = (1 - cfg.joint_fraction) / 2
+        dynamics = draw < single or draw >= 2 * single
+        latency = draw >= single
     else:
         dynamics = latency = active
     def scale(fraction):
@@ -105,6 +123,10 @@ class DomainRandomization:
         self.max_ms = torch.zeros_like(self.base_ms)
         self.jitter_ms = torch.zeros_like(self.base_ms)
         self.seeds = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        self.map_errors = None
+        if self.mode != 'nominal' and (self.cfg.map_shift_cells or self.cfg.map_patch_cells):
+            from .p2_map import MapErrors
+            self.map_errors = MapErrors(self.cfg, env.num_envs, env.device)
         if self.mode == 'nominal':
             return
         model = env.sim.mj_model
@@ -136,6 +158,8 @@ class DomainRandomization:
             self.episodes[i] = s
         def tensor(values):
             return torch.as_tensor(values, device=self.device)
+        if self.map_errors is not None:
+            self.map_errors.reset(ids, samples, [rows[i] for i in numbers])
         self.base_ms[ids] = tensor([s.base_delay_ms for s in samples])
         self.max_ms[ids] = tensor([self.cfg.max_delay_ms if s.latency else (0, 0, 0) for s in samples])
         self.jitter_ms[ids] = tensor([self.cfg.jitter_ms if s.latency else (0, 0, 0) for s in samples])
@@ -201,6 +225,9 @@ class P2Env(V10Env):
         return state
 
     def load_state_dict(self, state, allow_num_env_change=False):
-        if state.get('p2') != self.state_dict()['p2']:
+        stored = dict(state.get('p2', {}))
+        if 'config' in stored:
+            stored['config'] = asdict(StageConfig(**stored['config']))
+        if stored != self.state_dict()['p2']:
             raise ValueError('P2 resume domain, stage or seed differs')
         return super().load_state_dict(state, allow_num_env_change)

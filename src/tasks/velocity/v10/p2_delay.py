@@ -85,7 +85,17 @@ class P2Delay:
         age = ((self.now[ids] - self.maps.last_capture[ids]) / 500.).clamp(0, 1)
         self.heightmap[ids, 2] = torch.where(valid, age[:, None, None], 1.)
 
-    def reset(self, ids, raw_proprio, captured_map, base_ms, max_ms, jitter_ms, seeds):
+    def _capture(self, ids, captured_map, transform):
+        if transform is None:
+            self.maps.put(ids, self.now[ids], self._packet_delay(ids, 2), captured_map[ids, :2])
+            return
+        # Gather grids and warped packets in bounded chunks on the training GPU.
+        for batch in ids.split(256):
+            if batch.numel():
+                selected, packet = transform(batch, captured_map[batch, :2])
+                self.maps.put(selected, self.now[selected], self._packet_delay(selected, 2), packet)
+
+    def reset(self, ids, raw_proprio, captured_map, base_ms, max_ms, jitter_ms, seeds, transform=None):
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
         base, maximum, jitter = [torch.as_tensor(v, dtype=self.base.dtype, device=self.device)
                                  .expand(len(ids), 3) for v in (base_ms, max_ms, jitter_ms)]
@@ -102,7 +112,7 @@ class P2Delay:
         self.sensors.current[ids] = raw_proprio[ids]
         self.proprio[ids] = raw_proprio[ids]
         self.proprio[ids, 33:] = 0
-        self.maps.put(ids, self.now[ids], self._packet_delay(ids, 2), captured_map[ids, :2])
+        self._capture(ids, captured_map, transform)
         self._receive_maps(ids)
 
     def issue(self, actions):
@@ -113,7 +123,7 @@ class P2Delay:
         self.actions.receive(self.ids, self.now + substep * self.PHYSICS_MS)
         return self.actions.current
 
-    def advance(self, raw_proprio, captured_map, refreshed):
+    def advance(self, raw_proprio, captured_map, refreshed, transform=None):
         self.now += self.CONTROL_MS
         self.sensors.put(self.ids, self.now, self._packet_delay(self.ids, 1), raw_proprio)
         self.sensors.receive(self.ids, self.now)
@@ -121,5 +131,5 @@ class P2Delay:
         self.proprio[:, 6:9] = raw_proprio[:, 6:9]  # current controller command
         self.proprio[:, 33:] = self.issued           # previous issued policy action
         ids = self.ids[refreshed]
-        self.maps.put(ids, self.now[ids], self._packet_delay(ids, 2), captured_map[ids, :2])
+        self._capture(ids, captured_map, transform)
         self._receive_maps(self.ids)
