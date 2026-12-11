@@ -3,19 +3,37 @@ import math
 from . import cases
 ROLES=('F_WALK','F_STAND','F_STOP','P_WALK','P_STOP','S_ROUTE')
 WEIGHTS=(.20,.10,.15,.15,.10,.30)
+P1_STAIRS_FOCUS = 'stairs_focus_v1'
+P1_FOCUS_WEIGHTS = (.12, .03, .10, .06, .09, .60)
+SHORT_STAIRS = 'S_ROUTE_SHORT'
 PHASES=('WALK','STAND','CLIMB','POST_WALK','DECEL','HOLD','RESTART','SETUP')
 CRUISE=('WALK','CLIMB','POST_WALK','RESTART','SETUP')
 
-def allocate_roles(n):
-    raw=[n*w for w in WEIGHTS];base=[math.floor(x) for x in raw]
+def allocate_roles(n, p1_training_profile=None):
+    if p1_training_profile not in (None, P1_STAIRS_FOCUS):
+        raise ValueError(f'unknown P1 training profile: {p1_training_profile}')
+    weights = WEIGHTS if p1_training_profile is None else P1_FOCUS_WEIGHTS
+    raw=[n*w for w in weights];base=[math.floor(x) for x in raw]
     for i in sorted(range(6),key=lambda i:(-(raw[i]-base[i]),i))[:n-sum(base)]:base[i]+=1
     return dict(zip(ROLES,base))
 
 def combinations(role,course):
     return [dict(x) for x in cases.groups('D3' if course in ('P0','P1') else course) if x['task']==role]
 
+def short_stair_routes(routes):
+    """Use the ground approach and real climb for short post-handoff practice."""
+    short = []
+    for row in routes:
+        if row['task'] != 'S_ROUTE' or row['stop_mode'] != 'walk':
+            continue
+        group = dict(row, stairs={10: 1, 20: 2, 40: 3}[row['stairs']])
+        del group['group_id']
+        group['group_id'] = cases.digest(group)
+        short.append(group)
+    return short
+
 class TaskState:
-    def __init__(self,row,course,x,setup_enabled=False,setup_tail_only=False):
+    def __init__(self,row,course,x,setup_enabled=False,setup_tail_only=False,*,short_stair_practice=False):
         self.row=dict(row);self.task=row['task'];self.course=course
         self.speed=float(row.get('speed',0));self.mode=row.get('stop_mode',row.get('route','none'))
         self.N=int(row.get('stairs',row.get('N',0)))
@@ -27,11 +45,12 @@ class TaskState:
         self.top_count=0;self.top_latched=False;self.done=False
         self.setup_enabled=setup_enabled and course not in ('D1','D2') and self.mode!='top'
         self.setup_tail_only=setup_tail_only;self.ready_count=0;self.handoff_x=None
+        self.short_stair_practice = short_stair_practice
         self.max_steps=int(row.get('max_steps',self._max_steps()))
     def _max_steps(self):
         row=dict(self.row)
         row['stop_mode']='ramp_2s' if self.mode=='ramp' else self.mode;row['stairs']=self.N
-        return cases.max_steps(row)
+        return cases.max_steps(row, short_stair_practice=self.short_stair_practice)
     def _enter(self,phase,x):
         self.phase=phase;self.phase_steps=0;self.segment_x=x
         self.command=0. if phase in ('HOLD','STAND') else self.speed
@@ -60,17 +79,18 @@ class TaskState:
                 self.ready_count=self.ready_count+1 if setup_ready else 0
                 if self.ready_count>=5:
                     self.teacher='blind';self.handoff_x=x;handoff=True
-                    # Original route distance and stopping position remain relative to top.
-                    self._enter('POST_WALK',self.top_x)
+                    # Short practice measures both quality windows from this handoff.
+                    self._enter('POST_WALK', x if self.short_stair_practice else self.top_x)
                 elif self.phase_steps>=50:timeout=True
             elif self.setup_tail_only and p=='POST_WALK':finished=self.phase_steps>=100
             elif self.task in ('F_WALK','F_STAND'):
                 finished=self.step>=1000
             elif p=='WALK' and self.task=='F_STOP' and self.phase_steps>=400:self._stop(x)
             elif p in ('WALK','POST_WALK') and self.task in ('P_WALK','P_STOP','S_ROUTE'):
-                distance=10. if self.task=='P_WALK' or (self.task=='S_ROUTE' and self.mode=='walk') else 5.
+                walk_through = self.task=='P_WALK' or (self.task=='S_ROUTE' and self.mode=='walk')
+                distance=cases.platform_walk_distance(self.short_stair_practice) if walk_through else 5.
                 if x-self.segment_x>=distance:
-                    if distance==10.:finished=True
+                    if walk_through:finished=True
                     else:self._stop(x)
                 elif self.phase_steps>=math.ceil((distance/self.speed+10)/.02):timeout=True
             elif p=='DECEL':

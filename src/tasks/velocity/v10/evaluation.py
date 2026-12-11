@@ -38,7 +38,7 @@ def _validate_row(r):
         raise FloatingPointError('nonfinite evaluation physical measurement')
 
 
-def _endpoint_reasons(case,trace):
+def _endpoint_reasons(case,trace,short_stair_practice):
     if not trace: return ['missing_endpoint']
     segments=[]
     for r in trace:
@@ -67,17 +67,17 @@ def _endpoint_reasons(case,trace):
         if task=='F_WALK' and phase=='WALK' and count!=1000:reasons.append('walk_duration')
         if task=='F_STOP' and ((phase=='WALK' and count!=400) or (phase=='RESTART' and count!=250)):reasons.append('flat_segment_duration')
         distance=None
-        if task=='P_WALK' and phase=='WALK' or task=='S_ROUTE' and mode=='walk' and phase=='POST_WALK':distance=10.
+        if task=='P_WALK' and phase=='WALK' or task=='S_ROUTE' and mode=='walk' and phase=='POST_WALK':distance=cases.platform_walk_distance(short_stair_practice)
         elif stopping and task in ('P_STOP','S_ROUTE') and (phase in ('POST_WALK','RESTART') or task=='P_STOP' and phase=='WALK'):distance=5.
         if distance is not None and (previous_x is None or part[-1]['position'][0]-previous_x<distance-1e-6):reasons.append('missing_net_distance')
         if phase=='CLIMB' and not part[-1].get('top_event',False):reasons.append('missing_top_endpoint')
-        if phase!='SETUP':previous_x=part[-1]['position'][0]
+        if phase!='SETUP' or short_stair_practice:previous_x=part[-1]['position'][0]
     return reasons
 
 
-def grade_case(case,trace,*,completed):
+def grade_case(case,trace,*,completed,short_stair_practice=False):
     for row in trace: _validate_row(row)
-    reasons=_endpoint_reasons(case,trace) if completed else []; windows={}
+    reasons=_endpoint_reasons(case,trace,short_stair_practice) if completed else []; windows={}
     if not trace or not completed:
         reasons.append('incomplete_task')
     if any(r.get('failure',False) or r.get('timeout',False) for r in trace):
@@ -225,8 +225,9 @@ class EpisodeMetrics:
     """
     PHASES=('WALK','STAND','DECEL','HOLD','RESTART','CLIMB','POST_WALK','SETUP')
 
-    def __init__(self,case):
+    def __init__(self,case,*,short_stair_practice=False):
         self.case=dict(case)
+        self.short_stair_practice=short_stair_practice
         self.transition=bool(case.get('transition_protocol'))
         self.rows=np.empty((int(case['max_steps'])+2,22 if self.transition else 20),dtype=np.float64)
         self.count=0
@@ -256,4 +257,4 @@ class EpisodeMetrics:
                               top_event=bool(row[16]),failure=bool(row[17]),timeout=bool(row[18]),planar=bool(row[19])))
         if self.transition:
             for frame,row in zip(trace,self.rows[:self.count]):frame.update(handoff_event=bool(row[20]),setup_ready=bool(row[21]))
-        return grade_case(self.case,trace,completed=completed)
+        return grade_case(self.case,trace,completed=completed,short_stair_practice=self.short_stair_practice)

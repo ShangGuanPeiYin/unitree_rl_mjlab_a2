@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from . import cases as case_module
 from .geometry import Terrain, primitives, query_local, safe_top, route_height, corridor, terrain_from_case
-from .tasks import TaskState, allocate_roles, combinations, CRUISE
+from .tasks import TaskState, allocate_roles, short_stair_routes, SHORT_STAIRS, CRUISE
 from .contacts import ContactFilter
 
 FOOT_ORDER=('FL','FR','RL','RR')
@@ -38,7 +38,16 @@ def _generator(terrains,origins,seed):
 
 
 class V10Env:
-    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True,domain=None):
+    p1_training_profile = None
+
+    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True,domain=None,p1_training_profile=None):
+        if p1_training_profile is not None and (
+            course != 'P1' or cases is not None or case_pool is not None or domain is not None
+            or not setup_enabled or setup_tail_only
+        ):
+            raise ValueError('P1 training profile requires the P1 training sampler with full setup handoff')
+        self.p1_training_profile = p1_training_profile
+        counts = allocate_roles(num_envs, p1_training_profile)
         from mjlab.envs import ManagerBasedRlEnv
         from src.tasks.velocity.v07.env_cfg import env_cfg
         from src.tasks.velocity.v07.contacts import ActualContacts
@@ -50,11 +59,21 @@ class V10Env:
         self.terminal_records={}
         self.rng=random.Random(seed);self.fixed_cases=copy.deepcopy(cases)
         if cases is not None and len(cases)!=num_envs:raise ValueError('cases must cover every environment')
-        counts=allocate_roles(self.num_envs)
         if case_pool is not None:counts={r:(self.num_envs if r=='S_ROUTE' else 0) for r in counts}
         self.roles=([c['task'] for c in cases] if cases is not None else [role for role,n in counts.items() for _ in range(n)])
-        self.role_cursors={r:0 for r in counts};self.episode_ids=[-1]*num_envs
         source=case_pool if case_pool is not None else case_module.groups('D3' if course in ('P0','P1') else course)
+        self.sample_pools = {role: [row for row in source if row['task'] == role] for role in counts}
+        if case_pool is not None:
+            self.sample_pools['S_ROUTE'] = case_pool
+        self.slot_pools = self.roles.copy()
+        if p1_training_profile is not None:
+            short = short_stair_routes(source)
+            self.sample_pools[SHORT_STAIRS] = short
+            source = [*source, *short]
+            # Dedicated slots keep the step budget independent of which routes reset first.
+            n_short = (counts['S_ROUTE'] + 1) // 3
+            self.slot_pools[self.num_envs - n_short:] = [SHORT_STAIRS] * n_short
+        self.role_cursors={r:0 for r in self.sample_pools};self.episode_ids=[-1]*num_envs
         self.terrains=list(dict.fromkeys([terrain_from_case(c) for c in source]+[terrain_from_case(c) for c in (cases or [])]))
         self._origins=np.asarray([(0.,12.*i,0.) for i in range(len(self.terrains))])
         self.origins=torch.tensor(self._origins,dtype=torch.float32,device=self.device)
@@ -117,12 +136,12 @@ class V10Env:
 
     def _new_case(self,i):
         if self.fixed_cases is not None:return copy.deepcopy(self.fixed_cases[i])
-        role=self.roles[i];variants=self.case_pool if self.case_pool is not None else combinations(role,self.course)
-        row=variants[self.role_cursors[role]%len(variants)].copy();self.role_cursors[role]+=1
+        role=self.roles[i];pool=self.slot_pools[i];variants=self.sample_pools[pool]
+        row=variants[self.role_cursors[pool]%len(variants)].copy();self.role_cursors[pool]+=1
         row['spawn_x']=(-1.+self.rng.uniform(-.1,.1) if role=='S_ROUTE' else 1.+self.rng.uniform(-.05,.05))
         row['initial_joint_offsets']=[self.rng.uniform(-.01,.01) for _ in range(12)]
         if self.case_pool is not None:row.update(suite='TRAIN',seed=self.seed)
-        row['max_steps']=case_module.max_steps(row);row['episode_id']=self.episode_ids[i]+1
+        row['max_steps']=case_module.max_steps(row, short_stair_practice=pool == SHORT_STAIRS);row['episode_id']=self.episode_ids[i]+1
         row['case_sha256']=case_module.digest(row)
         return row
 
@@ -154,11 +173,12 @@ class V10Env:
             x=float(row['spawn_x']);z=0. if t.kind in ('flat','stairs') else t.H
             root[j,:3]=self.origins[tid]+torch.tensor([x,0.,z+.4],device=self.device)
             joint[j,self.joint_ids]+=torch.tensor(row['initial_joint_offsets'],device=self.device)
-            self.states[i]=TaskState(row,self.course,x,setup_enabled=self.setup_enabled,setup_tail_only=self.setup_tail_only)
+            short_practice = self.p1_training_profile is not None and self.slot_pools[i] == SHORT_STAIRS
+            self.states[i]=TaskState(row,self.course,x,setup_enabled=self.setup_enabled,setup_tail_only=self.setup_tail_only,short_stair_practice=short_practice)
             self.command[i]=0;self.command[i,0]=self.states[i].command
             # Compact numeric traces avoid millions of Python dicts while retaining exact windows.
             from .evaluation import EpisodeMetrics
-            self.metrics[i]=EpisodeMetrics(row) if self.capture_metrics else None
+            self.metrics[i]=EpisodeMetrics(row,short_stair_practice=short_practice) if self.capture_metrics else None
         if self.domain is not None:
             self.domain.reset(ids, self.current_cases)
         self.robot.write_root_state_to_sim(root,ids)
@@ -219,8 +239,13 @@ class V10Env:
         return dict(task=list(self.roles),teacher=[s.teacher for s in self.states],case=[c['case_sha256'] for c in self.current_cases],
                     episode=list(self.episode_ids),control_step=[s.step for s in self.states])
     def state_dict(self):
-        return dict(rng=self.rng.getstate(),role_cursors=dict(self.role_cursors),episode_ids=list(self.episode_ids),control_steps=self.control_steps)
+        state=dict(rng=self.rng.getstate(),role_cursors=dict(self.role_cursors),episode_ids=list(self.episode_ids),control_steps=self.control_steps)
+        if self.p1_training_profile is not None:
+            state['p1_training_profile'] = self.p1_training_profile
+        return state
     def load_state_dict(self,state,allow_num_env_change=False):
+        if state.get('p1_training_profile') != self.p1_training_profile:
+            raise ValueError('cannot restore environment state across P1 training profiles')
         changed=len(state['episode_ids'])!=self.num_envs
         if changed and not allow_num_env_change:raise ValueError('environment count migration must be explicit')
         self.rng.setstate(state['rng']);self.role_cursors=dict(state['role_cursors']);self.episode_ids=([-1]*self.num_envs if changed else list(state['episode_ids']));self.control_steps=state['control_steps']

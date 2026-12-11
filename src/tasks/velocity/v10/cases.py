@@ -39,7 +39,11 @@ def groups(course):
     return result
 
 
-def max_steps(row):
+def platform_walk_distance(short_stair_practice=False):
+    return 2.0 if short_stair_practice else 10.0
+
+
+def max_steps(row, *, short_stair_practice=False):
     task=row['task']; v=row['speed']; mode=row['stop_mode']
     decel=2. if mode=='ramp_2s' else 0.
     if task in ('F_WALK','F_STAND'):
@@ -52,13 +56,13 @@ def max_steps(row):
         seconds=2*(5./v+10.)+20.+decel
     else:
         seconds=(.2*row['stairs']+2.1)/v+15.
-        if mode=='walk': seconds += 10./v+10.
+        if mode=='walk': seconds += platform_walk_distance(short_stair_practice)/v+10.
         elif mode in ('instant','ramp_2s'): seconds += 2*(5./v+10.)+20.+decel
     return math.ceil(seconds/spec.DT)
 
 
 def suite(course,name,replicas):
-    if name not in ('A','B','DAGGER_FINAL','PPO_FINAL','TRAIN','P2_DEV','P2_ROBUST_FINAL','P2_DIAGNOSTIC'):
+    if name not in ('A','B','DAGGER_FINAL','PPO_FINAL','TRAIN','P2_DEV','P2_ROBUST_FINAL','P2_DIAGNOSTIC','P1_FOCUS_DIAGNOSTIC'):
         raise ValueError(name)
     if replicas <= 0:
         raise ValueError(replicas)

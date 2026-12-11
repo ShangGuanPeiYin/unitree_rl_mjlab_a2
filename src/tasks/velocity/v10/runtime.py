@@ -1,5 +1,7 @@
 """Real rollout collection and phase workers; no implicit gate advancement."""
 import copy
+from collections import Counter
+from itertools import groupby
 import hashlib
 import json
 import os
@@ -92,6 +94,46 @@ def collection_task_statistics(metadata,episodes,is_dagger,sample_counts,label_c
             teacher_label_expected_sources=dict(source_counts[role]),teacher_label_sources=source_counts[role])
     return result
 
+class FocusSamplingCounts:
+    """Count the action-time phase before automatic resets, split by fixed training pool."""
+
+    def __init__(self, env):
+        self.pools = env.slot_pools
+        self.phase_steps = {pool: Counter() for pool in dict.fromkeys(self.pools)}
+        self.starts = Counter()
+        self.failures = {pool: Counter() for pool in self.phase_steps}
+        self.events = torch.zeros((env.num_envs, 2), dtype=torch.long, device=env.device)
+        self.slices = []
+        start = 0
+        for pool, slots in groupby(self.pools):
+            end = start + sum(1 for _ in slots)
+            self.slices.append((pool, slice(start, end)))
+            start = end
+
+    def update(self, metadata, info):
+        phases = info['frame']['phase']
+        for pool, slots in self.slices:
+            self.phase_steps[pool].update(phases[slots])
+            self.starts[pool] += metadata['control_step'][slots].count(0)
+        self.events[:, 0] += info['frame']['top_event']
+        self.events[:, 1] += info['frame']['handoff_event']
+        for ep in info['episodes']:
+            if not ep['success']:
+                i = ep['env_id']
+                self.failures[self.pools[i]][phases[i]] += 1
+
+    def report(self):
+        events = self.events.cpu().numpy()
+        rows = {pool: dict(phase_steps=dict(counts), episode_starts=self.starts[pool],
+                           failures_by_phase=dict(self.failures[pool]), tops=0, handoffs=0)
+                for pool, counts in self.phase_steps.items()}
+        for pool, slots in self.slices:
+            tops, handoffs = events[slots].sum(axis=0)
+            rows[pool]['tops'] += int(tops)
+            rows[pool]['handoffs'] += int(handoffs)
+        return rows
+
+
 @torch.no_grad()
 def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budget_limit=None,steps=48):
     """Same o_t labels/means/value; env keeps physical episodes across calls."""
@@ -99,6 +141,7 @@ def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budge
     key='PPO' if phase.startswith('P') else phase
     attempt=uuid.uuid4().hex
     sample_counts={role:0 for role in spec.ROLES};label_counts={role:0 for role in spec.ROLES}
+    focus = FocusSamplingCounts(env) if getattr(env, 'p1_training_profile', None) else None
     sources=('blind','stairs','setup') if hasattr(teachers,'label_sources') else ('blind','stairs')
     source_counts={role:{s:0 for s in sources} for role in spec.ROLES}
     for control in range(steps):
@@ -120,6 +163,8 @@ def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budge
             if not ledger.reserve(reservation,key,env.num_envs,limit=budget_limit,kind=kind,details=dict(phase=phase,rollout_control_step=control)):
                 raise RuntimeError('attempted replay of reserved control step')
         _,reward,done,info=env.step(action)
+        if focus is not None:
+            focus.update(meta, info)
         if ledger is not None:ledger.mark_executed(reservation)
         for task,teacher in zip(meta['task'],meta['teacher']):
             sample_counts[task]+=1
@@ -130,6 +175,8 @@ def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budge
         rewards.append(reward.detach().cpu());dones.append(done.detach().cpu())
         executed.append(info['frame']['action'].detach().cpu());episodes.extend(info.get('episodes',[]))
     metrics=dict(rollout_id=attempt,per_task=collection_task_statistics(env.metadata(),episodes,is_dagger,sample_counts,label_counts,source_counts),samples=env.num_envs*steps,episodes=episodes,executed_actions=torch.cat(executed),done=torch.stack(dones))
+    if focus is not None:
+        metrics['focus_sampling'] = focus.report()
     if not is_dagger:
         # observe() is read-only; no reset precedes this true final-state bootstrap.
         last_value=model.evaluate(env.observe()).flatten().detach().cpu()
