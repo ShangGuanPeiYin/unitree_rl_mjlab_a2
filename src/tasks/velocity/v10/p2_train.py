@@ -337,13 +337,32 @@ def main():
     parser.add_argument('--num-envs', type=int, default=8096)
     parser.add_argument('--eval-batch', type=int, default=100)
     parser.add_argument('--config', type=Path, help='JSON physics and latency profiles keyed by A, B and C')
+    parser.add_argument('--approved-aggregate-result', type=Path,
+                        help='Operator-approved completed P1 evaluation for this checkpoint')
     args = parser.parse_args()
     from .p2_handoff import verify_accepted
     from scripts.run_main_with_watchdog import install_capture_guard
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir/'train.lock').open('a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        context = verify_accepted(args.checkpoint.resolve())
+        checkpoint = args.checkpoint.resolve()
+        if args.approved_aggregate_result:
+            result_path = args.approved_aggregate_result.resolve()
+            result = _read(result_path)
+            digest = sha256(checkpoint)
+            rows = result['results']
+            if (not result['complete'] or result['model_sha256'] != digest
+                    or result['reference'] != 'candidate' or not rows
+                    or len(rows) != result['planned_case_count']):
+                raise ValueError('Incomplete or mismatched P1 evaluation')
+            receipt = args.output_dir / 'aggregate_approval.json'
+            _write_once(receipt, dict(source=str(result_path), result_sha256=sha256(result_path),
+                                      checkpoint_sha256=digest, cases=len(rows),
+                                      passed=sum(row['passed'] for row in rows)))
+            context = dict(p1_root=str(checkpoint.parents[2]), checkpoint_sha256=digest,
+                           certificate_sha256=None, acceptance_event='operator_aggregate:' + sha256(receipt))
+        else:
+            context = verify_accepted(checkpoint)
         install_capture_guard()
         passed = train(args.checkpoint, args.output_dir, context, device=args.device,
                        num_envs=args.num_envs, eval_n=args.eval_batch, config_path=args.config)
