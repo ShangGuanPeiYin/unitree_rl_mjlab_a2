@@ -12,7 +12,7 @@ from unittest.mock import patch
 import torch
 
 from src.tasks.velocity.v10 import cases, p2_eval, spec
-from src.tasks.velocity.v10.checkpoint import atomic_json, sha256
+from src.tasks.velocity.v10.checkpoint import atomic_json, sha256, state_fingerprint
 from src.tasks.velocity.v10.evaluation import grade_absolute_group, grade_group
 from src.tasks.velocity.v10.identity import code_fingerprint
 from src.tasks.velocity.v10.model import V10ActorCritic
@@ -91,16 +91,62 @@ def evaluate(run, config, checkpoint, number):
         manifest = limited(frozen['cases'])
         if len(groups(manifest)) != 145 or len(manifest) != 145 * (100 if final else 20):
             raise ValueError('unexpected acceptance suite dimensions')
-        rows = {role: p2_eval._measure(model, manifest, None, 'nominal', 'cuda:0',
-                                        100 if final else 20, run/'sequence_cache', None)
-                for role, model in models.items()}
-        dagger = groups(rows['dagger'])
-        grades = compare(manifest, rows['candidate'], dagger, teacher_groups(profile, suite), final)
-        passed = all(g['passed'] for checks in grades.values() for g in checks)
+        size = 100 if final else 20
+        suite_hash = cases.digest(manifest)
         report = run/'gates'/str(number)/(suite+'.json')
+        if report.exists():
+            prior = read(report)
+            if prior['checkpoint_sha256'] != digest or prior['suite_sha256'] != suite_hash:
+                raise ValueError('gate report provenance differs')
+            if not prior['passed']:
+                return None
+            if len(prior['groups']) != 145:
+                raise ValueError('incomplete passing report')
+            continue
+        previous = run/'gates'/str(number-25)/(suite+'.json')
+        old_grades = read(previous)['groups'] if previous.exists() else {}
+        batches = [(i, manifest[i:i+size]) for i in range(0, len(manifest), size)]
+        # Try previously failed groups first. Offsets and physics batches stay fixed.
+        def priority(item):
+            checks = old_grades.get(item[1][0]['group_id'], [])
+            return 0 if any(not check['passed'] for check in checks) else 1
+        folders = {}
+        for role, model in models.items():
+            key = cases.digest(dict(domain=None, weights=state_fingerprint(model.state_dict()),
+                                    source=config['source'], manifest=suite_hash, stage=None,
+                                    mode='nominal', batch_size=size, seed=spec.SEED))
+            folders[role] = run/'sequence_cache'/key
+        teachers = teacher_groups(profile, suite)
+        grades, dagger, candidates = {}, {}, {}
+        passed = True
+        for offset, batch in sorted(batches, key=priority):
+            key = batch[0]['group_id']
+            if any(c['group_id'] != key for c in batch):
+                raise ValueError('mixed evaluation group')
+            measured = {}
+            for role, model in models.items():
+                path = folders[role]/f'{offset:06d}.json'
+                if path.exists():
+                    entry = read(path)
+                    rows = entry['rows']
+                    if cases.digest(rows) != entry['digest']:
+                        raise ValueError('damaged evaluation cache')
+                else:
+                    rows = p2_eval._evaluate_batch(model, batch, None, 'nominal', 'cuda:0', None)
+                    atomic_json(path, dict(rows=rows, digest=cases.digest(rows)))
+                if [r['case_sha256'] for r in rows] != [c['case_sha256'] for c in batch]:
+                    raise ValueError('evaluation batch mismatch')
+                measured[role] = rows
+            dagger[key] = measured['dagger']
+            candidates[offset] = measured['candidate']
+            grades.update(compare(batch, measured['candidate'], dagger, teachers, final))
+            if any(not check['passed'] for check in grades[key]):
+                passed = False
+                break
         atomic_json(report, dict(checkpoint_sha256=digest, passed=passed, groups=grades,
-                                 suite_sha256=cases.digest(manifest), dagger=dagger if final else {},
-                                 candidate=rows['candidate']))
+                                 planned_groups=145, evaluated_groups=len(grades),
+                                 suite_sha256=suite_hash, dagger=dagger if final else {},
+                                 candidate=[r for i in sorted(candidates) for r in candidates[i]]))
         if not passed:
             return None
     return report
