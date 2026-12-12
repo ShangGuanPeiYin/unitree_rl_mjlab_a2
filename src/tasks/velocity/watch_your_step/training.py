@@ -6,13 +6,16 @@ import random
 import numpy as np
 import torch
 from .common.checkpoint import atomic_json, sha256
-from .conversion import initialize, load_teacher
+from .conversion import initialize, load_teacher, SOURCE_SHA256
 from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS
 from .environment import Environment
 from .fpm_training import Trajectories, fit
 from .learning import Learner
 from .perception import Predictor
 from .evaluation import evaluate
+from .handoff import import_round100, ROUND100_SHA
+from .rewards import CONFIG, REWARD_VERSION
+from .common.evaluation import EvaluationCosts
 from .runtime import ROOT, Ledger, save_checkpoint, load_checkpoint, restore_random
 
 
@@ -54,9 +57,21 @@ def train(args, monitor=None):
     device=args.device
     adaptation_budget=200*args.num_envs*48
     ppo_budget=4000*args.num_envs*48
-    adapt_ledger=Ledger(out/'learning_costs.jsonl','adaptation',adaptation_budget)
-    ppo_ledger=Ledger(out/'learning_costs.jsonl','ppo',ppo_budget)
-    fpm_ledger=Ledger(out/'fpm_costs.jsonl','fpm',50_000_000)
+    ppo_from = getattr(args,'ppo_from',None)
+    latest = out/'latest.json'
+    prior = json.loads(latest.read_text())['state'] if latest.exists() else {}
+    if ppo_from and (Path(ppo_from).resolve().parent == out.resolve() or
+                     prior and prior.get('handoff_sha256') != ROUND100_SHA):
+        raise ValueError('PPO handoff needs a distinct experiment directory')
+    # The child spends from the same physical ledgers, including on resume.
+    ledger_dir = Path(prior.get('ledger_dir', Path(ppo_from).resolve().parent if ppo_from else out))
+    if ppo_from or prior.get('handoff_sha256'):
+        for name in ('learning_costs','fpm_costs','evaluation_costs'):
+            if not (ledger_dir/(name+'.jsonl')).is_file():
+                raise ValueError('missing parent budget ledger: '+name)
+    adapt_ledger=Ledger(ledger_dir/'learning_costs.jsonl','adaptation',adaptation_budget)
+    ppo_ledger=Ledger(ledger_dir/'learning_costs.jsonl','ppo',ppo_budget)
+    fpm_ledger=Ledger(ledger_dir/'fpm_costs.jsonl','fpm',50_000_000)
     latest=out/'latest.json'
     sampler=None
     saved_rng=None
@@ -65,6 +80,10 @@ def train(args, monitor=None):
         if sha256(path)!=receipt['sha256']:raise ValueError('checkpoint hash mismatch')
         policy,predictor,saved=load_checkpoint(path,device)
         state=saved['state']
+        if state != prior:
+            raise ValueError('latest receipt and checkpoint state differ')
+        if state.get('handoff_sha256') and state['reward_version'] != REWARD_VERSION:
+            raise ValueError('reward version mismatch')
         if state['num_envs']!=args.num_envs:raise ValueError('environment count differs')
         learner=Learner(policy)
         learner.optimizer.load_state_dict(saved['optimizer'])
@@ -72,6 +91,18 @@ def train(args, monitor=None):
         saved_rng=saved['rng']
         sampler=saved['sampler']
         teacher=load_teacher(source,device) if state['phase']=='adaptation' else None
+    elif ppo_from:
+        policy,predictor=import_round100(ppo_from,device)
+        teacher=None
+        learner=Learner(policy)
+        state=dict(phase='ppo',round=0,assessed=0,curriculum=Curriculum().state_dict(),
+                   num_envs=args.num_envs,seed=42,fpm_refit_at=0,source_sha256=SOURCE_SHA256,
+                   handoff_sha256=ROUND100_SHA,ledger_dir=str(ledger_dir.resolve()),
+                   reward_version=REWARD_VERSION)
+        atomic_json(out/'handoff.json',dict(checkpoint=str(Path(ppo_from).resolve()),state=state,
+            reward=CONFIG,learning=ppo_ledger.report(),fpm=fpm_ledger.report(),
+            evaluation=EvaluationCosts(ledger_dir/'evaluation_costs.jsonl',limit=50_000_000).report()))
+        path=save_checkpoint(out,policy,predictor,learner,state)
     else:
         policy,teacher,report=initialize(source,device)
         atomic_json(out/'conversion.json',report)
@@ -85,6 +116,9 @@ def train(args, monitor=None):
     try:
         if state['phase'] in ('complete','adaptation_failed','budget_exhausted','final_failed'):
             emit(event='finished',state=state);return
+        if state.get('handoff_sha256') and state['round']==0:
+            evaluate(path,out/'retention_000000',policy,predictor,adaptation_cases,device=device,
+                     adaptation=True,ledger_path=ledger_dir/'evaluation_costs.jsonl')
         env=Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
                         adaptation_cases=adaptation_cases if teacher is not None else None,training=True)
         if sampler is not None:env.load_state_dict(sampler)
@@ -105,16 +139,24 @@ def train(args, monitor=None):
             if state['phase']=='final_pending':
                 env.close();env=None
                 final=evaluate(path,out/'final',policy,predictor,manifest(curriculum.level,True),
-                    device=device,ledger_path=out/'evaluation_costs.jsonl',final=True,level=curriculum.level)
+                    device=device,ledger_path=ledger_dir/'evaluation_costs.jsonl',final=True,level=curriculum.level)
                 state['phase']='complete' if final['passed'] else 'final_failed'
                 save_checkpoint(out,policy,predictor,learner,state)
                 emit(event='final',passed=final['passed']);break
             if number and number%25==0 and state['assessed']<number:
                 env.close();env=None
+                if state.get('handoff_sha256') and number==25:
+                    evaluate(path,out/'retention_000025',policy,predictor,adaptation_cases,device=device,
+                             adaptation=True,ledger_path=ledger_dir/'evaluation_costs.jsonl')
                 expected=adaptation_cases if adapting else manifest(curriculum.level)
                 report=evaluate(path,out/'evaluations'/f"{state['phase']}_{number:06d}",
-                    policy,predictor,expected,device=device,ledger_path=out/'evaluation_costs.jsonl',
+                    policy,predictor,expected,device=device,ledger_path=ledger_dir/'evaluation_costs.jsonl',
                     adaptation=adapting,level=curriculum.level)
+                if state.get('handoff_sha256') and number==25:
+                    for task in ('STOP','STAND'):
+                        rows=[row for row in report['summaries'].values() if row['task']==task]
+                        emit(event='course_0_quality',task=task,successes=sum(r['successes'] for r in rows),
+                             cases=sum(r['denominator'] for r in rows))
                 state['assessed']=number
                 if adapting:
                     state['adaptation_streak']=state['adaptation_streak']+1 if report['passed'] else 0
@@ -146,10 +188,25 @@ def train(args, monitor=None):
             number+=1
             batch=learner.collect(env,adapt_ledger if adapting else ppo_ledger,
                 teacher=teacher,adaptation_round=number if adapting else 0)
+            verify_first = bool(state.get('handoff_sha256') and number == 1)
+            if verify_first:
+                original_actor = [v.detach().cpu().clone() for v in policy.actor.parameters()]
+                if batch['samples'] != state['num_envs']*48:
+                    raise RuntimeError('first PPO rollout is incomplete')
             metrics=learner.update(batch,predictor,number if adapting else 0)
+            metrics.update(batch.get('rollout_metrics',{}))
             del batch
             state['round']=number
             path=save_checkpoint(out,policy,predictor,learner,state,env)
+            if verify_first:
+                restored, restored_fpm, snapshot = load_checkpoint(path,'cpu')
+                changed = any(not torch.equal(a,b) for a,b in zip(original_actor,restored.actor.parameters()))
+                if not changed or int(restored_fpm.version)!=4 or snapshot['updates']!=learner.updates:
+                    raise RuntimeError('first PPO update verification failed')
+                atomic_json(out/'first_update.json',dict(checkpoint=path.name,sha256=sha256(path),
+                    actor_changed=changed, updates=learner.updates, samples=state['num_envs']*48,
+                    reward_version=REWARD_VERSION, budget=ppo_ledger.report()))
+                del restored, restored_fpm, snapshot, original_actor
             emit(event='round_complete',phase=state['phase'],round=number,level=curriculum.level,
                  fpm_version=int(predictor.version),metrics=metrics)
     except RuntimeError as error:

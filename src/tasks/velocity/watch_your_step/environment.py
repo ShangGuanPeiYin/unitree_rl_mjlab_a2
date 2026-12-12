@@ -19,6 +19,8 @@ class Environment(PhysicalEnvironment):
         self.sample_cursor = [0] * num_envs
         self.xy_drift = torch.zeros(num_envs,2,device=device)
         self.z_drift = torch.zeros(num_envs,1,device=device)
+        self.hold_anchor = torch.zeros(num_envs,2,device=device)
+        self.was_holding = torch.zeros(num_envs,dtype=torch.bool,device=device)
         self.latest_scan = None
         self.current_groups = lesson_groups(level)
         self.review_groups = cumulative_groups(level-1) if level else []
@@ -56,6 +58,7 @@ class Environment(PhysicalEnvironment):
 
     def _reset_ids(self, ids):
         super()._reset_ids(ids)
+        self.was_holding[ids] = False
         if self.training:
             self.xy_drift[ids] = torch.empty(len(ids),2,device=self.device).uniform_(-.05,.05)
             self.z_drift[ids] = torch.empty(len(ids),1,device=self.device).uniform_(-.05,.05)
@@ -98,6 +101,12 @@ class Environment(PhysicalEnvironment):
         self._build_observation(False)
 
     def compute_reward(self, frame):
+        holding = frame['hold_phase']
+        entering = holding & ~self.was_holding
+        xy = frame['position'][:, :2]
+        self.hold_anchor[entering] = frame['pre_action_xy'][entering]
+        self.was_holding.copy_(holding)
+        frame['hold_drift_m'] = (xy-self.hold_anchor).norm(dim=-1) * holding
         return compute_reward(frame)
 
     def state_dict(self):

@@ -165,10 +165,30 @@ def test_success_reward_cannot_mask_physical_failure():
       foot_tangent_speed=torch.zeros(n,4),q=torch.zeros(n,12),q0=torch.zeros(n,12),torque=torch.zeros(n,12),
       qdot=torch.zeros(n,12),previous_qdot=torch.zeros(n,12),action=torch.zeros(n,12),previous_action=torch.zeros(n,12),
       undesired_contact=torch.zeros(n,dtype=torch.bool),success=torch.zeros(n,dtype=torch.bool))
+    frame.update(v_body=frame['body_velocity'], yaw_rate=torch.zeros(n),stable=torch.ones(n,dtype=torch.bool),
+                 hold_phase=torch.zeros(n,dtype=torch.bool), hold_drift_m=torch.zeros(n))
     reward,terms=compute_reward(frame)
     assert (reward<-19).all() and not terms['raw']['progress'].any()
     frame['physical_failure'].fill_(False);r,_=compute_reward(frame)
     assert r[0]==r[1]
+    baseline=compute_reward(frame)[1]['raw']
+    frame['v_body']=frame['v_body']*(2/3)
+    frame['delta_world']*=2/3
+    slow=compute_reward(frame)[1]['raw']
+    torch.testing.assert_close(slow['tracking_x'],torch.full((n,),0.1690133),atol=1e-5,rtol=0)
+    assert (slow['shortfall']>0).all()
+    frame['delta_world']*=-1
+    assert (compute_reward(frame)[1]['raw']['progress']<0).all()
+    frame['delta_world']*=-3
+    torch.testing.assert_close(compute_reward(frame)[1]['raw']['progress'],baseline['progress'])
+    frame['command'].fill_(0.)
+    frame['hold_phase'].fill_(True)
+    frame['stable'][1]=False
+    frame['hold_drift_m'][0]=.15
+    reward,terms=compute_reward(frame)
+    assert torch.isfinite(reward).all() and not terms['raw']['shortfall'].any()
+    assert terms['raw']['stand'].tolist()==[1,0] and terms['raw']['drift'].tolist()==[1,0]
+
 
 @pytest.mark.parametrize('speed',[.3,-.3])
 def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed):
@@ -196,3 +216,34 @@ def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed)
     final=grader.finish(completed=result['success'])
     assert final['passed'],final['reasons']
     assert final['segments'][-1]['count']>=500
+
+def test_hold_anchor_tracks_each_entry_and_relies_on_physical_stability(monkeypatch):
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step import environment
+
+    env = SimpleNamespace(hold_anchor=torch.zeros(2,2),was_holding=torch.zeros(2,dtype=torch.bool))
+    monkeypatch.setattr(environment,'compute_reward',lambda frame: frame['hold_drift_m'])
+    def step(phase, before, after):
+        frame = dict(hold_phase=torch.tensor(phase), pre_action_xy=torch.tensor(before),
+                     position=torch.tensor(after))
+        return environment.Environment.compute_reward(env,frame)
+    a = [[1.,2.],[3.,4.]]
+    b = [[1.03,2.],[3.,4.]]
+    torch.testing.assert_close(step([True,False],a,b),torch.tensor([.03,0.]))
+    c = [[1.13,2.],[4.,4.]]
+    torch.testing.assert_close(step([True,False],b,c),torch.tensor([.13,0.]))
+    step([False,False],c,a)
+    torch.testing.assert_close(step([True,True],a,a),torch.zeros(2))
+
+
+def test_reward_v2_stable_uses_terrain_specific_pose_and_clearance():
+    from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
+    case=cases.case_from_group(cases._group('STAND',cases.terrain(),(0,0,0)))
+    for roll_deg,clearance in [(14.,.4),(0.,.25)]:
+        grader=EpisodeMetrics(case)
+        grader.update(dict(phase='STAND',command=[0.,0,0],request=[0.,0,0],
+            position=[0.,0,clearance],v_world=[0.,0,0],angular_velocity=[0.,0,0],
+            yaw_rate=0.,action_yaw=0.,yaw=0.,roll_deg=roll_deg,pitch_deg=0.,
+            relative_attitude_deg=[roll_deg,0.],safe_support=[True]*4,
+            foot_tangent_speed=[0.]*4,clearance=clearance,failure=False,timeout=False))
+        assert grader.segment['stable_streak']==0

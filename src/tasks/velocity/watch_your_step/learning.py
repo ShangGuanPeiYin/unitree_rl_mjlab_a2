@@ -38,6 +38,7 @@ class Learner:
         keys=ACTOR_KEYS if adapting else CRITIC_KEYS
         store={}
         actions=[]; logs=[]; values=[]; rewards=[]; dones=[]
+        totals = {}
         targets=[]; features=[]
         for step in range(horizon):
             obs=env.observe()
@@ -61,8 +62,23 @@ class Learner:
             action=torch.cat(a)
             if not torch.isfinite(action).all():raise FloatingPointError('nonfinite action')
             uid=ledger.reserve(n,dict(kind='adaptation' if adapting else 'ppo',step=step))
-            _, reward, done, _=env.step(action)
+            _, reward, done, info=env.step(action)
             ledger.commit(uid)
+            if not adapting:
+                frame = info['frame']
+                cmd = frame['command'][:, 0]
+                weighted = info['reward_terms']['weighted']
+                stats = {'reward_'+name:value.sum() for name,value in weighted.items()}
+                for name,mask in [('forward', cmd >= .05), ('backward', cmd <= -.05)]:
+                    stats[name+'_distance_m'] = (frame['v_body'][:,0]*cmd.sign()*mask).sum()*.02
+                    stats[name+'_requested_m'] = (cmd.abs()*mask).sum()*.02
+                hold = torch.tensor([phase in ('STAND','HOLD') for phase in frame['phase']],device=cmd.device)
+                stats.update(hold_steps=hold.sum(), hold_drift_m=info['hold_drift_m'].sum(),
+                             stable_steps=(frame['stable'] & hold).sum(),
+                             supported_steps=(frame['safe_support'].all(-1) & hold).sum())
+                for name,value in stats.items():
+                    totals[name] = totals.get(name,0) + value
+            del info
             rewards.append(reward.cpu());dones.append(done.cpu())
             if adapting:
                 targets.append(torch.cat(target));features.append(torch.cat(feat))
@@ -79,6 +95,15 @@ class Learner:
             adv,returns=advantages(torch.stack(rewards),value,torch.stack(dones),last)
             batch.update(actions=torch.cat(actions),log_prob=torch.cat(logs),values=value.flatten(),
                          advantages=adv.flatten(),returns=returns.flatten())
+        if totals:
+            stats = {k:float(v) for k,v in totals.items()}
+            metrics = {k:v/(horizon*n) for k,v in stats.items() if k.startswith('reward_')}
+            for direction in ('forward','backward'):
+                target = stats[direction+'_requested_m']
+                metrics[direction+'_progress_ratio'] = stats[direction+'_distance_m']/target if target else None
+            for key in ('hold_drift_m','stable_steps','supported_steps'):
+                metrics['hold_mean_'+key] = stats[key]/stats['hold_steps'] if stats['hold_steps'] else None
+            batch['rollout_metrics'] = metrics
         return batch
 
     def update(self,batch,predictor,adaptation_round=0):

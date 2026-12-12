@@ -4,44 +4,46 @@ import torch
 DT = .02
 
 
+REWARD_VERSION = 'wys-task-v2'
+WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
+               vertical_velocity=-.5, roll_pitch_velocity=-.05, torque=-1e-5,
+               joint_acceleration=-2.5e-8, action_rate=-.01, undesired_contact=-1.,
+               joint_deviation=-1., stand=2.5, drift=-1., progress=1., shortfall=-1., slip=-.1)
+CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, dt=DT, sigma_min=.05,
+              sigma_fraction=.25, moving_threshold=.05, min_progress=.8,
+              lateral_sigma=.10, yaw_sigma=.15, drift_scale=.10, failure=-20., completion=5.)
+
+
 def compute_reward(frame):
     command = frame['command']
-    velocity = frame['body_velocity']
-    omega = frame['body_angular_velocity']
+    speed = command[:, 0]
+    velocity = frame['v_body']  # World velocity rotated by the action-time yaw.
+    sigma = (CONFIG['sigma_fraction'] * speed.abs()).clamp_min(CONFIG['sigma_min'])
+    moving = speed.abs() >= CONFIG['moving_threshold']
+    displacement = (frame['delta_world'][:, :2] * frame['direction_xy']).sum(-1)
+    ratio = displacement / (DT * speed.abs().clamp_min(CONFIG['moving_threshold']))
     support = frame['reward_contact'].any(-1)
-    zero = (command.abs().amax(-1) < .01)
-    moving = ~zero
-    physical_failure = frame['physical_failure']
-    displacement = (frame['delta_world'][:,:2] * frame['direction_xy']).sum(-1)
-    target_distance = command[:,:2].norm(dim=-1) * DT
-    progress = displacement.clamp_min(-.1).minimum(target_distance) / DT
-    speed_ok = velocity.norm(dim=-1) <= .05
-    rotation_ok = omega.norm(dim=-1) <= .25
-    all_support = frame['safe_support'].all(-1)
-    slip = (frame['foot_tangent_speed'].square() * frame['reward_contact']).sum(-1)
-    quiet_feet = frame['foot_tangent_speed'].mean(-1) <= .05
-    stand = torch.exp(-(frame['q']-frame['q0']).abs().sum(-1)/2.)
-    stand = stand * zero * speed_ok * rotation_ok * all_support * quiet_feet
+    holding = frame['hold_phase'] & (command == 0).all(-1)
+    failure = frame['physical_failure']
+    omega = frame['body_angular_velocity']
     raw = dict(
-        tracking_xy=torch.exp(-(velocity[:,:2]-command[:,:2]).square().sum(-1)/.25),
-        tracking_yaw=torch.exp(-(omega[:,2]-command[:,2]).square()/.25),
-        vertical_velocity=velocity[:,2].square(),
+        tracking_x=torch.exp(-((velocity[:, 0]-speed)/sigma).square()),
+        tracking_y=torch.exp(-((velocity[:, 1]-command[:, 1])/CONFIG['lateral_sigma']).square()),
+        tracking_yaw=torch.exp(-((frame['yaw_rate']-command[:, 2])/CONFIG['yaw_sigma']).square()),
+        progress=ratio.clamp(-1, 1) * moving * support * ~failure,
+        shortfall=(CONFIG['min_progress']-ratio).clamp(0, 1) * moving,
+        stand=(holding & frame['stable']).float(),
+        drift=(frame['hold_drift_m']/CONFIG['drift_scale']).clamp(0, 1) * holding,
+        slip=(frame['foot_tangent_speed'].square()*frame['reward_contact']).sum(-1),
+        vertical_velocity=frame['body_velocity'][:,2].square(),
         roll_pitch_velocity=omega[:,:2].square().sum(-1),
         torque=frame['torque'].square().sum(-1),
         joint_acceleration=((frame['qdot']-frame['previous_qdot'])/DT).square().sum(-1),
         action_rate=(frame['action']-frame['previous_action']).clamp(-5,5).square().sum(-1),
         undesired_contact=frame['undesired_contact'].float(),
         joint_deviation=(frame['q'][:,::3]-frame['q0'][:,::3]).abs().sum(-1),
-        stand=stand,
-        progress=progress * moving * support * ~physical_failure,
-        slip=slip,
     )
-    weights = dict(tracking_xy=1., tracking_yaw=1., vertical_velocity=-.5,
-                   roll_pitch_velocity=-.05, torque=-1e-5, joint_acceleration=-2.5e-8,
-                   action_rate=-.01, undesired_contact=-1., joint_deviation=-1.,
-                   stand=2.5, progress=1., slip=-.1)
-    weighted = {k:v*weights[k]*DT for k,v in raw.items()}
-    weighted['failure'] = -20. * physical_failure.float()
-    weighted['completion'] = 5. * frame['success'].float()
-    reward = torch.stack(list(weighted.values())).sum(0)
-    return reward, dict(raw=raw, weighted=weighted)
+    weighted = {k:v*WEIGHTS[k]*DT for k,v in raw.items()}
+    weighted['failure'] = CONFIG['failure'] * failure.float()
+    weighted['completion'] = CONFIG['completion'] * (frame['success'] & ~failure).float()
+    return torch.stack(list(weighted.values())).sum(0), dict(raw=raw, weighted=weighted)

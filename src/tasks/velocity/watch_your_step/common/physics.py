@@ -616,10 +616,10 @@ class PhysicalEnvironment:
             plane_gravity=plane_gravity, normal_velocity=(d.root_link_lin_vel_w*normal).sum(-1),
             hold_phase=hold_phase, climb_phase=climb, landing_height=landing_height, landing_valid=landing_valid,
             contact_density=density)
-        reward_frame.update(physical_failure=physical_failure & ~padding,
+        reward_frame.update(pre_action_xy=before_position[:, :2], physical_failure=physical_failure & ~padding,
             torque=self.sim.data.qfrc_actuator[:, self.robot.indexing.joint_v_adr][:, self.joint_ids],
             undesired_contact=body_hit | long_hit,
-            direction_xy=torch.stack((yaw.cos(), yaw.sin()), -1) *
+            direction_xy=torch.stack((action_yaw.cos(), action_yaw.sin()), -1) *
                          torch.sign(command[:, :1]))
         reward, terms = self.compute_reward(reward_frame)
         reward = torch.where(padding, 0., reward)
@@ -631,7 +631,7 @@ class PhysicalEnvironment:
         terminal = self.observe()
         info = dict(frame=frame, episodes=episodes, terminal_observation=terminal, metadata=metadata,
                     success=success, failure=failure, timeout=tensor(timeouts), physical_samples=self.num_envs,
-                    reward_terms=terms)
+                    reward_terms=terms, hold_drift_m=reward_frame['hold_drift_m'])
         info['touchdown_events'] = {key: torch.cat([event[key] for event in touchdown_events])
                                     for key in touchdown_events[0]}
         info['fpm_done'] = done.clone()

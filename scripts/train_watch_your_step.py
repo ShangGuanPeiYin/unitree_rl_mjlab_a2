@@ -14,6 +14,7 @@ def main():
     parser.add_argument('--mode',choices=('check','train','evaluate','play','export'),default='train')
     parser.add_argument('--output',type=Path,default=ROOT/'logs/watch_your_step/run')
     parser.add_argument('--checkpoint',type=Path)
+    parser.add_argument('--ppo-from',type=Path,help='Start PPO from the evaluated round 100 WYS student')
     parser.add_argument('--device',default='cuda:1')
     parser.add_argument('--num-envs',type=int,default=8096)
     parser.add_argument('--stop-after',type=int)
@@ -22,6 +23,9 @@ def main():
     parser.add_argument('--final',action='store_true')
     parser.add_argument('--runtime-ready',action='store_true',help=argparse.SUPPRESS)
     args=parser.parse_args()
+    if args.ppo_from and args.mode!='train':parser.error('--ppo-from requires train mode')
+    if args.ppo_from and args.output==ROOT/'logs/watch_your_step/run':
+        args.output=ROOT/'logs/watch_your_step/ppo_reward_v2_from100'
     if args.num_envs<1:parser.error('--num-envs must be positive')
     if args.mode=='check':
         from src.tasks.velocity.watch_your_step.conversion import initialize
