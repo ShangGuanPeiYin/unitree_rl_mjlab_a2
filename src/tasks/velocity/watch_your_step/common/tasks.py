@@ -62,7 +62,10 @@ class TaskState:
         self.down_start_x = None
         self.down_start_step = None
         self.max_steps = int(case['max_steps'])
-        self.episode_steps = 1000
+        self.short_stop = self.task == 'STOP' and case.get('suite') == 'train'
+        self.episode_steps = 300 if self.short_stop else 1000
+        self.restart_y = 0.
+        self.restart_distance = 0.
         self.segment_index = 0
         self.in_ramp = False
         self.motion_segments = None
@@ -174,7 +177,7 @@ class TaskState:
         elif self.phase == 'WALK':
             if self.landing and x >= self.landing_start+self.landing-.4:
                 self._enter('CLIMB', x)
-            elif self.task == 'STOP' and self.phase_steps >= 500:
+            elif self.task == 'STOP' and self.phase_steps >= (150 if self.short_stop else 500):
                 self._stop(x, 'RESTART')
             elif self.task in ('FLAT', 'ROUGH') and self.phase_steps >= self.episode_steps:
                 finished = True
@@ -204,11 +207,17 @@ class TaskState:
                 elif self.hold_destination == 'DOWN':
                     self._start_down(x)
                 else:
+                    self.restart_y = float(row['position'][1])
                     self._enter('RESTART', x, self.initial_command)
-        elif self.phase == 'RESTART' and (
-                (x-self.segment_x) * (1 if self.initial_command[0] > 0 else -1) >= self.case['restart_m']
-                if self.case.get('restart_m') else self.phase_steps >= 250):
-            finished = True
+        elif self.phase == 'RESTART':
+            y = float(row['position'][1])
+            angle = float(row.get('action_yaw', 0.)) if self.task == 'STOP' and self.case['terrain']['kind'] != 'platform' else 0.
+            self.restart_distance += ((x-self.segment_x)*math.cos(angle) +
+                                      (y-self.restart_y)*math.sin(angle))
+            self.segment_x, self.restart_y = x, y
+            sign = 1 if self.initial_command[0] > 0 else -1
+            finished = (sign*self.restart_distance >= self.case['restart_m']
+                        if self.case.get('restart_m') else self.phase_steps >= 250)
         if not finished and self.step >= self.max_steps:
             timeout = True
         # Per-moving-segment time budgets stop an indefinitely stalled chain.

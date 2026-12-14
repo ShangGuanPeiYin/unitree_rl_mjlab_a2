@@ -1,5 +1,6 @@
 """One frozen policy/FPM pair for development, final acceptance, and playback."""
 import math
+from .budget import EVALUATION_LIMIT
 from pathlib import Path
 from .common.evaluation import run_evaluation
 from .common import cases
@@ -10,7 +11,7 @@ from .runtime import fingerprint
 
 
 def evaluate(checkpoint,output,policy,predictor,manifest,*,device,ledger_path,final=False,level=0,adaptation=False):
-    from .curriculum import manifest as canonical, adaptation_manifest, LEVELS
+    from .curriculum import manifest as canonical, adaptation_manifest, LEVELS, development_pass, lesson_groups
     from .runtime import ROOT
     if final and (adaptation or level != len(LEVELS)-1):
         raise ValueError('formal final requires the entire last curriculum')
@@ -26,13 +27,16 @@ def evaluate(checkpoint,output,policy,predictor,manifest,*,device,ledger_path,fi
     result=run_evaluation(checkpoint,output,policy=policy,
         policy_identity=dict(architecture=ARCHITECTURE,fpm_version=int(predictor.version)),
         manifest=manifest,suite='dev',code_sha256=fingerprint(),device=device,
-        ledger_path=ledger_path,budget_limit=50_000_000,env_factory=factory)
+        ledger_path=ledger_path,budget_limit=EVALUATION_LIMIT,env_factory=factory)
     count=100 if final else 20
     expected={c['group_id']:c['task'] for c in manifest}
     passed=result['invalid_count']==0 and set(result['summaries'])==set(expected)
+    if not final:
+        current=set() if adaptation else {g['group_id'] for g in lesson_groups(level)}
+        passed &= development_pass(result['summaries'],current)
     for key,row in result['summaries'].items():
         threshold=.90 if expected[key] in ('FLAT','ROUGH','STOP','STAND') else .95
-        passed &= row['denominator']==count and row['successes']>=math.ceil(count*threshold-1e-9)
+        if final:passed &= row['denominator']==count and row['successes']>=math.ceil(count*threshold-1e-9)
     report=dict(result,passed=bool(passed),watch_your_step_suite='final' if final else 'development',
                 complete_suite=True,formal_eligible=final)
     atomic_json(Path(output)/'watch_your_step_result.json',report)

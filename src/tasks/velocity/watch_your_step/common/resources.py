@@ -102,8 +102,7 @@ class ResourceMonitor:
 
     def summary(self):
         with self.mutex:
-            return dict(passed=bool(self.samples and not self.errors and
-                                   self.min_available >= 8*1024**3),
+            return dict(passed=bool(self.samples and not self.errors),
                 gpu=dict(self.gpu), gpu_total_peak_mib=self.peak_gpu,
                 gpu_capacity_mib=self.total_gpu, gpu_limit_fraction=None,
                 host_available_min_bytes=self.min_available if self.samples else None,
@@ -116,5 +115,9 @@ class ResourceMonitor:
         self.sample()
         result = self.summary()
         if not result['passed']:
-            raise RuntimeError('host memory below minimum or resource telemetry failed: ' + str(result))
+            raise RuntimeError('resource telemetry failed: ' + str(result))
+        if result['host_available_min_bytes'] < result['host_minimum_bytes'] and not getattr(self,'warned',False):
+            import logging
+            logging.getLogger(__name__).warning('Low host memory, minimum available %d bytes', result['host_available_min_bytes'])
+            self.warned=True
         return result

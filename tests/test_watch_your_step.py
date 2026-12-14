@@ -1,3 +1,4 @@
+import math
 import copy
 import json
 from pathlib import Path
@@ -182,25 +183,43 @@ def test_success_reward_cannot_mask_physical_failure():
     frame['delta_world']*=-3
     torch.testing.assert_close(compute_reward(frame)[1]['raw']['progress'],baseline['progress'])
     frame['command'].fill_(0.)
+    for name in ('hold_support','hold_linear','hold_angular','hold_feet','hold_joints'):
+        assert not baseline[name].any()
     frame['hold_phase'].fill_(True)
     frame['stable'][1]=False
     frame['hold_drift_m'][0]=.15
     reward,terms=compute_reward(frame)
     assert torch.isfinite(reward).all() and not terms['raw']['shortfall'].any()
-    assert terms['raw']['stand'].tolist()==[1,0] and terms['raw']['drift'].tolist()==[1,0]
+    assert terms['raw']['stand'].tolist()==[1,0] and terms['raw']['drift'].tolist()==pytest.approx([math.log1p(1.5),0])
+
+    frame['stable'].fill_(False)
+    frame['hold_drift_m'][1]=.30
+    frame['v_body'][0].zero_()
+    frame['safe_support'][1,0]=False
+    frame['body_angular_velocity'][1,0]=.2
+    frame['foot_tangent_speed'][1,0]=.12
+    frame['qdot'][1,0]=1.
+    raw=compute_reward(frame)[1]['raw']
+    for name in ('hold_support','hold_linear','hold_angular','hold_feet','hold_joints'):
+        assert raw[name][0]>raw[name][1]>0
+    assert raw['drift'][1]>raw['drift'][0]>0
 
 
 @pytest.mark.parametrize('speed',[.3,-.3])
-def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed):
+@pytest.mark.parametrize('suite,angle',[('dev',0.),('dev',math.pi/2),('train',math.pi/2)])
+def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed,suite,angle):
     from src.tasks.velocity.watch_your_step.common.tasks import TaskState
     from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
     group=cases._group('STOP',cases.terrain(),(speed,0,0),restart_m=3.,stop_mode='ramp_2s')
-    case=cases.case_from_group(group)
+    case=cases.case_from_group(group,suite=suite);y=0.
     task=TaskState(case);grader=EpisodeMetrics(case);x=case['spawn_x']
     for step in range(case['max_steps']):
-        c=list(task.command);phase=task.phase;x+=c[0]*.02
-        row=dict(phase=phase,command=c,request=list(task.request),position=[x,0,.4],
-                 v_world=[c[0],0,0],angular_velocity=[0,0,0],yaw_rate=0.,action_yaw=0.,yaw=0.,
+        c=list(task.command);phase=task.phase
+        yaw=angle if phase=='RESTART' else 0.
+        vx,vy=c[0]*math.cos(yaw),c[0]*math.sin(yaw)
+        x+=vx*.02;y+=vy*.02
+        row=dict(phase=phase,command=c,request=list(task.request),position=[x,y,.4],
+                 v_world=[vx,vy,0],angular_velocity=[0,0,0],yaw_rate=0.,action_yaw=yaw,yaw=yaw,
                  roll_deg=0.,pitch_deg=0.,relative_attitude_deg=[0.,0.],safe_support=[True]*4,
                  foot_tangent_speed=[0.]*4,clearance=.4,failure=False,timeout=False,
                  top_event=False,bottom_event=False,support_tread_index=[-1]*4,
@@ -216,6 +235,7 @@ def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed)
     final=grader.finish(completed=result['success'])
     assert final['passed'],final['reasons']
     assert final['segments'][-1]['count']>=500
+    assert [s['count'] for s in final['segments'][:-1]]==([150,100,300] if suite=='train' else [500,100,1000])
 
 def test_hold_anchor_tracks_each_entry_and_relies_on_physical_stability(monkeypatch):
     from types import SimpleNamespace
@@ -236,7 +256,7 @@ def test_hold_anchor_tracks_each_entry_and_relies_on_physical_stability(monkeypa
     torch.testing.assert_close(step([True,True],a,a),torch.zeros(2))
 
 
-def test_reward_v2_stable_uses_terrain_specific_pose_and_clearance():
+def test_reward_stable_uses_terrain_specific_pose_and_clearance():
     from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
     case=cases.case_from_group(cases._group('STAND',cases.terrain(),(0,0,0)))
     for roll_deg,clearance in [(14.,.4),(0.,.25)]:
@@ -247,3 +267,58 @@ def test_reward_v2_stable_uses_terrain_specific_pose_and_clearance():
             relative_attitude_deg=[roll_deg,0.],safe_support=[True]*4,
             foot_tangent_speed=[0.]*4,clearance=clearance,failure=False,timeout=False))
         assert grader.segment['stable_streak']==0
+
+
+def test_hold_tolerates_isolated_jitter_but_rejects_sustained_drift():
+    from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
+    case=cases.case_from_group(lesson_groups(0)[10])
+    grader=EpisodeMetrics(case)
+    row=dict(phase='STAND',command=[0.]*3,position=[0.,0.,.4],v_world=[0.]*3,
+             angular_velocity=[0.]*3,action_yaw=0.,roll_deg=0.,pitch_deg=0.,
+             relative_attitude_deg=[0.,0.],safe_support=[True]*4,
+             foot_tangent_speed=[0.]*4,clearance=.4)
+    for i in range(25):
+        grader.update(dict(row,safe_support=[i!=10]*4))
+    assert grader.segment['established_at']==25
+    grader.update(dict(row,v_world=[.12,0.,0.]))
+    for _ in range(50):grader.update(row)
+    assert 'hold_continuity' not in grader.reasons
+    for _ in range(6):grader.update(dict(row,position=[.11,0.,.4]))
+    assert 'hold_continuity' in grader.reasons
+
+
+def test_review_gate_retains_floor_and_complete_denominators():
+    from src.tasks.velocity.watch_your_step.curriculum import development_pass
+    rows={k:dict(denominator=20,successes=v) for k,v in enumerate([18,18,20])}
+    assert development_pass(rows,{0})
+    rows[2]['successes']=19
+    assert not development_pass(rows,{0})
+    rows.update({k:dict(denominator=20,successes=20) for k in range(3,12)})
+    rows[1]['successes']=15
+    assert not development_pass(rows,{0})
+    rows[1].update(successes=19,denominator=19)
+    assert not development_pass(rows,{0})
+
+
+def test_low_memory_is_warning(monkeypatch,caplog):
+    from src.tasks.velocity.watch_your_step.common.resources import ResourceMonitor
+    monitor=ResourceMonitor(gpu={'index':0})
+    monitor.samples=1
+    monitor.min_available=1024
+    monkeypatch.setattr(monitor,'sample',lambda:None)
+    monkeypatch.setattr(torch.cuda,'max_memory_allocated',lambda device:0)
+    monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda device:0)
+    assert monitor.check()['passed'] and 'Low host memory' in caplog.text
+    monitor.errors.append('telemetry')
+    with pytest.raises(RuntimeError):monitor.check()
+
+
+def test_schedule_and_batching():
+    from src.tasks.velocity.watch_your_step.budget import plan
+    from src.tasks.velocity.watch_your_step.runtime import ROOT
+    budget=plan(ROOT/'weights/watch_your_step/source_evidence')
+    assert budget['full_schedule_fits_worst_case']
+    pools=cases.evaluation_pools(manifest(0))
+    assert sum(len(p) for p in pools)==440
+    assert sum(math.ceil(len(p)/cases.EVAL_BATCH) for p in pools)<22
+    assert all(len({c['max_steps'] for c in p})==1 for p in pools)

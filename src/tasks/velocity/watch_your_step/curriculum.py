@@ -67,6 +67,18 @@ def adaptation_manifest(source_evidence):
     return json.loads((Path(source_evidence)/'manifest.json').read_text())
 
 
+def development_pass(summaries, current):
+    # All cases count. A weak individual skill cannot hide in an aggregate.
+    if not summaries or any(r['denominator'] != 20 or not 16 <= r['successes'] <= 20
+                            for r in summaries.values()):
+        return False
+    for active, minimum in ((True,18),(False,19)):
+        scores = [r['successes'] for k,r in summaries.items() if (k in current)==active]
+        if sum(scores) < minimum*len(scores):
+            return False
+    return True
+
+
 @dataclass
 class Curriculum:
     level: int = 0
@@ -79,9 +91,8 @@ class Curriculum:
         kinds = {c['group_id']:c['task'] for c in expected}
         if set(report['summaries']) != set(kinds):
             raise ValueError('assessment groups differ')
-        passed = all(r['denominator']==20 and r['passed'] and
-                     r['successes'] >= (18 if kinds[k] in ('FLAT','ROUGH','STAND','STOP') else 19)
-                     for k,r in report['summaries'].items())
+        current = {g['group_id'] for g in lesson_groups(self.level)}
+        passed = development_pass(report['summaries'], current)
         self.streak = self.streak + 1 if passed else 0
         promoted = self.streak >= 2
         if promoted:

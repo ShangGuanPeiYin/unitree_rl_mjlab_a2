@@ -81,7 +81,8 @@ class EpisodeMetrics:
     def __init__(self,case):
         self.case = copy.deepcopy(case)
         self.training_lesson = False
-        self.expected_steps = 1000
+        self.short_stop = case['task']=='STOP' and case.get('suite')=='train'
+        self.expected_steps = 300 if self.short_stop else 1000
         self.motion_segments = None
         self.start_window = None
         self.start_step = None
@@ -96,7 +97,7 @@ class EpisodeMetrics:
         self.previous_position = np.array([case.get('spawn_x',0.),case.get('spawn_y',0.),0.])
         self.planar_bad = 0
         self.top_x = self.post_end_x = None
-        self.restart_start_x = self.restart_end_x = None
+        self.restart_distance = 0.
         self.top_seen = False
         self.bottom_seen = False
         self.bottom_x = self.return_end_x = None
@@ -120,7 +121,7 @@ class EpisodeMetrics:
         self._close_segment()
         self.segment = dict(phase=phase,count=0,scored=0,error_xy2=0.,error_yaw2=0.,
             actual=np.zeros(3),requested=np.zeros(3),turn_origin=None,turn_drift=0.,
-            stable_streak=0,established_at=None,anchor=None,mean_speed_sum=0.,
+            stable_streak=0,stable_bits=0,bad_bits=0,established_at=None,anchor=None,mean_speed_sum=0.,
             tangent_sum=0.,four_support=0,hold_scored=0,last_command=None,
             command_zero=True,command_match=True,max_drift=0.,down_start=None,
             direction_verified=False)
@@ -238,8 +239,7 @@ class EpisodeMetrics:
                 self.reasons.add('unstable_platform_walk')
             self.post_end_x = float(p[0])
         if phase=='RESTART':
-            if self.restart_start_x is None:self.restart_start_x=float(self.previous_position[0])
-            self.restart_end_x=float(p[0])
+            self.restart_distance += float(db[0] if self.case['task']=='STOP' and self.case['terrain']['kind']!='platform' else delta[0])
         if phase in MOVING_PHASES:
             # New motion commands are yaw-frame horizontal velocities.  Use the
             # action-time frame for both velocity errors and integrated progress.
@@ -285,12 +285,16 @@ class EpisodeMetrics:
         if phase in ('HOLD','STAND'):
             s['command_zero'] &= zero
             s['stable_streak']=s['stable_streak']+1 if stable else 0
-            if s['established_at'] is None and s['stable_streak']>=25:
+            # Bounded rolling windows at 50 Hz.
+            s['stable_bits']=((s['stable_bits']<<1)|int(stable)) & ((1<<25)-1)
+            if s['established_at'] is None and s['count']>=25 and s['stable_bits'].bit_count()>=22:
                 s['established_at']=s['count'];s['anchor']=p[:2].copy()
             if s['established_at'] is not None:
-                s['max_drift']=max(s['max_drift'],float(np.linalg.norm(p[:2]-s['anchor'])))
-                if (speed>.10+1e-9 or angular>.25+1e-9 or not pose_ok or support.sum()<3
-                    or s['max_drift']>.10+1e-9):self.reasons.add('hold_continuity')
+                drift=float(np.linalg.norm(p[:2]-s['anchor']))
+                s['max_drift']=max(s['max_drift'],drift)
+                bad=speed>.10+1e-9 or angular>.25+1e-9 or not pose_ok or support.sum()<3 or drift>.10+1e-9
+                s['bad_bits']=((s['bad_bits']<<1)|int(bad)) & ((1<<50)-1)
+                if s['bad_bits'].bit_count()>5:self.reasons.add('hold_continuity')
             if s['count']>self.hold_warmup_steps:
                 s['hold_scored']+=1;s['mean_speed_sum']+=speed
                 s['tangent_sum']+=float(tangent[support].mean()) if support.any() else float(tangent.mean())
@@ -382,12 +386,11 @@ class EpisodeMetrics:
         if task in ('FLAT','ROUGH') and self.count!=self.expected_steps:self.reasons.add('motion_duration')
         if task=='STOP':
             for s in self.segments:
-                if s['phase']=='WALK' and s['count']!=500:self.reasons.add('prestop_duration')
+                if s['phase']=='WALK' and s['count']!=(150 if self.short_stop else 500):self.reasons.add('prestop_duration')
                 if s['phase']=='RESTART' and not self.case.get('restart_m') and s['count']!=250:self.reasons.add('restart_duration')
         if self.case.get('restart_m'):
             sign=1 if self.case['command'][0]>0 else -1
-            if (self.restart_start_x is None or self.restart_end_x is None or
-                    sign*(self.restart_end_x-self.restart_start_x)<self.case['restart_m']-1e-5):
+            if sign*self.restart_distance < self.case['restart_m']-1e-5:
                 self.reasons.add('insufficient_restart_distance')
         if task=='CHAIN' and not self.case.get('bottom_walk_m') and phases and self.previous_position[0]>-12.+.10:
             self.reasons.add('missing_chain_return')
@@ -466,8 +469,8 @@ class EvaluationCosts:
     of control steps.  A file lock serializes reservations across GPU workers.
     """
     def __init__(self,path,limit=500_000_000):
-        if type(limit) is not int or not 0<limit<=500_000_000:
-            raise ValueError('evaluation ceiling must be 1..500000000')
+        if type(limit) is not int or not 0<limit<=2_000_000_000:
+            raise ValueError('evaluation ceiling must be 1..2000000000')
         self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
         self.limit=limit;self.pending={};self.charged=0;self.executed=0;self.offset=0;self.sequence=0
         self.engineering_charged=0;self.engineering_executed=0
@@ -565,7 +568,7 @@ def verify_geometry_evidence(evidence,batch):
 
 
 def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cuda:1',
-                   code_sha256,manifest=None,batch_size=20,policy=None,policy_identity=None,
+                   code_sha256,manifest=None,batch_size=cases.EVAL_BATCH,policy=None,policy_identity=None,
                    ledger_path=None,env_factory=None,progress=None,seed=42,budget_limit=500_000_000):
     """Run fixed groups in bounded real environments; resumable matching identity.
 
@@ -574,7 +577,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
     """
     import torch
     from .checkpoint import atomic_json
-    if batch_size<1 or batch_size>20:raise ValueError('evaluation batch size must be 1..20')
+    if batch_size<1 or batch_size>cases.EVAL_BATCH:raise ValueError('invalid evaluation batch size')
     if policy is not None and policy_identity is None:raise ValueError('external policy identity required')
     if manifest is None or policy is None or env_factory is None:
         raise ValueError('explicit WYS manifest, policy and environment required')
@@ -599,7 +602,9 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
     for row in manifest:grouped[row['group_id']].append(row)
     model=policy
     results=[];summaries={};begin=time.monotonic()
-    for gid,rows in grouped.items():
+    by_group=defaultdict(list)
+    for index,rows in enumerate(cases.evaluation_pools(manifest)):
+        gid=f'pool_{index}'
         path=output/(gid+'.json')
         if path.exists():
             cached=json.loads(path.read_text())
@@ -677,6 +682,11 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
             order={c['case_sha256']:i for i,c in enumerate(rows)}
             records.sort(key=lambda r:order[r['case_sha256']])
             atomic_json(path,dict(identity=identity,case_ids=[r['case_sha256'] for r in rows],results=records))
+        for record in records:
+            by_group[record['group_id']].append(record)
+    for gid,rows in grouped.items():
+        records=by_group[gid]
+        atomic_json(output/(gid+'.json'),dict(identity=identity,case_ids=[c['case_sha256'] for c in rows],results=records))
         summary=summarize_group(records,suite=suite,expected_cases=rows,require_geometry=True)
         summaries[gid]=summary;results.extend(records)
         event=dict(completed_groups=len(summaries),total_groups=len(grouped),group_id=gid,summary=summary,

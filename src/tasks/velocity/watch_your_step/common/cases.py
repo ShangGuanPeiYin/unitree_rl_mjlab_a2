@@ -133,15 +133,24 @@ def case_from_group(group, index=0, *, suite='dev', seed=42):
     return row
 
 
-def manifest_summary(manifest, batch_size=20):
-    if not 1 <= batch_size <= 20:
-        raise ValueError('evaluation batch size must be 1..20')
-    grouped = {}
+EVAL_BATCH = 80
+
+
+def evaluation_pools(manifest):
+    # Equal horizons bound padding. Keep expensive heightfield atlases separate.
+    pools = {}
     for case in manifest:
-        grouped.setdefault(case['group_id'], []).append(case)
+        key = (case['max_steps'], case['terrain']['kind'])
+        pools.setdefault(key, []).append(case)
+    return list(pools.values())
+
+
+def manifest_summary(manifest, batch_size=EVAL_BATCH):
+    if not 1 <= batch_size <= EVAL_BATCH:
+        raise ValueError("invalid evaluation batch size")
     effective = sum(c['max_steps'] for c in manifest)
     physical = sum(len(batch) * max(c['max_steps'] for c in batch)
-                   for rows in grouped.values()
+                   for rows in evaluation_pools(manifest)
                    for start in range(0, len(rows), batch_size)
                    for batch in (rows[start:start+batch_size],))
     return dict(cases=len(manifest),groups=len({c['group_id'] for c in manifest}),

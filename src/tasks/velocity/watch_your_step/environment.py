@@ -1,4 +1,5 @@
 """A2 physical environment with official-style four-foot local observations."""
+from dataclasses import dataclass
 import copy
 import torch
 from .common.physics import PhysicalEnvironment
@@ -8,9 +9,19 @@ from .perception import gather_scan
 from .rewards import compute_reward
 
 
+@dataclass(frozen=True)
+class Domain:
+    mass: float = .03
+    friction: float = .10
+    push_interval: int = 400
+    push_speed: float = .06
+    encoder_noise: float = .003
+
+
 class Environment(PhysicalEnvironment):
     def __init__(self, num_envs, *, predictor, device='cuda:1', level=0, fixed_cases=None,
-                 adaptation_cases=None, seed=42, training=False):
+                 adaptation_cases=None, seed=42, training=False, domain=Domain()):
+        self.domain = domain if training else None
         self.predictor = predictor
         self.lesson = level
         self.training = training
@@ -33,6 +44,22 @@ class Environment(PhysicalEnvironment):
         super().__init__(num_envs, device=device, seed=seed, cases=fixed_cases,
                          auto_reset=training,
                          terrain_templates=None if fixed_cases else templates)
+
+    def _proprio(self):
+        obs = super()._proprio()
+        if self.domain:
+            eps = self.domain.encoder_noise
+            obs[:,9:21] += torch.empty_like(obs[:,9:21]).uniform_(-eps,eps)
+        return obs
+
+    def step(self, actions):
+        if self.domain and (self.control_steps+1) % self.domain.push_interval == 0:
+            d = self.robot.data
+            velocity = torch.cat((d.root_link_lin_vel_w, d.root_link_ang_vel_w), -1)
+            speed = self.domain.push_speed
+            velocity[:,:2] += torch.empty_like(velocity[:,:2]).uniform_(-speed,speed)
+            self.robot.write_root_link_velocity_to_sim(velocity)
+        return super().step(actions)
 
     def _allocate_roles(self):
         self.roles = ['watch_your_step'] * self.num_envs

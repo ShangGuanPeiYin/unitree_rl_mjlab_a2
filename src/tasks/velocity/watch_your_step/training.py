@@ -51,7 +51,7 @@ def train(args, monitor=None):
     source=ROOT/'weights/watch_your_step/full175.pt'
     evidence=source.parent/'source_evidence'
     adaptation_cases=adaptation_manifest(evidence)
-    from .budget import plan
+    from .budget import plan, EVALUATION_LIMIT, PPO_INTERVAL
     atomic_json(out/'budget_plan.json',plan(evidence,args.num_envs))
     random.seed(42);np.random.seed(42);torch.manual_seed(42)
     device=args.device
@@ -101,7 +101,7 @@ def train(args, monitor=None):
                    reward_version=REWARD_VERSION)
         atomic_json(out/'handoff.json',dict(checkpoint=str(Path(ppo_from).resolve()),state=state,
             reward=CONFIG,learning=ppo_ledger.report(),fpm=fpm_ledger.report(),
-            evaluation=EvaluationCosts(ledger_dir/'evaluation_costs.jsonl',limit=50_000_000).report()))
+            evaluation=EvaluationCosts(ledger_dir/'evaluation_costs.jsonl',limit=EVALUATION_LIMIT).report()))
         path=save_checkpoint(out,policy,predictor,learner,state)
     else:
         policy,teacher,report=initialize(source,device)
@@ -143,16 +143,16 @@ def train(args, monitor=None):
                 state['phase']='complete' if final['passed'] else 'final_failed'
                 save_checkpoint(out,policy,predictor,learner,state)
                 emit(event='final',passed=final['passed']);break
-            if number and number%25==0 and state['assessed']<number:
+            if number and number%(25 if adapting else PPO_INTERVAL)==0 and state['assessed']<number:
                 env.close();env=None
-                if state.get('handoff_sha256') and number==25:
-                    evaluate(path,out/'retention_000025',policy,predictor,adaptation_cases,device=device,
+                if state.get('handoff_sha256') and number==PPO_INTERVAL:
+                    evaluate(path,out/f'retention_{number:06d}',policy,predictor,adaptation_cases,device=device,
                              adaptation=True,ledger_path=ledger_dir/'evaluation_costs.jsonl')
                 expected=adaptation_cases if adapting else manifest(curriculum.level)
                 report=evaluate(path,out/'evaluations'/f"{state['phase']}_{number:06d}",
                     policy,predictor,expected,device=device,ledger_path=ledger_dir/'evaluation_costs.jsonl',
                     adaptation=adapting,level=curriculum.level)
-                if state.get('handoff_sha256') and number==25:
+                if state.get('handoff_sha256') and number==PPO_INTERVAL:
                     for task in ('STOP','STAND'):
                         rows=[row for row in report['summaries'].values() if row['task']==task]
                         emit(event='course_0_quality',task=task,successes=sum(r['successes'] for r in rows),

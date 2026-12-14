@@ -128,7 +128,7 @@ class PhysicalEnvironment:
         self._terrain_ids = {t: i for i, t in enumerate(self.terrains)}
         self._origins = geometry.atlas_origins(self.terrains)
         self.origins = torch.as_tensor(self._origins, dtype=torch.float32, device=device)
-        cfg = env_cfg(self.num_envs, self.seed, _generator(self.terrains, self._origins, self.seed))
+        cfg = env_cfg(self.num_envs, self.seed, _generator(self.terrains, self._origins, self.seed), getattr(self, 'domain', None))
         self.physics = ManagerBasedRlEnv(cfg, str(device))
         self.cfg = self.physics.cfg
         self.sim, self.scene, self.action_manager = self.physics.sim, self.physics.scene, self.physics.action_manager
@@ -456,7 +456,7 @@ class PhysicalEnvironment:
         self.action_manager.process_action(actions)
         actual = self.action_manager.action.clone()
         body_hit = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        long_hit = torch.zeros_like(body_hit)
+        undesired = torch.zeros_like(body_hit)
         density = torch.zeros(self.num_envs, device=self.device)
         touchdown_events = []
         for _ in range(4):
@@ -467,8 +467,8 @@ class PhysicalEnvironment:
             self.physics_step_id += 1
             touchdown_events.append(self.touchdowns.update(self.contacts.touchdown_sample,
                                                            self.physics_step_id, self.episode_tensor))
-            body_hit |= (self.contacts.link_force[:, self.contacts.body_link_mask].norm(dim=-1) > 0).any(-1)
-            long_hit |= (self.contacts.nonfoot_duration >= .1-1e-6).any(-1)
+            body_hit |= (self.contacts.link_force[:, self.contacts.body_link_mask].norm(dim=-1) > 100.).any(-1)
+            undesired |= (self.contacts.link_force.norm(dim=-1) > 1.).any(-1)
             density += contact_severity(self.contacts.link_force, self.contacts.nonfoot_duration)/4
         self.contacts.sample(self.tile_ids)
         self.sim.sense()
@@ -545,7 +545,7 @@ class PhysicalEnvironment:
         stable = ((d.root_link_lin_vel_w.norm(dim=-1) <= .05) & (d.root_link_ang_vel_w.norm(dim=-1) <= .25) &
                   attitude_ok & (clearance >= torch.where(on_rough, .28, .30)) &
                   self.contact_state['safe_support'].all(-1) & (tangent.mean(-1) <= .05))
-        physical_failure = (body_hit | long_hit | (roll.abs() > math.radians(70)) | (pitch.abs() > math.radians(70)) |
+        physical_failure = (body_hit | (clearance < .16) | (roll.abs() > math.radians(70)) | (pitch.abs() > math.radians(70)) |
                             (d.root_link_pos_w[:, 2] < expected_h-.5) | ~bounds)
         bottom_contact = (self.contacts.bottom_force > 5.) & bottom_side
         approach_level = ((feet_local[..., 0] < 0).all(-1) & (feet_local[..., 0] >= -2).all(-1) &
@@ -618,7 +618,7 @@ class PhysicalEnvironment:
             contact_density=density)
         reward_frame.update(pre_action_xy=before_position[:, :2], physical_failure=physical_failure & ~padding,
             torque=self.sim.data.qfrc_actuator[:, self.robot.indexing.joint_v_adr][:, self.joint_ids],
-            undesired_contact=body_hit | long_hit,
+            undesired_contact=body_hit | undesired,
             direction_xy=torch.stack((action_yaw.cos(), action_yaw.sin()), -1) *
                          torch.sign(command[:, :1]))
         reward, terms = self.compute_reward(reward_frame)
