@@ -69,3 +69,40 @@ def test_watch_waits_for_release_selects_gpu_and_never_restarts_finished_run(tmp
     monkeypatch.setattr(p2_autostart.subprocess,'run',run)
     assert p2_autostart.main(args)==0 and phase()=='finished'
     assert p2_autostart.main(args)==0 and len(launches)==1
+
+
+def test_focus_requires_three_complete_scoped_reports(tmp_path, monkeypatch):
+    from src.tasks.velocity.v10 import cases
+    from src.tasks.velocity.v10.identity import code_fingerprint
+    from src.tasks.velocity.v10.evaluation import SCORING_VERSION
+    checkpoint = tmp_path/'P1_focus_000050.pt'
+    checkpoint.write_bytes(b'focus')
+    origin = tmp_path/'manifest.json'
+    atomic_json(origin, {})
+    common = dict(source=code_fingerprint(), scoring=SCORING_VERSION, checkpoint_sha256=sha256(checkpoint))
+    reports = {}
+    def suite(course, name, size):
+        return [dict(case_sha256=f'{name}-{i}', group_id=str(i//size), stairs=20 if i<145*size else 40)
+                for i in range(146*size)]
+    monkeypatch.setattr(cases, 'suite', suite)
+    for name, n in [('A',20), ('B',20), ('PPO_FINAL',100)]:
+        rows = suite('PPO', name, n)[:145*n]
+        grades = {str(i):[dict(passed=True, denominator=n)]*2 for i in range(145)}
+        references = {str(i):rows[i*n:(i+1)*n] for i in range(145)}
+        path = tmp_path/'gates'/'50'/(name+'.json')
+        atomic_json(path, dict(**common, suite_sha256=cases.digest(rows), passed=True,
+                               candidate=rows, dagger=references, groups=grades))
+        reports[name] = sha256(path)
+    certificate = tmp_path/'focus_acceptance.json'
+    cert = dict(**common, round=50, manifest_sha256=sha256(origin), max_stairs=20, reports=reports)
+    atomic_json(certificate, cert)
+    assert p2_handoff.verify_focus(checkpoint, certificate)['focus']['max_stairs'] == 20
+    report = json.loads(path.read_text())
+    report['groups'].pop('1')
+    atomic_json(path, report)
+    with pytest.raises(ValueError, match='changed'):
+        p2_handoff.verify_focus(checkpoint, certificate)
+    reports['PPO_FINAL'] = sha256(path)
+    atomic_json(certificate, cert)
+    with pytest.raises(ValueError, match='incomplete'):
+        p2_handoff.verify_focus(checkpoint, certificate)

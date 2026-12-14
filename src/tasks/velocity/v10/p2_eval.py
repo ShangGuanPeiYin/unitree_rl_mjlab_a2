@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from . import cases, spec
-from .checkpoint import atomic_json, sha256, state_fingerprint
+from .checkpoint import atomic_json, release_host_memory, sha256, state_fingerprint
 from .evaluation import grade_absolute_group, grade_group
 from .identity import code_fingerprint
 from .orchestration import EventJournal
@@ -63,6 +63,10 @@ def _measure(model, manifest, stage, mode, device, batch_size, cache, config):
                 raise ValueError('damaged evaluation cache')
         else:
             rows = _evaluate_batch(model, batch, stage, mode, device, config)
+            release_host_memory()
+            if torch.device(device).type == 'cuda':
+                torch.cuda.empty_cache()
+            print(f'P2 {stage} {mode} {start+len(batch)}/{len(manifest)}', flush=True)
             atomic_json(path, dict(digest=cases.digest(rows), rows=rows))
         if [r['case_sha256'] for r in rows] != [c['case_sha256'] for c in batch]:
             raise ValueError('evaluation batch does not match the scheduled cases')
@@ -178,25 +182,29 @@ def _formal_nominal(manifest, rows, p1_root):
             or ref['physical_sha256'] != p1['physical_sha256'] or ref['sds_sha256'] != spec.SDS_SHA256
             or ref['suite_sha256'] != cases.digest(manifest) or ref['suite_sha256'] != p1['suite_sha256']):
         raise ValueError('incompatible nominal DAgger reference suite')
+    return _nominal_grades(manifest, rows, ref['groups'])
+
+
+def _nominal_grades(manifest, rows, references):
     groups = defaultdict(list)
     for case,row in zip(manifest,rows,strict=True):
         groups[case['group_id']].append(row)
-    if set(groups) != set(ref['groups']):
+    if set(groups) != set(references):
         raise ValueError('nominal group set changed')
     grades = {}
     for k, group in groups.items():
-        reference = ref['groups'][k]
+        reference = references[k]
         if (len(reference) != 100 or {r['case_sha256'] for r in reference} != {r['case_sha256'] for r in group}
                 or any(r['group_id'] != k for r in reference)):
             raise ValueError('nominal reference case identifiers differ')
         absolute = grade_absolute_group(group, final=True)
-        relative = grade_group(group, ref['groups'][k], final=True)
+        relative = grade_group(group, reference, final=True)
         grades[k] = dict(passed=absolute['passed'] and relative['passed'],
-                         reasons=sorted(set(absolute['reasons'] + relative['reasons'])))
+                         warnings=relative['warnings'], reasons=sorted(set(absolute['reasons'] + relative['reasons'])))
     return grades
 
 
-def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir, p1_root, cache_dir, config=None):
+def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir, p1_root, cache_dir, config=None, focus=None):
     from .p2_env import STAGES, StageConfig
     if config is None:
         config = STAGES[stage]
@@ -210,12 +218,23 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
         if final:
             suite, replicas = ('PPO_FINAL', 100) if mode == 'nominal' else ('P2_ROBUST_FINAL', 20)
         manifest = cases.suite('PPO', suite, replicas)
+        if focus:
+            manifest = [c for c in manifest if c.get('stairs', 0) <= focus['max_stairs']]
         comparison = {}
         for name, model in [('candidate', actor), ('p1', baseline)]:
             rows = _measure(model, manifest, stage, mode, device, num_envs, cache_dir, config)
             comparison[name] = _summary(manifest, rows)
             if final and mode == 'nominal' and name == 'candidate':
-                formal = _formal_nominal(manifest, rows, p1_root)
+                if focus:
+                    path = Path(focus['final_path'])
+                    if sha256(path) != focus['final_sha256']:
+                        raise ValueError('accepted focus reference changed')
+                    ref = json.loads(path.read_text())
+                    if ref['suite_sha256'] != cases.digest(manifest):
+                        raise ValueError('focus nominal suite changed')
+                    formal = _nominal_grades(manifest, rows, ref['dagger'])
+                else:
+                    formal = _formal_nominal(manifest, rows, p1_root)
         comparison['delta'] = {k:v-comparison['p1']['rates'][k] for k,v in comparison['candidate']['rates'].items()}
         modes[mode] = comparison
     nominal_ok = all(modes['nominal']['delta'][task] >= -.03-1e-12 for task in spec.ROLES)

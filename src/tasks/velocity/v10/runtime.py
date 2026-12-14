@@ -141,7 +141,7 @@ def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budge
     key='PPO' if phase.startswith('P') else phase
     attempt=uuid.uuid4().hex
     sample_counts={role:0 for role in spec.ROLES};label_counts={role:0 for role in spec.ROLES}
-    focus = FocusSamplingCounts(env) if getattr(env, 'p1_training_profile', None) else None
+    focus = FocusSamplingCounts(env) if (getattr(env, 'p1_training_profile', None) or getattr(env, 'domain', None) is not None) else None
     sources=('blind','stairs','setup') if hasattr(teachers,'label_sources') else ('blind','stairs')
     source_counts={role:{s:0 for s in sources} for role in spec.ROLES}
     for control in range(steps):

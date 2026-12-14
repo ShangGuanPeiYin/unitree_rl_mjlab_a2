@@ -18,8 +18,9 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
     from src.tasks.velocity.v10 import p2_env
     from src.tasks.velocity.v10.checkpoint import sha256
     from src.tasks.velocity.v10.replay import TaskReservoir
+    monkeypatch.setattr(train, 'REFERENCE_ENVS', 10)
     monkeypatch.setattr(train, 'GATE_INTERVAL', 1)
-    monkeypatch.setattr(train, 'STAGE_LIMITS', dict(A=1, B=1, C=1))
+    monkeypatch.setattr(train, 'STAGE_LIMITS', dict(A=2, B=1, C=1))
     monkeypatch.setattr(train, '_preflight', lambda *a: None)
     diagnostics = []
     monkeypatch.setattr(train, '_diagnostic', lambda *a: diagnostics.append(a[3]))
@@ -35,6 +36,7 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
             pass
 
     stages = []
+    environments = []
     def start(*args):
         model = torch.nn.Linear(1, 1)
         opt = torch.optim.Adam(model.parameters())
@@ -42,21 +44,30 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
 
     def update(env, model, baseline, learner, bank, *, ledger, stage, cap):
         stages.append(stage)
+        environments.append(env)
         ledger.charge('PPO', 480, limit=cap, kind='P2-'+stage)
         learner.zero_grad()
         model(torch.ones(1, 1)).sum().backward()
         learner.step()
-        return dict(rollout_id=stage, losses={}, per_task={}, samples=480)
+        return dict(rollout_id=stage+str(len(stages)), losses={}, per_task={}, samples=480)
 
     monkeypatch.setattr(p2_env, 'P2Env', Env)
-    monkeypatch.setattr(train, '_start_models', start)
     monkeypatch.setattr(train, '_sample_update', update)
 
     seen = []
-    def evaluate(output, stage, final, model, baseline, context, device, eval_n, gate_dir, config):
+    def start_tracked(*args):
+        nonlocal model
+        model, *others = start(*args)
+        return model, *others
+    model = None
+    monkeypatch.setattr(train, '_start_models', start_tracked)
+    def evaluate(output, stage, final, device, gate_dir, digest):
         candidate = gate_dir/'candidate.pt'
         seen.append((stage, final, sha256(candidate)))
+        assert digest == sha256(candidate)
         if len(seen) == 1:
+            return dict(passed=False, score=.5)
+        if len(seen) == 2:
             raise InterruptedError('interrupted evaluation')
         for name, weight in model.state_dict().items():
             torch.testing.assert_close(weight, train._load(candidate)['model'][name])
@@ -69,17 +80,20 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
         train.train(*args, num_envs=10, device='cpu')
     assert train.train(*args, num_envs=10, device='cpu')
     assert train.train(*args, num_envs=10, device='cpu')
-    assert stages == ['A', 'B', 'C']
+    assert stages == ['A', 'A', 'B', 'C']
+    assert environments[0] is environments[1] and environments[2] is not environments[1]
     assert diagnostics == [0]
-    assert seen[0] == seen[1]
+    assert seen[1] == seen[2]
     assert seen[-2][:2] == ('C', False) and seen[-1][:2] == ('C', True)
     assert seen[-2][2] == seen[-1][2]
     result = train._read(tmp_path/'p2/result.json')
-    assert result['total_round'] == 3 and len(result['best']) == 3
+    assert result['total_round'] == 4 and len(result['best']) == 3
     assert Path(result['checkpoint']).is_file()
-    assert len(list((tmp_path/'p2/updates').glob('*.json'))) == 3
+    assert len(list((tmp_path/'p2/updates').glob('*.json'))) == 4
     with pytest.raises(ValueError, match='provenance'):
-        train.train(*args, num_envs=12, device='cpu')
+        train.train(*args, num_envs=10, device='cpu', seed=7)
+    with pytest.raises(ValueError, match='physical budget'):
+        train.schedule(12)
 
 
 def test_export_verifies_actor_and_time_contract(tmp_path):
@@ -98,7 +112,7 @@ def test_export_verifies_actor_and_time_contract(tmp_path):
 
 
 def test_fixed_early_diagnostic_and_retry(tmp_path, monkeypatch):
-    from src.tasks.velocity.v10 import p2_eval
+    from src.tasks.velocity.v10 import p2_eval, p2_worker
     from src.tasks.velocity.v10.p2_env import STAGES
     rows = p2_eval.diagnostic_cases()
     assert rows == p2_eval.diagnostic_cases()
@@ -117,12 +131,38 @@ def test_fixed_early_diagnostic_and_retry(tmp_path, monkeypatch):
                      terminal_phase='WALK', physical_failures=[]) for r in rows]
     monkeypatch.setattr(p2_eval, '_measure', measure)
     args = (tmp_path, 'run', latest, 0, 'actor', 'p1', STAGES['A'], 'cpu', 100)
-    train._diagnostic(*args)
-    train._diagnostic(*args)
+    p2_worker._diagnostic(*args)
+    p2_worker._diagnostic(*args)
     assert len(calls) == 6
     report = train._read(tmp_path/'diagnostics'/'000000.json')
     case = report['modes']['nominal']['candidate']['F_WALK']['cases'][0]
     assert case['windows'] == {'walk_0': {'rmse': .17}}
     latest.write_bytes(b'different')
     with pytest.raises(ValueError, match='diagnostic'):
-        train._diagnostic(*args)
+        p2_worker._diagnostic(*args)
+
+
+def test_sample_aligned_schedule():
+    limits, gates, diagnostics = train.schedule(4096)
+    assert limits == dict(A=790, B=988, C=1185)
+    assert gates['A'] == [198, 396, 593, 790]
+    assert diagnostics == [0, 10, 20, 50]
+    for stage, rounds in gates.items():
+        assert rounds[-1] == limits[stage]
+        assert 0 <= train.STAGE_LIMITS[stage]*8096 - limits[stage]*4096 < 4096
+        for i, n in enumerate(rounds[:-1], 1):
+            assert 0 <= n*4096 - 100*i*8096 < 4096
+    assert train.schedule(8096)[0] == train.STAGE_LIMITS
+
+
+def test_isolated_worker_error_propagates(monkeypatch, tmp_path):
+    import subprocess
+    (tmp_path/'manifest.json').write_text('{}')
+    def fail(cmd, check):
+        assert check and 'src.tasks.velocity.v10.p2_worker' in cmd
+        assert cmd[-1] == 'preflight'
+        raise subprocess.CalledProcessError(1, cmd)
+    monkeypatch.setattr(train.subprocess, 'run', fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        train._preflight(tmp_path, 'cuda:0')
+    assert not (tmp_path/'preflight.json').exists()

@@ -40,7 +40,7 @@ def _generator(terrains,origins,seed):
 class V10Env:
     p1_training_profile = None
 
-    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True,domain=None,p1_training_profile=None):
+    def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True,domain=None,p1_training_profile=None,max_stairs=None):
         if p1_training_profile is not None and (
             course != 'P1' or cases is not None or case_pool is not None or domain is not None
             or not setup_enabled or setup_tail_only
@@ -65,6 +65,10 @@ class V10Env:
         if p1_training_profile is not None:
             short = short_stair_routes(source)
             source = [row for row in source if row.get('stairs', 0) <= 20]
+        if max_stairs is not None:
+            source = [row for row in source if row.get('stairs', 0) <= max_stairs]
+            if any(c.get('stairs', 0) > max_stairs for c in (cases or [])):
+                raise ValueError('fixed case exceeds training scope')
         self.sample_pools = {role: [row for row in source if row['task'] == role] for role in counts}
         if case_pool is not None:
             self.sample_pools['S_ROUTE'] = case_pool

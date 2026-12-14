@@ -209,14 +209,15 @@ class DomainRandomization:
 
 
 class P2Env(V10Env):
-    def __init__(self, *, stage, mode='train', num_envs=8096, seed=42, device='cuda:0',
-                 cases=None, auto_reset=True, capture_metrics=True, config=None):
+    def __init__(self, *, stage, mode='train', num_envs=4096, seed=42, device='cuda:0',
+                 cases=None, auto_reset=True, capture_metrics=True, config=None, max_stairs=None):
         cfg = STAGES[stage] if config is None else config
         if isinstance(cfg, dict):
             cfg = StageConfig(**cfg)
         domain = DomainRandomization(stage, mode, seed, cfg)
         super().__init__(num_envs=num_envs, course='P1', seed=seed, device=device, cases=cases,
-                         auto_reset=auto_reset, setup_enabled=True, capture_metrics=capture_metrics, domain=domain)
+                         auto_reset=auto_reset, setup_enabled=True, capture_metrics=capture_metrics, domain=domain,
+                         max_stairs=max_stairs)
 
     def state_dict(self):
         state = super().state_dict()

@@ -110,12 +110,18 @@ def test_segment_resume_retains_ppo_teacher_and_charges_interrupted_samples(tmp_
     continuous = tmp_path/'continuous'
     continuous.mkdir()
     (continuous/'manifest.json').write_text(json.dumps(manifest))
-    monkeypatch.setattr(focus, 'MAX_ROUNDS', 50)
+    monkeypatch.setattr(focus, 'MAX_ROUNDS', 100)
     previous_resets = len(env_resets)
-    result = focus._train(continuous, manifest, 50, 'cpu')
-    assert result['round'] == 50 and len(env_resets) == previous_resets
+    checked = []
+    def grade(n, path):
+        assert path.exists()
+        checked.append(n)
+        return n == 75
+    result = focus._train(continuous, manifest, 100, 'cpu', on_checkpoint=grade)
+    assert checked == [5, 10, 25, 50, 75]
+    assert result['round'] == 75 and len(env_resets) == previous_resets
     saved = sorted(path.name for path in continuous.glob('P1_focus_*.pt'))
-    assert saved == [f'P1_focus_{n:06d}.pt' for n in (5, 10, 25, 50)]
+    assert saved == [f'P1_focus_{n:06d}.pt' for n in (5, 10, 25, 50, 75)]
     rows = [json.loads(row) for row in (continuous/'updates.jsonl').read_text().splitlines()]
-    assert [row['round'] for row in rows] == list(range(1, 51))
+    assert [row['round'] for row in rows] == list(range(1, 76))
     assert all(row['resumed_from'] == 0 and row['focus_sampling'] == {'episodes':3} for row in rows)

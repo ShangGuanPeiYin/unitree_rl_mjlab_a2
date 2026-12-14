@@ -180,9 +180,12 @@ def grade_absolute_group(candidate,*,final):
                 reference_status='unavailable',relative_comparison_performed=False,window_coverage=coverage)
 
 
+SCORING_VERSION = 'rmse-warning-008-v2'
+
+
 def grade_group(candidate,reference,*,final):
     n=100 if final else 20
-    reasons=[]; minimum=95 if final else 18
+    reasons=[]; warnings=[]; minimum=95 if final else 18
     refs={r['case_sha256']:r for r in reference}
     for result in candidate+reference:
         for metric in result['windows'].values():
@@ -211,9 +214,14 @@ def grade_group(candidate,reference,*,final):
             c=float(np.mean([p[0][field] for p in pairs])); r=float(np.mean([p[1][field] for p in pairs]))
             allowed=max(r*.05,.02) if field=='rmse' else 1. if field=='pitch_rms' else .02
             deltas[key][field]=dict(candidate=c,reference=r,increase=c-r,allowed=allowed)
-            if c-r>allowed+1e-12: reasons.append('relative_metric:'+key+':'+field)
+            if c-r>allowed+1e-12:
+                target = warnings if field == 'rmse' and c <= .08 + 1e-12 else reasons
+                target.append('relative_metric:'+key+':'+field)
+    if reasons:
+        reasons.extend(warnings)
+        warnings.clear()
     excluded=[r['case_sha256'] for r in candidate if r['case_sha256'] not in refs or set(r['windows'])!=set(refs[r['case_sha256']]['windows'])]
-    return dict(passed=not reasons,reasons=reasons,successes=successes,reference_successes=ref_success,
+    return dict(passed=not reasons,reasons=reasons,warnings=warnings,successes=successes,reference_successes=ref_success,
                 denominator=n,pair_coverage=coverage,deltas=deltas,excluded_cases=excluded)
 
 

@@ -6,6 +6,8 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import asdict
@@ -23,7 +25,29 @@ from .runtime import collect_rollout, seed_all
 STAGE_LIMITS = {'A': 400, 'B': 500, 'C': 600}
 GATE_INTERVAL = 100
 DIAGNOSTIC_ROUNDS = (0, 5, 10, 25)
-SCHEMA = 'a2-p2-ppo-v1'
+SCHEMA = 'a2-p2-ppo-v2'
+REFERENCE_ENVS = 8096
+DEFAULT_ENVS = 4096
+
+
+def schedule(num_envs):
+    # Round cumulative sample thresholds up, but never exceed the physical cap.
+    def aligned(n):
+        return math.ceil(n * REFERENCE_ENVS / num_envs)
+    limits = {s: n * REFERENCE_ENVS // num_envs for s, n in STAGE_LIMITS.items()}
+    if min(limits.values()) < 1:
+        raise ValueError('not enough physical budget for a full rollout')
+    gates = {s: sorted({aligned(n) for n in range(GATE_INTERVAL, limit, GATE_INTERVAL)
+                        if aligned(n) < limits[s]} | {limits[s]}) for s, limit in STAGE_LIMITS.items()}
+    return limits, gates, sorted({aligned(n) for n in DIAGNOSTIC_ROUNDS})
+
+
+def _worker(output, device, kind, *args):
+    cmd = [sys.executable, '-u', '-m', 'src.tasks.velocity.v10.p2_worker',
+           str(output), str(device), sha256(output/'manifest.json'), kind, *map(str, args)]
+    print(f'P2 {kind} {args} starting', flush=True)
+    subprocess.run(cmd, check=True)
+
 
 
 def _save(path, payload):
@@ -109,12 +133,12 @@ def _export(model, checkpoint, directory, p1, final_gate):
     return contract
 
 
-def _next_after_gate(stage, rounds, passed):
+def _next_after_gate(stage, rounds, passed, limits=None):
     if passed:
         if stage == 'C':
             return stage, rounds, 'final'
         return {'A':'B', 'B':'C'}[stage], 0, 'train'
-    if rounds == STAGE_LIMITS[stage]:
+    if rounds == (limits or STAGE_LIMITS)[stage]:
         return stage, rounds, 'exhausted'
     return stage, rounds, 'train'
 
@@ -125,43 +149,19 @@ def _sample_update(env, model, baseline, learner, bank, *, ledger=None, stage='C
     losses = learner.update(batch, baseline, bank, 'P1')
     if not all(math.isfinite(value) for value in losses.values()):
         raise FloatingPointError('P2 optimizer reported nonfinite metrics')
-    return dict(losses=losses, rollout_id=stats['rollout_id'], samples=stats['samples'],
+    return dict(losses=losses, focus_sampling=stats['focus_sampling'], rollout_id=stats['rollout_id'], samples=stats['samples'],
                 per_task={task: {key: row[key] for key in ('collected_samples', 'completed_episodes', 'failures')}
                           for task, row in stats['per_task'].items()})
 
 
-def _preflight(path, manifest, device, output, config):
-    from .p2_env import P2Env
-    from .resources import ResourceMonitor
-    destination = output/'preflight.json'
-    if destination.exists():
-        report = _read(destination)
-        if report.get('manifest_sha256') != sha256(output/'manifest.json') or not report.get('passed'):
-            raise ValueError('P2 preflight belongs to another configuration')
-        return
-    seed_all(manifest['seed'])
-    start = time.monotonic()
-    free_before, total = torch.cuda.mem_get_info(device)
-    with ResourceMonitor(device) as monitor:
-        model, baseline, learner, bank = _start_models(path, device, manifest['seed'])
-        env = P2Env(num_envs=manifest['num_envs'], seed=manifest['seed'], stage='C', mode='train', device=device, config=config)
-        try:
-            t = time.monotonic()
-            update = _sample_update(env, model, baseline, learner, bank)
-            torch.cuda.synchronize(device)
-            duration = time.monotonic() - t
-            free_after, _ = torch.cuda.mem_get_info(device)
-        finally:
-            env.close()
-    del env, model, baseline, learner, bank
-    release_host_memory()
-    torch.cuda.empty_cache()
-    atomic_json(destination, dict(passed=True, manifest_sha256=sha256(output/'manifest.json'),
-                                  stage='C', samples=update['samples'], losses=update['losses'],
-                                  total_seconds=time.monotonic()-start, rollout_and_update_seconds=duration,
-                                  samples_per_second=update['samples']/duration, gpu_total_bytes=total,
-                                  free_bytes_before=free_before, free_bytes_after=free_after,
-                                  resource_report=monitor.summary()))
+def _preflight(output, device):
+    path = output/'preflight.json'
+    if not path.exists():
+        _worker(output, device, 'preflight')
+    report = _read(path)
+    if (report['manifest_sha256'] != sha256(output/'manifest.json') or not report['passed']
+            or len(report['cycles']) != 3):
+        raise ValueError('incomplete or mismatched P2 preflight')
 
 
 def _publish_update(output, progress, ledger):
@@ -177,33 +177,19 @@ def _snapshot(path, run_id, model, learner, bank, progress):
                      progress=progress))
 
 
-def _diagnostic(output, run_id, latest, rounds, model, baseline, config, device, eval_n):
-    from .p2_eval import evaluate_diagnostic
+def _diagnostic(output, run_id, latest, rounds, device):
     path = output/'diagnostics'/f'{rounds:06d}.json'
-    checkpoint_sha = sha256(latest)
-    if path.exists():
-        report = _read(path)
-        if report['checkpoint_sha256'] != checkpoint_sha or report['manifest_sha256'] != run_id:
-            raise ValueError('cached P2 diagnostic differs from the committed round')
-        return
-    state = rng_state()
-    try:
-        report = evaluate_diagnostic(model, baseline, config, device, eval_n, output/'eval_cache', rounds)
-    finally:
-        restore_rng(state)
-    atomic_json(path, dict(report, checkpoint_sha256=checkpoint_sha, manifest_sha256=run_id))
+    digest = sha256(latest)
+    if not path.exists():
+        _worker(output, device, 'diagnostic', rounds, digest)
+    report = _read(path)
+    if report['checkpoint_sha256'] != digest or report['manifest_sha256'] != run_id:
+        raise ValueError('cached P2 diagnostic differs from the committed round')
 
 
-def _evaluate(output, stage, final, model, baseline, context, device, eval_n, gate_dir, config):
-    from .p2_eval import evaluate_gate
-    # Camera, randomization and evaluation seeds are independent of the next training update.
-    generator_state = rng_state()
-    try:
-        result = evaluate_gate(actor=model, baseline=baseline, stage=stage, final=final, device=device,
-                               num_envs=eval_n, output_dir=gate_dir/('final' if final else 'development'), config=config,
-                               p1_root=context['p1_root'], cache_dir=output/'eval_cache')
-    finally:
-        restore_rng(generator_state)
+def _evaluate(output, stage, final, device, gate_dir, digest):
+    _worker(output, device, 'final' if final else 'gate', stage, gate_dir, digest)
+    result = _read(gate_dir/('final' if final else 'development')/'evaluation.json')
     if not isinstance(result['passed'], bool) or not math.isfinite(result['score']):
         raise ValueError('invalid P2 gate verdict')
     return result
@@ -225,7 +211,7 @@ def _terminal(output, manifest_sha, progress, model, context):
     return passed
 
 
-def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n=100, seed=42, config_path=None):
+def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS, eval_n=100, seed=42, config_path=None):
     from .p2_env import P2Env, STAGES
     curriculum = STAGES
     if config_path is not None:
@@ -235,11 +221,13 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
     output = Path(output).resolve()
     if num_envs < 10 or eval_n < 1:
         raise ValueError('P2 needs at least ten training environments and a positive evaluation batch size')
-    manifest = dict(schema=SCHEMA, source=code_fingerprint(), p1_checkpoint=str(checkpoint),
+    limits, gates, diagnostics = schedule(num_envs)
+    focus = context.get('focus')
+    manifest = dict(p1_root=str(context['p1_root']), focus=focus, schema=SCHEMA, source=code_fingerprint(), p1_checkpoint=str(checkpoint),
                     p1_sha256=context['checkpoint_sha256'], certificate_sha256=context['certificate_sha256'],
                     acceptance_event=context['acceptance_event'], seed=seed, num_envs=num_envs,
-                    eval_batch=eval_n, rollout=spec.ROLLOUT, round_limits=STAGE_LIMITS,
-                    gate_interval=GATE_INTERVAL, diagnostic_rounds=DIAGNOSTIC_ROUNDS, curriculum={k:asdict(v) for k,v in curriculum.items()})
+                    eval_batch=eval_n, rollout=spec.ROLLOUT, round_limits=limits,
+                    gate_rounds=gates, diagnostic_rounds=diagnostics, curriculum={k:asdict(v) for k,v in curriculum.items()})
     # Normalize tuples from dataclasses to their persisted JSON form.
     _write_once(output/'manifest.json', json.loads(json.dumps(manifest)))
     run_id = sha256(output/'manifest.json')
@@ -249,7 +237,7 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
             raise ValueError('existing P2 result belongs to a different run')
         return result['passed']
 
-    _preflight(checkpoint, manifest, device, output, curriculum['C'])
+    _preflight(output, device)
     seed_all(seed)
     model, baseline, learner, bank = _start_models(checkpoint, device, seed)
     ledger = BudgetLedger(output/'training_costs.jsonl')
@@ -275,10 +263,9 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
         while progress['phase'] in ('train','gate','final'):
             stage, phase = progress['stage'], progress['phase']
             if phase == 'train':
-                if stage == 'A' and progress['round'] in DIAGNOSTIC_ROUNDS:
-                    _diagnostic(output, run_id, latest, progress['round'], model, baseline,
-                                curriculum[stage], device, eval_n)
-                cap = STAGE_LIMITS[stage] * num_envs * spec.ROLLOUT
+                if stage == 'A' and progress['round'] in diagnostics:
+                    _diagnostic(output, run_id, latest, progress['round'], device)
+                cap = limits[stage] * num_envs * spec.ROLLOUT
                 charged = ledger.totals().get('P2-'+stage+':PPO', 0)
                 if charged + num_envs * spec.ROLLOUT > cap:
                     progress.update(phase='exhausted', reason='stage physical budget exhausted')
@@ -289,7 +276,7 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
                     # random streams continue; delayed observations never cross resets.
                     previous_rng = rng_state()
                     env = P2Env(stage=stage, mode='train', num_envs=num_envs, device=device, seed=seed,
-                                config=curriculum[stage])
+                                config=curriculum[stage], max_stairs=focus and focus['max_stairs'])
                     if progress['env_state'] is not None:
                         env.load_state_dict(progress['env_state'])
                     restore_rng(previous_rng)
@@ -298,18 +285,15 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
                 progress['total_round'] += 1
                 row.update(stage=stage, round=progress['round'], total_round=progress['total_round'])
                 progress.update(last_update=row, env_state=env.state_dict())
-                if progress['round'] % GATE_INTERVAL == 0:
+                if progress['round'] in gates[stage]:
                     progress['phase'] = 'gate'
                 _snapshot(latest, run_id, model, learner, bank, progress)
                 _publish_update(output, progress, ledger)
                 print(json.dumps(row), flush=True)
                 continue
 
-            if env is not None:
-                env.close()
-                env = None
-                release_host_memory()
-                torch.cuda.empty_cache()
+            # Pause the resident trainer. Each evaluator owns a disposable CUDA context.
+            torch.cuda.empty_cache()
             gate_dir = output/'gates'/stage/f'{progress["round"]:06d}'
             gate_dir.mkdir(parents=True, exist_ok=True)
             candidate = gate_dir/'candidate.pt'
@@ -328,8 +312,7 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
                 if result['checkpoint_sha256'] != digest or result['manifest_sha256'] != run_id:
                     raise ValueError('cached gate does not match candidate and curriculum')
             else:
-                result = _evaluate(output, stage, phase=='final', model, baseline, context, device, eval_n,
-                                   gate_dir, curriculum[stage])
+                result = _evaluate(output, stage, phase=='final', device, gate_dir, digest)
                 result = dict(result, checkpoint_sha256=digest, manifest_sha256=run_id)
                 atomic_json(report_path, result)
             record = dict(checkpoint=str(candidate), sha256=digest, report=str(report_path), score=result['score'])
@@ -339,8 +322,13 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=8096, eval_n
             else:
                 if stage not in progress['best'] or record['score'] > progress['best'][stage]['score']:
                     progress['best'][stage] = record
-                next_stage, stage_round, next_phase = _next_after_gate(stage, progress['round'], result['passed'])
+                next_stage, stage_round, next_phase = _next_after_gate(stage, progress['round'], result['passed'], limits)
                 if next_stage != stage:
+                    if env is not None:
+                        env.close()
+                        env = None
+                        release_host_memory()
+                        torch.cuda.empty_cache()
                     progress['env_state'] = None
                 progress.update(stage=next_stage, round=stage_round, phase=next_phase)
             _snapshot(latest, run_id, model, learner, bank, progress)
@@ -355,19 +343,23 @@ def main():
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--device', default='cuda:0')
-    parser.add_argument('--num-envs', type=int, default=8096)
+    parser.add_argument('--num-envs', type=int, default=DEFAULT_ENVS)
     parser.add_argument('--eval-batch', type=int, default=100)
     parser.add_argument('--config', type=Path, help='JSON dynamics, latency and map error profiles keyed by A, B and C')
-    parser.add_argument('--approved-aggregate-result', type=Path,
+    acceptance = parser.add_mutually_exclusive_group()
+    acceptance.add_argument('--focus-certificate', type=Path)
+    acceptance.add_argument('--approved-aggregate-result', type=Path,
                         help='Operator-approved completed P1 evaluation for this checkpoint')
     args = parser.parse_args()
-    from .p2_handoff import verify_accepted
+    from .p2_handoff import verify_accepted, verify_focus
     from scripts.run_main_with_watchdog import install_capture_guard
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir/'train.lock').open('a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         checkpoint = args.checkpoint.resolve()
-        if args.approved_aggregate_result:
+        if args.focus_certificate:
+            context = verify_focus(checkpoint, args.focus_certificate)
+        elif args.approved_aggregate_result:
             result_path = args.approved_aggregate_result.resolve()
             result = _read(result_path)
             digest = sha256(checkpoint)

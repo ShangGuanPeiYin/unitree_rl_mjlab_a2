@@ -4,16 +4,17 @@ from collections import defaultdict
 from contextlib import contextmanager
 import fcntl
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import subprocess
 import sys
-from unittest.mock import patch
 
 import torch
 
 from src.tasks.velocity.v10 import cases, p2_eval, spec
-from src.tasks.velocity.v10.checkpoint import atomic_json, sha256, state_fingerprint
-from src.tasks.velocity.v10.evaluation import grade_absolute_group, grade_group
+from src.tasks.velocity.v10.checkpoint import atomic_json, checkpoint_validate, release_host_memory, sha256, state_fingerprint
+from src.tasks.velocity.v10.evaluation import SCORING_VERSION, grade_absolute_group, grade_group
 from src.tasks.velocity.v10.identity import code_fingerprint
 from src.tasks.velocity.v10.model import V10ActorCritic
 from src.tasks.velocity.v10.setup_execution import checked
@@ -69,21 +70,36 @@ def teacher_groups(profile, suite):
     return result
 
 
-def evaluate(run, config, checkpoint, number):
+def evaluate(run, config, checkpoint, number, output, *, cached_a_sha=None, suites=('A', 'B', 'PPO_FINAL')):
+    source = code_fingerprint()
+    digest = sha256(checkpoint)
+    if not cached_a_sha and config['source'] != source:
+        raise ValueError('source changed')
+    old_a = run/'gates'/str(number)/'A.json'
+    if cached_a_sha and sha256(old_a) != cached_a_sha:
+        raise ValueError('original A report changed')
     root = Path(config['base_checkpoint']).parents[2]
     profile = read(root.parent/'execution_profile_N8096.json')
     state = torch.load(checkpoint, weights_only=False, map_location='cpu', mmap=True)
+    checkpoint_validate(state, num_envs=config['num_envs'], physical_sha256=config['physical_sha256'],
+                        expected_code_sha256=config['source'])
     if (state['extra']['p1_focus'] != dict(round=number, manifest_sha256=sha256(run/'manifest.json'))
-            or state['physical_sha256'] != profile['physical_sha256']):
+            or state['physical_sha256'] != profile['physical_sha256']
+            or state['physical_sha256'] != config['physical_sha256']
+            or state['course'] != 'P1' or state['rounds']['PPO'] != config.get('ppo_offset', 250)+number):
         raise ValueError('candidate provenance differs')
     models = {}
     for role, key in [('candidate', 'model'), ('dagger', 'keep')]:
         model = V10ActorCritic()
         model.load_state_dict(state[key])
-        models[role] = model.to('cuda:0').eval().requires_grad_(False)
+        models[role] = model.eval().requires_grad_(False)
     del state
-    digest = sha256(checkpoint)
-    for suite in ('A', 'B', 'PPO_FINAL'):
+    for suite in suites:
+        cached = suite == 'A' and cached_a_sha
+        print(f'P1 round={number} {suite} pid={os.getpid()} cached={bool(cached)}', flush=True)
+        if not cached:
+            for model in models.values():
+                model.to('cuda:0')
         final = suite == 'PPO_FINAL'
         frozen = read(root/'frozen'/f'PPO_{suite}.json')
         if cases.digest(frozen['cases']) != frozen['sha256']:
@@ -93,17 +109,22 @@ def evaluate(run, config, checkpoint, number):
             raise ValueError('unexpected acceptance suite dimensions')
         size = 100 if final else 20
         suite_hash = cases.digest(manifest)
-        report = run/'gates'/str(number)/(suite+'.json')
+        if cached:
+            old = read(old_a)
+            if old['checkpoint_sha256'] != digest or old['suite_sha256'] != suite_hash:
+                raise ValueError('A cache does not match selected checkpoint and suite')
+        report = output/'gates'/str(number)/(suite+'.json')
         if report.exists():
             prior = read(report)
-            if prior['checkpoint_sha256'] != digest or prior['suite_sha256'] != suite_hash:
+            if (prior['checkpoint_sha256'] != digest or prior['suite_sha256'] != suite_hash
+                    or prior['source'] != source or prior['scoring'] != SCORING_VERSION):
                 raise ValueError('gate report provenance differs')
             if not prior['passed']:
                 return None
             if len(prior['groups']) != 145:
                 raise ValueError('incomplete passing report')
             continue
-        previous = run/'gates'/str(number-25)/(suite+'.json')
+        previous = output/'gates'/str(number-25)/(suite+'.json')
         old_grades = read(previous)['groups'] if previous.exists() else {}
         batches = [(i, manifest[i:i+size]) for i in range(0, len(manifest), size)]
         # Try previously failed groups first. Offsets and physics batches stay fixed.
@@ -113,12 +134,13 @@ def evaluate(run, config, checkpoint, number):
         folders = {}
         for role, model in models.items():
             key = cases.digest(dict(domain=None, weights=state_fingerprint(model.state_dict()),
-                                    source=config['source'], manifest=suite_hash, stage=None,
+                                    source=config['source'] if cached else source, manifest=suite_hash, stage=None,
                                     mode='nominal', batch_size=size, seed=spec.SEED))
-            folders[role] = run/'sequence_cache'/key
+            folders[role] = (run if cached else output)/'sequence_cache'/key
         teachers = teacher_groups(profile, suite)
         grades, dagger, candidates = {}, {}, {}
         passed = True
+        warnings = 0
         for offset, batch in sorted(batches, key=priority):
             key = batch[0]['group_id']
             if any(c['group_id'] != key for c in batch):
@@ -132,93 +154,125 @@ def evaluate(run, config, checkpoint, number):
                     if cases.digest(rows) != entry['digest']:
                         raise ValueError('damaged evaluation cache')
                 else:
+                    if cached:
+                        raise ValueError(f'missing original measurement {path}')
+                    print(f'{suite} {len(grades)+1}/145 {role} {batch[0]["task"]} offset={offset}', flush=True)
                     rows = p2_eval._evaluate_batch(model, batch, None, 'nominal', 'cuda:0', None)
+                    release_host_memory()
+                    torch.cuda.empty_cache()
                     atomic_json(path, dict(rows=rows, digest=cases.digest(rows)))
                 if [r['case_sha256'] for r in rows] != [c['case_sha256'] for c in batch]:
                     raise ValueError('evaluation batch mismatch')
+                if any(r['group_id'] != key for r in rows):
+                    raise ValueError('evaluation group mismatch')
                 measured[role] = rows
             dagger[key] = measured['dagger']
             candidates[offset] = measured['candidate']
             grades.update(compare(batch, measured['candidate'], dagger, teachers, final))
+            warnings += sum(len(check.get('warnings', [])) for check in grades[key])
             if any(not check['passed'] for check in grades[key]):
+                print(f'{suite} hard failure {key} {grades[key]}', flush=True)
                 passed = False
                 break
+        rows = [r for i in sorted(candidates) for r in candidates[i]]
+        if cached and rows != old['candidate']:
+            raise ValueError('A candidate cache differs from original measurements')
+        print(f"{suite} passed={passed} groups={len(grades)}/145 successes={sum(r['passed'] for r in rows)}/{len(rows)} warnings={warnings}", flush=True)
         atomic_json(report, dict(checkpoint_sha256=digest, passed=passed, groups=grades,
+                                 scoring=SCORING_VERSION, source=source, warnings=warnings,
+                                 original_report_sha256=cached or None,
                                  planned_groups=145, evaluated_groups=len(grades),
                                  suite_sha256=suite_hash, dagger=dagger if final else {},
-                                 candidate=[r for i in sorted(candidates) for r in candidates[i]]))
+                                 candidate=rows))
         if not passed:
             return None
     return report
 
 
-def run_sequence(run):
+def _grade(run, config, checkpoint, number, output, cached_a_sha):
     from scripts.run_main_with_watchdog import install_capture_guard
     install_capture_guard()
+    final = evaluate(run, config, checkpoint, number, output, cached_a_sha=cached_a_sha)
+    if final is None:
+        raise SystemExit(2)
+    reports = {suite: sha256(final.parent/(suite+'.json')) for suite in ('A', 'B', 'PPO_FINAL')}
+    atomic_json(output/'focus_acceptance.json',
+                dict(round=number, manifest_sha256=sha256(run/'manifest.json'), source=code_fingerprint(),
+                     scoring=SCORING_VERSION, checkpoint_sha256=sha256(checkpoint), max_stairs=20, reports=reports))
+
+
+def run_sequence(run, output, p2_output, regrade):
+    from src.tasks.velocity.v10.p1_focus_train import _train, MAX_ROUNDS
     config = read(run/'manifest.json')
-    if config['source'] != code_fingerprint():
-        raise ValueError('training source changed')
-    status = run/'sequence_status.json'
-    for n in range(50, 251, 25):
-        checkpoint = run/f'P1_focus_{n:06d}.pt'
-        atomic_json(status, dict(phase='waiting_for_training', target=n))
-        with lock(run/'focus.lock', wait=True):
-            pass
-        if not checkpoint.exists():
-            subprocess.run([sys.executable, '-u', '-m', 'src.tasks.velocity.v10.p1_focus_train',
-                            '--checkpoint', config['base_checkpoint'], '--approval', config['approval'],
-                            '--initial-weights', config['initial_weights'], '--output-dir', str(run),
-                            '--num-envs', str(config['num_envs']), '--stop-round', str(n)], check=True)
-        atomic_json(status, dict(phase='evaluating', round=n))
-        final = evaluate(run, config, checkpoint, n)
-        if final:
-            from src.tasks.velocity.v10.p2_train import train
-            output = run.parent/(run.name+'_p2')
-            output.mkdir(exist_ok=True)
-            digest = sha256(checkpoint)
-            reports = {}
-            for suite in ('A', 'B', 'PPO_FINAL'):
-                path = final.parent/(suite+'.json')
-                report = read(path)
-                if report['checkpoint_sha256'] != digest or not report['passed'] or len(report['groups']) != 145:
-                    raise ValueError('missing matching 20-step acceptance evidence')
-                reports[suite] = sha256(path)
-            certificate = run/'focus_acceptance.json'
-            atomic_json(certificate, dict(round=n, manifest_sha256=sha256(run/'manifest.json'),
-                                          checkpoint_sha256=digest, max_stairs=20, reports=reports))
-            context = dict(p1_root=str(run), checkpoint_sha256=digest,
-                           certificate_sha256=sha256(certificate), acceptance_event='focus20:'+sha256(certificate))
+    status = output/'sequence_status.json'
+    accepted = None
 
-            def final_reference(manifest, rows, _root):
-                if sha256(final) != reports['PPO_FINAL']:
-                    raise ValueError('accepted final reference changed')
-                reference = read(final)
-                if cases.digest(manifest) != reference['suite_sha256']:
-                    raise ValueError('P2 nominal suite differs from accepted P1 scope')
-                grades = compare(manifest, rows, reference['dagger'], {}, True)
-                return {k: dict(passed=all(g['passed'] for g in checks), checks=checks)
-                        for k, checks in grades.items()}
+    def grade(n, checkpoint):
+        nonlocal accepted
+        if n < 50 or n % 25:
+            return False
+        atomic_json(status, dict(phase='evaluating', round=n, checkpoint=str(checkpoint)))
+        worker = multiprocessing.get_context('spawn').Process(
+            target=_grade, args=(run, config, checkpoint, n, output, regrade and regrade[1]))
+        worker.start()
+        worker.join()
+        if worker.exitcode == 2:
+            atomic_json(status, dict(phase='rejected' if regrade else 'training', round=n))
+            return False
+        if worker.exitcode:
+            raise RuntimeError(f'P1 grading worker exited {worker.exitcode}')
+        accepted = checkpoint
+        return True
 
-            original_groups = cases.groups
-            atomic_json(status, dict(phase='P2', accepted_round=n, output=str(output)))
-            with lock(output/'train.lock'), patch.object(cases, 'groups', lambda course: limited(original_groups(course))), patch.object(p2_eval, '_formal_nominal', final_reference):
-                passed = train(checkpoint, output, context, num_envs=config['num_envs'])
-            atomic_json(status, dict(phase='P2_finished', accepted_round=n, passed=passed))
-            return
-    atomic_json(status, dict(phase='P1_budget_exhausted', round=250))
+    with lock(run/'focus.lock', wait=True):
+        if regrade:
+            checkpoint = run/'P1_focus_000050.pt'
+            if sha256(checkpoint) != regrade[0]:
+                raise ValueError('round 50 checkpoint changed')
+            grade(50, checkpoint)
+        else:
+            from scripts.run_main_with_watchdog import install_capture_guard
+            install_capture_guard()
+            if config['source'] != code_fingerprint():
+                raise ValueError('training source changed')
+            n = read(run/'latest.json')['round'] if (run/'latest.json').exists() else 0
+            if not grade(n, run/f'P1_focus_{n:06d}.pt'):
+                _train(run, config, MAX_ROUNDS, 'cuda:0', on_checkpoint=grade)
+            if not accepted:
+                atomic_json(status, dict(phase='P1_budget_exhausted', round=MAX_ROUNDS))
+    if not accepted:
+        return 2
+    # The grading process (including all Warp graphs) has exited before P2 starts.
+    atomic_json(status, dict(phase='P2', checkpoint=str(accepted), output=str(p2_output)))
+    result = subprocess.run([sys.executable, '-u', '-m', 'src.tasks.velocity.v10.p2_train',
+                             '--checkpoint', str(accepted), '--output-dir', str(p2_output),
+                             '--focus-certificate', str(output/'focus_acceptance.json'), '--num-envs', '4096'])
+    if result.returncode not in (0, 2):
+        result.check_returncode()
+    atomic_json(status, dict(phase='P2_finished', passed=result.returncode == 0, output=str(p2_output)))
+    return result.returncode
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path)
-    parser.add_argument('--approved-run-sha256', required=True, help='Approved 20-step curriculum manifest')
+    parser.add_argument('--approved-run-sha256', required=True)
+    parser.add_argument('--regrade-50', nargs=2, metavar=('CHECKPOINT_SHA256', 'ORIGINAL_A_SHA256'))
+    parser.add_argument('--output-dir', type=Path)
+    parser.add_argument('--p2-output-dir', type=Path)
     args = parser.parse_args()
     run = args.run.resolve()
+    output = args.output_dir.resolve() if args.output_dir else run
+    p2_output = args.p2_output_dir.resolve() if args.p2_output_dir else output.with_name(output.name+'_p2')
+    if bool(args.regrade_50) != (output != run) or p2_output in (run, output):
+        parser.error('use a separate output directory for regrading and another for P2')
     if sha256(run/'manifest.json') != args.approved_run_sha256:
         parser.error('approval does not match the selected run')
-    with lock(run/'sequence.lock'):
+    output.mkdir(parents=True, exist_ok=True)
+    with lock(output/'sequence.lock'):
+        (output/'pipeline.pid').write_text(str(os.getpid())+'\n')
         try:
-            run_sequence(run)
+            raise SystemExit(run_sequence(run, output, p2_output, args.regrade_50))
         except Exception as exc:
-            atomic_json(run/'sequence_status.json', dict(phase='error', error=repr(exc)))
+            atomic_json(output/'sequence_status.json', dict(phase='error', error=repr(exc)))
             raise

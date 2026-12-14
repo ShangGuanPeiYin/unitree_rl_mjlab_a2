@@ -9,6 +9,7 @@ def code_fingerprint(root=spec.ROOT):
     # Include actual reused asset/config/map/contact/model code, including existing dirty bytes.
     files=set((root/'src').rglob('*.py'))
     files.update((root/'scripts').glob('*a2_v10*.py'))
+    files.update((root/'scripts').glob('p1_focus_sequence.py'))
     files.update((root/'tests').glob('test_v10*.py'))
     digest=hashlib.sha256()
     for path in sorted(files,key=lambda p:p.relative_to(root).as_posix()):

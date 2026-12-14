@@ -92,7 +92,7 @@ def _resume(output, manifest, run_id, ledger):
     return state, n
 
 
-def _train(output, manifest, stop_round, device):
+def _train(output, manifest, stop_round, device, on_checkpoint=None):
     from .env import V10Env
     run_id = sha256(output/'manifest.json')
     ledger = BudgetLedger(output/'learning_costs.jsonl')
@@ -148,6 +148,9 @@ def _train(output, manifest, stop_round, device):
                 extra['p1_focus'] = dict(manifest_sha256=run_id, round=n)
                 digest = save_worker(path, model, learner, bank, env, ledger, rounds, physics, keep, extra)
                 atomic_json(output/'latest.json', dict(round=n, sha256=digest))
+                # Synchronous child grading pauses this live environment without resetting it.
+                if on_checkpoint is not None and on_checkpoint(n, path):
+                    return dict(round=n, checkpoint=str(path))
         return dict(round=stop_round, checkpoint=str(path))
     finally:
         env.close()

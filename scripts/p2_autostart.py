@@ -56,7 +56,7 @@ def main(argv=None):
     parser.add_argument('--p1-repo', required=True, type=Path)
     parser.add_argument('--p1-run', required=True, type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
-    parser.add_argument('--num-envs', type=int, default=8096)
+    parser.add_argument('--num-envs', type=int, default=4096)
     parser.add_argument('--min-free-mib', type=int, default=12000,
                         help='Scheduling floor; the real full-size preflight checks fit.')
     args = parser.parse_args(argv)

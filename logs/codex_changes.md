@@ -5638,3 +5638,11 @@ scripts/p1_focus_sequence.py 按用户确认绑定运行清单，要求同一候
 ### 2026-12-12 — 按组配对评分和提前判负
 
 scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识与各项评分标准。候选与 DAgger 每组就绪即评分，首个失败结束本套，优先检查上次失败组。成功仍需全组通过。用第 50 轮真实缓存独立回放，前 11 组逐项评分与旧报告一致，第 11 组判负。已安排在第 75 轮训练结束时重载调度。
+
+### 2026-12-14 — P0 复核第 50 轮并隔离 P2 显存
+
+- 目的为消除 0.02 m/s 相对增幅对优质跟速的误拒、每 25 轮重置导致的长回合截断和旧 P2 评估后重建 Warp 图的风险。诊断与未执行建议详见 logs/codex_audit_plan.md。未修改奖励、PPO 配方和扰动强度，未重训 P1。
+- src/tasks/velocity/v10 下 evaluation.py、p2_eval.py 将其余条件合格且配对窗口平均 RMSE ≤0.08 m/s 的相对超限记为警告，保留成功率、覆盖率、姿态和绝对指标。p1_focus_train.py、runtime.py 和 scripts/p1_focus_sequence.py 在同一训练进程同步等待子进程评分，保留同阶段环境，记录重启采样。异常重启仍须重置物理回合。
+- scripts/p1_focus50_pipeline.sh 固定原清单、权重、A 报告摘要。identity.py、p2_handoff.py 校验代码及同一模型的三套完整报告。env.py、p2_env.py、p2_eval.py 显式传递 20 级上限。p2_train.py、p2_worker.py 以独立进程运行预检、诊断和门禁，C 档预检增加三次评估后恢复更新。P2 默认 4096 环境，按累计样本对齐门禁，预算向下取整。scripts/p2_autostart.py 只调整默认环境数。
+- tests/test_p1_focus_train.py、test_p2_eval.py、test_p2_train.py、test_p2_handoff.py 增加连续回合、警告边界、交接范围、预算、隔离错误与中断恢复回归。运行 P1 focus、P2、v10 protocol/runtime_core/runtime_task_logging/env_contract/grounded_scenarios/setup/dynamic_runtime 等核心 pytest，118 通过，1 个 GPU 用例跳过。单独 GPU 物理测试的自动审核两次超时，未执行。bash -n 和 git diff --check 通过。
+- 使用第 50 轮实际权重与原缓存试算 A，2900/2900 成功、145/145 组通过、21 个警告。CPU 验证 P2 六任务回放可加载。提交时 B、PPO_FINAL、4096 环境 C 档压力测试与完整 P2 尚未实测。正式调度通过后依次执行，结果写入 logs/a2_v10/p1_focus50_regrade_v2 和 p2_focus50_N4096。

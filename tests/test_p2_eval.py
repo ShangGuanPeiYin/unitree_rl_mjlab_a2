@@ -117,3 +117,33 @@ def test_measure_reuses_exact_domain_and_differentiates_other_ranges(tmp_path, m
     for config in (cfg,cfg,replace(cfg,mass_fraction=.35)):
         p2_eval._measure(model, manifest, 'C', 'perturbed', 'cpu', 1, tmp_path, config)
     assert calls == [cfg,replace(cfg,mass_fraction=.35)]
+
+
+def test_rmse_warning_requires_success_and_coverage():
+    from src.tasks.velocity.v10.evaluation import grade_group
+    from src.tasks.velocity.v10.p2_eval import _nominal_grades
+
+    def rows(speed, size):
+        return [dict(case_sha256=str(i), group_id='g', passed=True, expected_windows=['walk'],
+                     windows={'walk':dict(rmse=speed, pitch_rms=1.)}) for i in range(size)]
+    for final, n in [(False, 20), (True, 100)]:
+        ref = rows(.038, n)
+        for value in (.069, .08):
+            candidate = rows(value, n)
+            grade = grade_group(candidate, ref, final=final)
+            assert grade['passed'] and grade['warnings'] == ['relative_metric:walk:rmse']
+            if final:
+                nominal = _nominal_grades(candidate, candidate, {'g':ref})['g']
+                assert nominal['passed'] and nominal['warnings'] == grade['warnings']
+        assert not grade_group(rows(.08001, n), ref, final=final)['passed']
+        for failure in ('pitch', 'coverage', 'success'):
+            candidate = rows(.069, n)
+            for row in candidate[:6]:
+                if failure == 'pitch':
+                    row['windows']['walk']['pitch_rms'] = 20.
+                elif failure == 'coverage':
+                    row['windows'] = {}
+                else:
+                    row['passed'] = False
+            grade = grade_group(candidate, ref, final=final)
+            assert not grade['passed'] and not grade['warnings']
