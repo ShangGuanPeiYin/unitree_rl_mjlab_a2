@@ -5596,6 +5596,18 @@ H00_A上行三速各5共15例，valid15/invalid0/error0、success0/failure15（t
 - 工程短测：另从502模型运行24环境×48步×11轮，共12672工程样本，19个回合结束/重置，覆盖16维上下文、有限值PPO与强制motor_level=1的DOWN/ROUGH路径；只修改内存模型，不写正式进度、不当作自然晋级。逐PID显存峰值830MiB，退出0，源500/502与代码身份均再次核验不变。评价累计charged23484919/executed23484899，历史uncertain20不变；engineering累计456576，无新增uncertain。
 - 证据与边界：新目录recovery_acceptance/engineering.json、arms/heuristic/metrics.jsonl；/tmp/a2_recovery{501,502,_engineering}.memory.json、/tmp/a2_recovery_v1_final_tests.log。当前命令从503继续，下一完整dev为600。没有执行新策略完整开发/最终验收或长期收敛测试，不宣称弱技能已学会。验收进程已退出，未自动启动长训练，GPU0/main未改，权重及运行产物不入Git。
 
+## 2026-12-05 19:58:46 A2 多技能第 773 轮效果视频
+
+**目的**　录制 A2 多技能 recovery-v1 的第 773 轮 heuristic 策略，为上楼与平地指令跟踪、停车表现提供可直接播放的实测视频。
+
+**文件与生成内容**　训练项目 `/home/xingshenxu/research/unitree_rl_mjlab_a2_multiskill` 的 `logs/a2_multiskill/recovery_v1_N4096_heuristic_from500/replays/round_000773_YYGprTHz/` 新增四个原生回放（up、forward、reverse、stop）的固定案例、MP4、逐步轨迹、姿态、模型和评估报告，成片为同目录 `A2_multiskill_round_000773.mp4`。本机交付路径为 `/home/xxs/Videos/A2_multiskill_round_000773.mp4`。原生回放向运行目录的 `evaluation_costs.jsonl` 追加 4,113 个已执行样本，并生成对应的 `logs/cuda_capture_guard/` 运行凭据。
+
+**录制设置与理由**　检查点 `round_000773_000.pt` 的 SHA-256 为 `6c19ad3a7c38e1464f7dc7d2a9f2fc8799215bd4afb105cfd747f938d9207878`，项目训练和回放代码指纹一致（`1ac26ba607b4084b21753d62ec034b1ca601b9f2880f649100c6032bb0f2e719`）。选用 A/0 开发用例，种子 42、用例索引 0、每项 1 个独立环境和 1 个完整回合，策略以确定性动作推理，使用原样配对的 heuristic 感知（alpha=1）。原生复位包含用例固定的初始状态偏移，地图延迟、漂移和丢失率均为零。四段均保留首次终止前的真实轨迹，再定格 3 秒；中文章节、动作阶段和逐帧机体朝向坐标系纵向指令/实测速度有助于观察跟踪偏差。录制进程在 GPU 1 上临时加载与 580.178.04 内核匹配的用户态库并使用 NVIDIA EGL。
+
+**实际结果**　上楼指令 +0.50 m/s，10 级、级高 0.20 m、踏面深 0.20 m、宽 1.20 m，7.26 秒到顶并通过。平地前进 +0.30 m/s，20 秒实际平均 +0.273 m/s，通过。平地后退 −0.50 m/s，20 秒实际平均 −0.004 m/s，方向位移和速度跟踪未达标。正向停车用例依次前进 10 秒（+0.60 m/s）、零速保持 20 秒、重新起步 5 秒；零速指令后 1.30 秒达到稳定判据，回合通过。四次回放的结果仅对应这四个案例。多种子总体成功率和实机表现未验证。
+
+**验证结果**　四份原生报告均为有效、首次终止后无复位帧。通过原生模型在各段抽查三个时刻，机器人投影均处于字幕和右侧面板之外。成片 H.264、1280×720、25 fps、2,361 帧、94.44 秒、5,525,352 字节。章节开始时间为 0.00、10.32、33.36、56.40 秒。训练机 ffprobe 计帧与本机完整解码一致，两端 SHA-256 均为 `7246e96e6ff17c1d58fb53604da3a78519390985a65fb337d308ff22f2ad81a6`。
+
 ## 2026-12-05 适配自动升级后的NVIDIA驱动环境并验收原目录续训
 - 用户要求：“按照环境修改项目，然后给我继续训练的命令”。内核580.178.04与系统580.196.07用户库不匹配，原774轮保存前NVML失败；原773检查点完整，失败轮已消耗费用保留。
 - 文件：新增scripts/with_matched_cuda_driver.py、scripts/nvidia_runtime_580.178.04.json、tests/test_matched_cuda_driver.py；更新R4运行/验证文档及本条日志。没有修改训练src、原CLI、模型、任务、奖励、评估或已绑定源码身份。
@@ -5699,3 +5711,9 @@ rewards.py、environment.py、common/physics.py 实现动作时航向系速度�
 验证。a2 环境 pytest -q tests 全部 74 项通过（WYS 28 项），仅 torch.jit 弃用告警。RTX 4090 GPU 0 的 32 环境短测通过 FPM、适配、PPO、保存重载、随机化及五类任务运行检查。首轮因并行编辑触发保存指纹保护，固定源码后重跑通过。PPO loss 5.929835，KL 0.125437，累计优化步 24。相同 32 条平地工程轨迹各 24 步，两批 16 用时 10.153 s，一批 32 用时 4.392 s，2.31 倍，合计记账和执行 1536，未决 0。仅比较短测，未跑完整开发集、最终验收、80 环境吞吐或 8096 长训练。
 
 补充实测。已评估 R100/FPM v4 策略在 32 环境连续运行 580 步，共 18560 样本，无重置。16 个 STOP 均按第 150、250、550 步依次切到 DECEL、HOLD、RESTART。第 580 步前四个重启位移为 0.134、-0.125、0.250、-0.158 m。4 个 UP 中 3 个进入 POST_WALK，1 个仍在 CLIMB。证据保留在 logs/watch_your_step/smoke_v3/，不代表站稳、3 m 重启或上楼正式验收通过。
+
+## 2026-12-14 Watch Your Step v3 正式启动前离地高度微调
+
+按审核意见将 src/tasks/velocity/watch_your_step/common/physics.py 中通用严重低姿态终止阈值从 0.16 m 降到 0.12 m，给 20 cm 台阶跨立面时的机身下沉留出余量。其余碰撞、姿态和站稳判据不变。检查 tests/test_watch_your_step.py，未发现绑定该阈值的断言。按要求一并纳入此前未暂存的 12 行第 773 轮视频记录。
+
+a2 环境运行 pytest -q tests，74 项全部通过，1 条 torch.jit 弃用警告。已核对 R100/FPM v4 交接权重 SHA-256 与指定来源一致。启动前 GPU 1 空闲 18768 MiB。此次回归未重跑完整楼梯验收，正式实验使用独立目录 logs/watch_your_step/ppo_reward_v3_from100。

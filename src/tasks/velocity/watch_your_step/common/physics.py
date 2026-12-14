@@ -545,7 +545,7 @@ class PhysicalEnvironment:
         stable = ((d.root_link_lin_vel_w.norm(dim=-1) <= .05) & (d.root_link_ang_vel_w.norm(dim=-1) <= .25) &
                   attitude_ok & (clearance >= torch.where(on_rough, .28, .30)) &
                   self.contact_state['safe_support'].all(-1) & (tangent.mean(-1) <= .05))
-        physical_failure = (body_hit | (clearance < .16) | (roll.abs() > math.radians(70)) | (pitch.abs() > math.radians(70)) |
+        physical_failure = (body_hit | (clearance < .12) | (roll.abs() > math.radians(70)) | (pitch.abs() > math.radians(70)) |
                             (d.root_link_pos_w[:, 2] < expected_h-.5) | ~bounds)
         bottom_contact = (self.contacts.bottom_force > 5.) & bottom_side
         approach_level = ((feet_local[..., 0] < 0).all(-1) & (feet_local[..., 0] >= -2).all(-1) &
