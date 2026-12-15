@@ -5646,3 +5646,9 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - scripts/p1_focus50_pipeline.sh 固定原清单、权重、A 报告摘要。identity.py、p2_handoff.py 校验代码及同一模型的三套完整报告。env.py、p2_env.py、p2_eval.py 显式传递 20 级上限。p2_train.py、p2_worker.py 以独立进程运行预检、诊断和门禁，C 档预检增加三次评估后恢复更新。P2 默认 4096 环境，按累计样本对齐门禁，预算向下取整。scripts/p2_autostart.py 只调整默认环境数。
 - tests/test_p1_focus_train.py、test_p2_eval.py、test_p2_train.py、test_p2_handoff.py 增加连续回合、警告边界、交接范围、预算、隔离错误与中断恢复回归。运行 P1 focus、P2、v10 protocol/runtime_core/runtime_task_logging/env_contract/grounded_scenarios/setup/dynamic_runtime 等核心 pytest，118 通过，1 个 GPU 用例跳过。单独 GPU 物理测试的自动审核两次超时，未执行。bash -n 和 git diff --check 通过。
 - 使用第 50 轮实际权重与原缓存试算 A，2900/2900 成功、145/145 组通过、21 个警告。CPU 验证 P2 六任务回放可加载。提交时 B、PPO_FINAL、4096 环境 C 档压力测试与完整 P2 尚未实测。正式调度通过后依次执行，结果写入 logs/a2_v10/p1_focus50_regrade_v2 和 p2_focus50_N4096。
+
+### 2026-12-15 11:35 — P1 第 50 轮 A+B 放行和 P2 启动
+
+- 用户授权跳过本次 P1 FINAL。B 报告原子写入即终止进程组 1578006，包装进程 1578001 已退出。日志已打印 PPO_FINAL 标题，未启动首批物理评估。两套均 2900/2900、145 组通过、各 21 个警告，用原 DAgger 和可用教师缓存逐组复算一致。
+- src/tasks/velocity/v10 下 p2_handoff.py、p2_train.py 增加显式授权入口、报告校验和独立凭据，保留默认严格证书路径。p2_eval.py 在 P2 终验时补测冻结 DAgger。p2_worker.py 和训练器支持按清单及源码摘要单独发布门禁进程。更新 doc/p2_robustness.md、tests/test_p2_handoff.py、tests/test_p2_train.py。
+- pytest tests/test_p2*.py 30 通过、1 项 GPU 测试跳过，CPU 实测加载检查点与六任务回放，生成 focus_ab_approval.json。隔离快照位于 logs/a2_v10/p2_focus50_N4096/trainer。nohup setsid 启动器 2099733 已在等待空闲显存，尚未验证 4096 环境预检和正式更新。

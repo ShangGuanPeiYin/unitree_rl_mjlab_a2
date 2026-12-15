@@ -225,7 +225,20 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
             rows = _measure(model, manifest, stage, mode, device, num_envs, cache_dir, config)
             comparison[name] = _summary(manifest, rows)
             if final and mode == 'nominal' and name == 'candidate':
-                if focus:
+                if focus and 'dagger_checkpoint' in focus:
+                    # A+B waiver supplies no measured FINAL reference. Evaluate
+                    # the original frozen DAgger only at the P2 nominal final.
+                    from .model import V10ActorCritic
+                    path = Path(focus['dagger_checkpoint'])
+                    if sha256(path) != focus['dagger_sha256']:
+                        raise ValueError('focus DAgger checkpoint changed')
+                    dagger = V10ActorCritic()
+                    dagger.load_state_dict(torch.load(path, weights_only=False, map_location='cpu', mmap=True)['keep'])
+                    references = defaultdict(list)
+                    for row in _measure(dagger.eval().to(device), manifest, stage, mode, device, num_envs, cache_dir, config):
+                        references[row['group_id']].append(row)
+                    formal = _nominal_grades(manifest, rows, references)
+                elif focus:
                     path = Path(focus['final_path'])
                     if sha256(path) != focus['final_sha256']:
                         raise ValueError('accepted focus reference changed')

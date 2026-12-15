@@ -95,7 +95,14 @@ def main(output, device, run_id, kind, *args):
     from scripts.run_main_with_watchdog import install_capture_guard
     output = Path(output)
     manifest = _read(output/'manifest.json')
-    if sha256(output/'manifest.json') != run_id or manifest['source'] != code_fingerprint():
+    source = manifest['source']
+    release = output/'eval_release.json'
+    if kind in ('gate', 'final') and release.exists():
+        record = _read(release)
+        if record['manifest_sha256'] != run_id:
+            raise ValueError('P2 evaluator release belongs to another run')
+        source = record['source']
+    if sha256(output/'manifest.json') != run_id or source != code_fingerprint():
         raise ValueError('P2 worker manifest or code changed')
     install_capture_guard()
     print(f'P2 {kind} pid={os.getpid()} device={device}', flush=True)
@@ -132,7 +139,7 @@ def main(output, device, run_id, kind, *args):
                            num_envs=size, output_dir=candidate.parent/('final' if final else 'development'),
                            config=config[stage], p1_root=manifest['p1_root'], cache_dir=output/'eval_cache',
                            focus=manifest['focus'])
-    print(f"P2 {stage} {kind} passed={report['passed']} score={report['score']}", flush=True)
+    print(f"P2 evaluator={source} {stage} {kind} passed={report['passed']} score={report['score']}", flush=True)
 
 
 if __name__ == '__main__':

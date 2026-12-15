@@ -46,7 +46,17 @@ def _worker(output, device, kind, *args):
     cmd = [sys.executable, '-u', '-m', 'src.tasks.velocity.v10.p2_worker',
            str(output), str(device), sha256(output/'manifest.json'), kind, *map(str, args)]
     print(f'P2 {kind} {args} starting', flush=True)
-    subprocess.run(cmd, check=True)
+    # Training and diagnostics stay on their original snapshot. Gate upgrades
+    # require an explicit release bound to this run and a frozen code digest.
+    release = output/'eval_release.json'
+    if kind in ('gate', 'final') and release.exists():
+        record = _read(release)
+        root = output/'evaluator'
+        if record['manifest_sha256'] != sha256(output/'manifest.json') or record['source'] != code_fingerprint(root):
+            raise ValueError('unverified P2 evaluator release')
+        subprocess.run(cmd, check=True, cwd=root)
+    else:
+        subprocess.run(cmd, check=True)
 
 
 
@@ -211,7 +221,7 @@ def _terminal(output, manifest_sha, progress, model, context):
     return passed
 
 
-def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS, eval_n=100, seed=42, config_path=None):
+def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS, eval_n=1024, seed=42, config_path=None):
     from .p2_env import P2Env, STAGES
     curriculum = STAGES
     if config_path is not None:
@@ -344,9 +354,11 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--num-envs', type=int, default=DEFAULT_ENVS)
-    parser.add_argument('--eval-batch', type=int, default=100)
+    parser.add_argument('--eval-num-envs', '--eval-batch', dest='eval_batch', type=int, default=1024)
     parser.add_argument('--config', type=Path, help='JSON dynamics, latency and map error profiles keyed by A, B and C')
     acceptance = parser.add_mutually_exclusive_group()
+    acceptance.add_argument('--approved-focus-ab', type=Path,
+                            help='Explicitly waive P1 FINAL using complete focused A and B reports under this run')
     acceptance.add_argument('--focus-certificate', type=Path)
     acceptance.add_argument('--approved-aggregate-result', type=Path,
                         help='Operator-approved completed P1 evaluation for this checkpoint')
@@ -357,7 +369,10 @@ def main():
     with (args.output_dir/'train.lock').open('a+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         checkpoint = args.checkpoint.resolve()
-        if args.focus_certificate:
+        if args.approved_focus_ab:
+            from .p2_handoff import approve_focus_ab
+            context = approve_focus_ab(checkpoint, args.approved_focus_ab, args.output_dir)
+        elif args.focus_certificate:
             context = verify_focus(checkpoint, args.focus_certificate)
         elif args.approved_aggregate_result:
             result_path = args.approved_aggregate_result.resolve()

@@ -40,7 +40,6 @@ def verify_accepted(checkpoint: Path):
 
 def verify_focus(checkpoint, certificate_path):
     """Bind the 20-stair P2 scope to three complete, same-policy P1 reports."""
-    from . import cases
     from .evaluation import SCORING_VERSION
     from .identity import code_fingerprint
     certificate_path = Path(certificate_path).resolve()
@@ -52,22 +51,9 @@ def verify_focus(checkpoint, certificate_path):
             or checkpoint.name != f"P1_focus_{cert['round']:06d}.pt"
             or cert['source'] != code_fingerprint() or cert['max_stairs'] != 20):
         raise ValueError('focus acceptance provenance differs')
-    for suite, size in [('A', 20), ('B', 20), ('PPO_FINAL', 100)]:
-        path = certificate_path.parent/'gates'/str(cert['round'])/(suite+'.json')
-        if sha256(path) != cert['reports'][suite]:
-            raise ValueError('focus report changed')
-        report = json.loads(path.read_text())
-        manifest = [r for r in cases.suite('PPO', suite, size) if r.get('stairs', 0) <= 20]
-        groups = {c['group_id'] for c in manifest}
-        checks = report['groups']
-        if (report['passed'] is not True or report['checkpoint_sha256'] != digest
-                or report['source'] != cert['source'] or report['scoring'] != SCORING_VERSION
-                or report['suite_sha256'] != cases.digest(manifest)
-                or len(groups) != 145 or groups != set(checks)
-                or any(len(gs) < 2 or not all(g['passed'] is True and g['denominator'] == size
-                                             for g in gs) for gs in checks.values())
-                or [r['case_sha256'] for r in report['candidate']] != [c['case_sha256'] for c in manifest]):
-            raise ValueError('missing or incomplete focus acceptance')
+    path, report, groups, manifest, _ = _verify_reports(
+        certificate_path.parent, cert, digest, [('A', 20), ('B', 20), ('PPO_FINAL', 100)])
+    size = 100
     if set(report['dagger']) != groups or any(
             [r['case_sha256'] for r in report['dagger'][manifest[i]['group_id']]]
             != [c['case_sha256'] for c in manifest[i:i+size]] for i in range(0, len(manifest), size)):
@@ -76,3 +62,64 @@ def verify_focus(checkpoint, certificate_path):
     return dict(p1_root=str(certificate_path.parent), checkpoint_sha256=digest,
                 certificate_sha256=receipt, acceptance_event='focus20:'+receipt,
                 focus=dict(max_stairs=20, final_path=str(path), final_sha256=cert['reports']['PPO_FINAL']))
+
+
+def _verify_reports(root, cert, digest, suites):
+    from . import cases
+    from .evaluation import SCORING_VERSION
+    import hashlib
+    hashes = {}
+    for suite, size in suites:
+        path = root/'gates'/str(cert['round'])/(suite+'.json')
+        data = path.read_bytes()
+        hashes[suite] = hashlib.sha256(data).hexdigest()
+        if 'reports' in cert and hashes[suite] != cert['reports'][suite]:
+            raise ValueError('focus report changed')
+        report = json.loads(data)
+        manifest = [r for r in cases.suite('PPO', suite, size) if r.get('stairs', 0) <= 20]
+        groups = {c['group_id'] for c in manifest}
+        checks = report['groups']
+        if (len(manifest) != 145 * size or report['passed'] is not True or report['checkpoint_sha256'] != digest
+                or report['source'] != cert['source'] or report['scoring'] != SCORING_VERSION
+                or report['suite_sha256'] != cases.digest(manifest)
+                or len(groups) != 145 or groups != set(checks)
+                or any(len(gs) < 2 or not all(g['passed'] is True and g['denominator'] == size
+                                             for g in gs) for gs in checks.values())
+                or any(r['group_id'] != c['group_id'] for r, c in zip(report['candidate'], manifest))
+                or [r['case_sha256'] for r in report['candidate']] != [c['case_sha256'] for c in manifest]):
+            raise ValueError('missing or incomplete focus acceptance')
+    return path, report, groups, manifest, hashes
+
+
+def approve_focus_ab(checkpoint, root, output):
+    """Explicit operator waiver for P1 FINAL. Never issue a strict certificate."""
+    from .checkpoint import atomic_json
+    from .evaluation import SCORING_VERSION
+    import torch
+    checkpoint = Path(checkpoint).resolve()
+    root = Path(root).resolve()
+    digest = sha256(checkpoint)
+    state = torch.load(checkpoint, weights_only=False, map_location='cpu', mmap=True)
+    focus = state['extra']['p1_focus']
+    number = focus['round']
+    if (state['course'] != 'P1' or checkpoint.name != f'P1_focus_{number:06d}.pt'
+            or focus['manifest_sha256'] != sha256(checkpoint.parent/'manifest.json')):
+        raise ValueError('focus checkpoint provenance differs')
+    source = json.loads((root/'gates'/str(number)/'A.json').read_text())['source']
+    if not source:
+        raise ValueError('missing focus grading source')
+    _, _, _, _, reports = _verify_reports(root, dict(round=number, source=source),
+                                          digest, [('A', 20), ('B', 20)])
+    receipt = Path(output)/'focus_ab_approval.json'
+    record = dict(**focus, checkpoint_sha256=digest, source=source, scoring=SCORING_VERSION,
+                  root=str(root), reports=reports, max_stairs=20, skipped=['PPO_FINAL'],
+                  decision='operator_approved_p2_training')
+    if receipt.exists():
+        if json.loads(receipt.read_text()) != record:
+            raise ValueError('operator-approved A+B evidence changed')
+    else:
+        atomic_json(receipt, record)
+    token = sha256(receipt)
+    return dict(p1_root=str(root), checkpoint_sha256=digest, certificate_sha256=None,
+                acceptance_event='operator_focus_ab:'+token,
+                focus=dict(max_stairs=20, dagger_checkpoint=str(checkpoint), dagger_sha256=digest))

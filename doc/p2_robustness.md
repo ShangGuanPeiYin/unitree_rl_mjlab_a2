@@ -43,3 +43,18 @@ python scripts/p2_autostart.py --p1-repo /path/to/live/p1/repo --p1-run /path/to
 - 如果出现 `needs_attention`，先检查日志并修复原因，再归档该状态文件以允许后续轮询恢复。训练预算耗尽或最终失败的实验有终局记录，后续轮询会保留该结果。
 
 部署合同沿用 50 Hz 策略、10 Hz 高度图及四个 actor 输入，明确上一条已下发动作、本体数据到达时间和地图采集时间的语义。实机端使用真实时间戳。此课程的交付为仿真验收和策略导出。
+
+## 经授权跳过 P1 终验
+
+仅在操作者明确授权后使用以下入口。默认控制器证书路径和 `--focus-certificate` 仍要求各自的完整验收链。
+
+```sh
+python -u -m src.tasks.velocity.v10.p2_train \
+  --checkpoint logs/a2_v10/p1_focus_import175/P1_focus_000050.pt \
+  --approved-focus-ab logs/a2_v10/p1_focus50_regrade_v2 \
+  --output-dir logs/a2_v10/p2_focus50_N4096 --num-envs 4096 --eval-num-envs 1024
+```
+
+A、B 必须使用同一评估源码、评分版本和检查点，分别通过冻结清单的 145 组，每组 20 例。训练目录的 `focus_ab_approval.json` 记录清单、检查点、两份报告的 SHA-256 和跳过的 PPO_FINAL。manifest 中的 `operator_focus_ab` 事件绑定该文件，不签发 P1 终验证书。训练和门禁保留最多 20 级楼梯的范围。P2 仍须通过自身全部晋级与最终验收，届时从 P1 检查点的 `keep` 加载冻结 DAgger，现场测量缺少的名义对照。
+
+4096 环境按累计样本对齐，A/B/C 最多分别训练 790、988、1185 轮，A 首次晋级门禁在第 198 轮。训练前先在 C 档做三次子进程评估及恢复更新压力测试，再回到原 P1 权重。训练和诊断使用启动时的源码快照。只有在训练目录存在 `eval_release.json` 且其中 `manifest_sha256` 和 `source` 分别匹配运行清单和 `evaluator/` 源码指纹时，后续晋级及终验才使用该独立版本。请在验证后原子发布该文件，并保留两个快照供恢复和审计。

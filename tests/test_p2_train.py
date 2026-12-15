@@ -166,3 +166,22 @@ def test_isolated_worker_error_propagates(monkeypatch, tmp_path):
     with pytest.raises(subprocess.CalledProcessError):
         train._preflight(tmp_path, 'cuda:0')
     assert not (tmp_path/'preflight.json').exists()
+
+
+def test_evaluator_release_only_changes_gates(tmp_path, monkeypatch):
+    from src.tasks.velocity.v10.checkpoint import atomic_json, sha256
+    manifest = tmp_path/'manifest.json'
+    atomic_json(manifest, {})
+    release = tmp_path/'eval_release.json'
+    root = tmp_path/'evaluator'
+    root.mkdir()
+    atomic_json(release, dict(manifest_sha256=sha256(manifest), source=train.code_fingerprint(root)))
+    calls = []
+    monkeypatch.setattr(train.subprocess, 'run', lambda cmd, **kwargs: calls.append(kwargs))
+    for kind in ('preflight', 'probe', 'diagnostic', 'gate', 'final'):
+        train._worker(tmp_path, 'cpu', kind)
+    assert calls == [dict(check=True)] * 3 + [dict(check=True, cwd=root)] * 2
+    (root/'src').mkdir()
+    (root/'src'/'changed.py').touch()
+    with pytest.raises(ValueError, match='unverified'):
+        train._worker(tmp_path, 'cpu', 'gate')

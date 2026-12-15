@@ -106,3 +106,38 @@ def test_focus_requires_three_complete_scoped_reports(tmp_path, monkeypatch):
     atomic_json(certificate, cert)
     with pytest.raises(ValueError, match='incomplete'):
         p2_handoff.verify_focus(checkpoint, certificate)
+
+
+def test_explicit_ab_waiver_binds_both_reports_without_certifying_final(tmp_path, monkeypatch):
+    import torch
+    from src.tasks.velocity.v10 import cases
+    from src.tasks.velocity.v10.evaluation import SCORING_VERSION
+    origin = tmp_path/'manifest.json'
+    atomic_json(origin, {})
+    checkpoint = tmp_path/'P1_focus_000050.pt'
+    torch.save(dict(course='P1', extra=dict(p1_focus=dict(round=50, manifest_sha256=sha256(origin)))), checkpoint)
+    digest = sha256(checkpoint)
+    def suite(course, name, size):
+        return [dict(case_sha256=f'{name}-{i}', group_id=str(i//size)) for i in range(145*size)]
+    monkeypatch.setattr(cases, 'suite', suite)
+    approve = lambda: p2_handoff.approve_focus_ab(checkpoint, tmp_path, tmp_path)
+    for name in ('A','B'):
+        rows = suite('PPO', name, 20)
+        grades = {str(i):[dict(passed=True, denominator=20)]*2 for i in range(145)}
+        path = tmp_path/'gates'/'50'/(name+'.json')
+        report = dict(checkpoint_sha256=digest, source='prior', scoring=SCORING_VERSION,
+                      suite_sha256=cases.digest(rows), passed=True, candidate=rows, groups=grades)
+        atomic_json(path, report)
+        if name == 'A':
+            with pytest.raises(FileNotFoundError):
+                approve()
+    context = approve()
+    assert context['certificate_sha256'] is None
+    assert context['focus']['dagger_sha256'] == digest
+    assert approve() == context and not (tmp_path/'focus_acceptance.json').exists()
+    atomic_json(path, dict(report, passed=False))
+    with pytest.raises(ValueError, match='incomplete'):
+        approve()
+    atomic_json(path, dict(report, warnings=0))
+    with pytest.raises(ValueError, match='evidence changed'):
+        approve()
