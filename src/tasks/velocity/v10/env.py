@@ -57,6 +57,7 @@ class V10Env:
         self.setup_enabled=setup_enabled;self.setup_tail_only=setup_tail_only;self.case_pool=case_pool;self.capture_metrics=capture_metrics
         self.auto_reset=bool(auto_reset);self.terminal_done=torch.zeros(num_envs,dtype=torch.bool,device=self.device)
         self.terminal_records={}
+        self.evaluation_only = False
         self.rng=random.Random(seed);self.fixed_cases=copy.deepcopy(cases)
         if cases is not None and len(cases)!=num_envs:raise ValueError('cases must cover every environment')
         if case_pool is not None:counts={r:(self.num_envs if r=='S_ROUTE' else 0) for r in counts}
@@ -131,6 +132,15 @@ class V10Env:
         return getattr(self.physics,name)
 
     def query_surface(self,points,tile_ids):
+        if self.evaluation_only and points.shape[0] == self.num_envs:
+            # All fixed episodes refresh their maps in lockstep. Slice by world,
+            # avoiding a CUDA nonzero/sync for each tile and each grid cell.
+            out = points.new_empty(points.shape[:-1])
+            valid = torch.empty_like(out, dtype=torch.bool)
+            for tid, ids in self.evaluation_tiles:
+                z, v = query_local(points[ids] - self.origins[tid, :2], self.terrains[tid])
+                out[ids], valid[ids] = z, v
+            return out, valid
         ids=tile_ids
         while ids.ndim<points.ndim-1:ids=ids.unsqueeze(-1)
         ids=ids.expand(points.shape[:-1]);out=torch.zeros(points.shape[:-1],device=points.device);valid=torch.zeros_like(out,dtype=torch.bool)
@@ -211,6 +221,29 @@ class V10Env:
     def reset(self):
         self._reset_ids(torch.arange(self.num_envs,device=self.device));self._build_observation(False)
         return self.observe()
+
+    def prepare_evaluation(self):
+        if self.auto_reset or self.fixed_cases is None:
+            raise ValueError('evaluation requires fixed episodes')
+        self.evaluation_only = True
+        by_tile = {}
+        for i, case in enumerate(self.fixed_cases):
+            tid = self.terrains.index(terrain_from_case(case))
+            by_tile.setdefault(tid, []).append(i)
+        self.evaluation_tiles = [(tid, torch.tensor(ids, device=self.device)) for tid, ids in by_tile.items()]
+
+    def reset_evaluation(self, batch):
+        """Reset every world, including contact, transport and task histories."""
+        if self.auto_reset or self.fixed_cases is None or len(batch) != self.num_envs:
+            raise ValueError('evaluation requires a fixed-size non-training scene')
+        if any(terrain_from_case(c) not in self.terrains for c in batch):
+            raise ValueError('incompatible evaluation terrain')
+        self.fixed_cases = list(batch)
+        self.roles = [c['task'] for c in batch]
+        self.slot_pools = self.roles.copy()
+        self.control_steps = 0
+        self.prepare_evaluation()
+        return self.reset()
 
     def _proprio(self):
         d=self.robot.data
@@ -305,9 +338,14 @@ class V10Env:
         platform_projection=torch.zeros_like(top_condition);approach_level=torch.zeros_like(top_condition)
         bounds=torch.ones_like(top_condition);route_h=torch.zeros(self.num_envs,device=self.device)
         foot_stairs=torch.zeros_like(inside)
-        for tid,t in enumerate(self.terrains):
-            mask=self.tile_ids==tid
-            if not bool(mask.any()):continue
+        tiles = self.evaluation_tiles if self.evaluation_only else enumerate(self.terrains)
+        for tid, item in tiles:
+            t = self.terrains[tid]
+            if self.evaluation_only:
+                mask = item
+            else:
+                mask = self.tile_ids == tid
+                if not bool(mask.any()):continue
             pts=feet_local[mask,:,:2]
             inside[mask]=safe_top(pts,support_h[mask],t)
             bounds[mask]=corridor(local[mask,:2],t)
@@ -342,10 +380,13 @@ class V10Env:
                 tops.append(False);successes.append(False);failures.append(False);timeouts.append(False);done_list.append(False);steps.append(s.step);next_commands.append(0.)
                 continue
             out=s.advance(float(a[0]),bool(a[15]),bool(a[16]),bool(a[17]),bool(a[18]),bool(a[20]))
-            quality_frame=dict(phase=phase[i],command=float(a[19]),position=a[:2],v_body=a[3:5],v_world=a[5:7],
-                roll_deg=float(a[7]),pitch_deg=float(a[8]),clearance=float(a[9]),safe_support=a[10:14].astype(bool),stable=bool(a[14]),
-                top_event=out['top'],handoff_event=out['handoff'],setup_ready=bool(a[20]),failure=out['failure'],timeout=out['timeout'])
-            if self.metrics[i] is not None:self.metrics[i].update(quality_frame)
+            if self.evaluation_only:
+                self.metrics[i].update_packed(phase[i], a, out)
+            else:
+                quality_frame=dict(phase=phase[i],command=float(a[19]),position=a[:2],v_body=a[3:5],v_world=a[5:7],
+                    roll_deg=float(a[7]),pitch_deg=float(a[8]),clearance=float(a[9]),safe_support=a[10:14].astype(bool),stable=bool(a[14]),
+                    top_event=out['top'],handoff_event=out['handoff'],setup_ready=bool(a[20]),failure=out['failure'],timeout=out['timeout'])
+                if self.metrics[i] is not None:self.metrics[i].update(quality_frame)
             quality=None;success=False
             if out['done']:
                 quality=self.metrics[i].finish(completed=out['finished']) if self.metrics[i] is not None else dict(passed=out['finished'])
@@ -360,6 +401,15 @@ class V10Env:
         tensor=lambda x,dtype=torch.bool:torch.tensor(x,device=self.device,dtype=dtype)
         failure=tensor(failures);top=tensor(tops);success=tensor(successes);done=tensor(done_list)
         self.terminal_done|=done
+        if self.evaluation_only:
+            # No optimizer, reward or critic consumes this disposable worker's frame.
+            # All physical termination and quality decisions above are shared.
+            self._build_observation(True)
+            flags = dict(body_hit=body_hit, long_hit=long_hit,
+                         attitude=(roll.abs()>math.radians(70))|(pitch.abs()>math.radians(70)),
+                         route_fall=d.root_link_pos_w[:,2]<route_h-.5, bounds=~bounds, timeout=tensor(timeouts))
+            return self._observation, None, self.terminal_done, dict(
+                episodes=episodes, frame=dict(phase=phase, failure_masks=flags))
         hard=torch.as_tensor(self.sim.mj_model.jnt_range[self.robot.indexing.joint_ids.cpu().numpy()],device=self.device,dtype=torch.float32)[self.joint_ids]
         frame=dict(body_velocity=d.root_link_lin_vel_b.clone(),world_velocity=d.root_link_lin_vel_w.clone(),
             angular_velocity=d.root_link_ang_vel_b.clone(),projected_gravity=d.projected_gravity_b.clone(),

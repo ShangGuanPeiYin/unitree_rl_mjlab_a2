@@ -57,7 +57,7 @@ def test_gate_thresholds_and_paired_cases(tmp_path, monkeypatch, final, nominal,
     candidate, baseline = object(), object()
     visits = []
 
-    def measure(model, manifest, stage, mode, device, n, cache, config):
+    def measure(model, manifest, stage, mode, device, n, cache, config, *, runner):
         visits.append((manifest, mode, stage, config))
         rate = (nominal if mode == 'nominal' else difficulty) if model is candidate else 1.
         return {'rates': dict.fromkeys(spec.ROLES, rate) | {'narrow_stairs':narrow}}
@@ -105,14 +105,14 @@ def test_final_uses_p1_journal_bound_dagger(tmp_path, reference_model, expected)
 
 
 def test_measure_reuses_exact_domain_and_differentiates_other_ranges(tmp_path, monkeypatch):
-    manifest = [dict(group_id='group', case_sha256='c')]
+    manifest = [dict(group_id='group', case_sha256='c', max_steps=1)]
     calls = []
     model = torch.nn.Linear(1,1)
 
-    def run(*args):
-        calls.append(args[-1])
+    def run(self, model, batch):
+        calls.append(self.config)
         return [row(manifest[0])]
-    monkeypatch.setattr(p2_eval, '_evaluate_batch', run)
+    monkeypatch.setattr(p2_eval.BatchRunner, 'run', run)
     cfg = STAGES['C']
     for config in (cfg,cfg,replace(cfg,mass_fraction=.35)):
         p2_eval._measure(model, manifest, 'C', 'perturbed', 'cpu', 1, tmp_path, config)
@@ -147,3 +147,93 @@ def test_rmse_warning_requires_success_and_coverage():
                     row['passed'] = False
             grade = grade_group(candidate, ref, final=final)
             assert not grade['passed'] and not grade['warnings']
+
+
+def test_ordered_results_rejects_identity_errors():
+    from src.tasks.velocity.v10.evaluation import ordered_results
+    manifest = cases.suite('PPO','B',1)[:2]
+    a,b = map(row, manifest)
+    assert ordered_results(manifest,[b,a]) == [a,b]
+    for results in ([a], [a,a], [a,dict(b, group_id=a['group_id'])],
+                    [a,b,dict(a,case_sha256='foreign')], [a,dict(b,passed=1)]):
+        with pytest.raises(ValueError):
+            ordered_results(manifest,results)
+
+
+def test_batch_runner_reuses_scene_ignores_tail_and_restores_order(monkeypatch):
+    manifest = cases.suite('PPO','B',1)[:4]
+    calls = []
+    class Scene:
+        def __init__(self, batch):
+            calls.append('build')
+            self.slots = batch
+
+        def prepare_evaluation(self):
+            pass
+
+        def observe(self):
+            return self.slots
+
+        def reset_evaluation(self, batch):
+            calls.append('reset')
+            self.slots = batch
+            return batch
+
+        def step(self, obs):
+            assert obs == self.slots and len(obs) == 3
+            episodes = [dict(env_id=i,quality=row(obs[i])) for i in reversed(range(3))]
+            return obs, None, None, dict(episodes=episodes, frame=dict(phase=['WALK']*3, failure_masks={}))
+
+        def close(self):
+            calls.append('close')
+
+    monkeypatch.setattr(p2_eval.BatchRunner, '_build', lambda self,batch: Scene(batch))
+    with p2_eval.BatchRunner(3,None,'nominal','cpu',None) as runner:
+        first = runner.run(lambda x:x,manifest[:3])
+        tail = runner.run(lambda x:x,manifest[3:])
+    assert [r['case_sha256'] for r in first+tail] == [c['case_sha256'] for c in manifest]
+    assert calls == ['build','reset','close']
+
+
+def test_packed_measurements_match_public_trace():
+    import numpy as np
+    from src.tasks.velocity.v10.evaluation import EpisodeMetrics
+    from src.tasks.velocity.v10.setup_policy import PROTOCOL
+    rng = np.random.default_rng(24)
+    for case in (dict(max_steps=10),dict(max_steps=10, transition_protocol=PROTOCOL)):
+        old, new = EpisodeMetrics(case), EpisodeMetrics(case)
+        for phase in old.PHASES:
+            a = rng.standard_normal(21).astype(np.float32)
+            a[10:19] = a[10:19] > 0
+            a[20] = 1
+            event = dict(top=phase=='CLIMB', handoff=phase=='SETUP', failure=False, timeout=False)
+            old.update(dict(phase=phase, command=a[19], position=a[:2], v_body=a[3:5], v_world=a[5:7],
+                            roll_deg=a[7], pitch_deg=a[8], clearance=a[9], safe_support=a[10:14],
+                            stable=a[14], top_event=event['top'], handoff_event=event['handoff'],
+                            failure=False, timeout=False, setup_ready=True))
+            new.update_packed(phase, a, event)
+        np.testing.assert_array_equal(old.rows[:old.count], new.rows[:new.count])
+
+
+def test_group_packing_cache_and_failure_boundaries(tmp_path):
+    from scripts.p1_focus_sequence import paired_groups, compare
+    manifest = cases.suite('PPO','B',20)[:100]
+    batches = [(i,manifest[i:i+20]) for i in (80,20,0,60,40)]
+    paths = {name:tmp_path/name for name in ('candidate','dagger')}
+    class Runner:
+        capacity = 40
+        calls = []
+        def run(self, model, batch):
+            self.calls.append((model,len(batch)))
+            return [row(c,passed=not (model=='candidate' and c in manifest[20:23])) for c in reversed(batch)]
+    runner = Runner()
+    for _ in range(2):
+        failed = []
+        for i, batch, measured in paired_groups(batches, {k:k for k in paths},paths,runner,False):
+            key = batch[0]['group_id']
+            assert [r['case_sha256'] for r in measured['candidate']] == [c['case_sha256'] for c in batch]
+            checks = compare(batch,measured['candidate'],{key:measured['dagger']},{},False)[key]
+            if not all(c['passed'] for c in checks):
+                failed.append(i)
+        assert failed == [20]
+    assert [n for _,n in runner.calls] == [40,40,40,40,20,20]

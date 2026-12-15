@@ -5652,3 +5652,10 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - 用户授权跳过本次 P1 FINAL。B 报告原子写入即终止进程组 1578006，包装进程 1578001 已退出。日志已打印 PPO_FINAL 标题，未启动首批物理评估。两套均 2900/2900、145 组通过、各 21 个警告，用原 DAgger 和可用教师缓存逐组复算一致。
 - src/tasks/velocity/v10 下 p2_handoff.py、p2_train.py 增加显式授权入口、报告校验和独立凭据，保留默认严格证书路径。p2_eval.py 在 P2 终验时补测冻结 DAgger。p2_worker.py 和训练器支持按清单及源码摘要单独发布门禁进程。更新 doc/p2_robustness.md、tests/test_p2_handoff.py、tests/test_p2_train.py。
 - pytest tests/test_p2*.py 30 通过、1 项 GPU 测试跳过，CPU 实测加载检查点与六任务回放，生成 focus_ab_approval.json。隔离快照位于 logs/a2_v10/p2_focus50_N4096/trainer。nohup setsid 启动器 2099733 已在等待空闲显存，尚未验证 4096 环境预检和正式更新。
+
+### 2026-12-15 12:03 — 合并 P1 focus / P2 评估批次
+
+- scripts/p1_focus_sequence.py 按失败优先级和时长上限拼接整组，缓存绑定实际批清单。src/tasks/velocity/v10 下 p2_eval.py 在隔离进程内按模式复用 BatchRunner，P2 终验同时保存绝对及相对原始评分。env.py 只对固定评估开启全批重置、地形索引复用和省略奖励的路径。evaluation.py 按 case_sha256 和 group_id 严格还原分母并直接记录 CPU 数字轨迹。原评分阈值、教师适用范围和警告规则未改。旧正式控制器独立的计费与轨迹归档协议未改动。
+- scripts/benchmark_focus_eval.py、doc/p2_robustness.md、tests/test_p2_eval.py 提供乱序回放、双策略实测和缓存/错组/填充测试。新代码指纹 cd10b7e0fecc1ca64f89fb4a2c11b3c02383351fd589ebc00639d15ac7cf12b6。B 全套 2900 例原物理缓存逆序回放，6 批，145 组逐项完全一致，21 警告。CPU 与 GPU 各自验证名义及 C 扰动下同场景连续三批重置。CPU 12 步、六任务各 20 例双策略对比 49.38s 到 11.45s，240 条记录完全一致。
+- GPU 1 共享负载下运行 logs/a2_v10/eval_gpu_400_v1，均匀抽 20 组、400 例双策略完整物理轨迹，构建 1 次、2 批、7301 控制步，耗时 962.25s。按原各组最后缓存时间减上组最后缓存时间（首组从 A.json 起算）合计 9342.96s，约 9.71 倍，非同负载严格对照。400/400 通过，成败和组判定无变化，无警告。浮点重跑的 20 组原始指标均有差异，配对候选组均 RMSE 最大差 0.000578 m/s 以内；完整 2900 例 GPU 用时及 15 分钟目标未验证。
+- pytest tests/test_p2*.py tests/test_p1_focus*.py tests/test_v10*.py 为 346 通过、7 跳过、9 失败、7 错误。以 5694ac2 源码复跑 learning_core、resource_a1、resource_v2，失败和错误测试名完全相同，涉及旧外部权重/归档不存在、历史 AST 断言和 Monitor 测试替身。git diff --check 通过。P2 启动器仍在等待其他任务释放显存。

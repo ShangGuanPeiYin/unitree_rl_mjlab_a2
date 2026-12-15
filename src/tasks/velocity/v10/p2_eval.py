@@ -13,48 +13,96 @@ from .identity import code_fingerprint
 from .orchestration import EventJournal
 
 
-def _evaluate_batch(model, batch, stage, mode, device, config):
-    from .p2_env import P2Env
-    from .env import V10Env
-    options = dict(seed=spec.SEED, device=device, cases=batch, num_envs=len(batch),
-                   auto_reset=False, capture_metrics=True)
-    if mode == 'nominal':
-        # Use P1's original simulation path for formal nominal and baseline parity.
-        env = V10Env(course='PPO', setup_enabled=True, **options)
-    else:
-        env = P2Env(stage=stage, mode='nominal' if mode == 'p2_nominal' else mode, config=config, **options)
-    try:
-        obs = env.observe()
+class BatchRunner:
+    """One fixed-size Warp scene per compatible suite, shared across policies."""
+
+    def __init__(self, capacity, stage, mode, device, config):
+        if capacity <= 0 or mode not in ('nominal', 'perturbed', 'p2_nominal'):
+            raise ValueError('invalid evaluation size or mode')
+        self.capacity, self.stage, self.mode = capacity, stage, mode
+        self.device, self.config = device, config
+        self.env = None
+        self.batches = self.steps = self.builds = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.env is not None:
+            self.env.close()
+            self.env = None
+            release_host_memory()
+            if torch.device(self.device).type == 'cuda':
+                torch.cuda.empty_cache()
+
+    def _build(self, batch):
+        from .p2_env import P2Env
+        from .env import V10Env
+        options = dict(seed=spec.SEED, device=self.device, cases=batch, num_envs=self.capacity,
+                       auto_reset=False, capture_metrics=True)
+        self.builds += 1
+        if self.mode == 'nominal':
+            return V10Env(course='PPO', setup_enabled=True, **options)
+        mode = 'nominal' if self.mode == 'p2_nominal' else self.mode
+        return P2Env(stage=self.stage, mode=mode, config=self.config, **options)
+
+    @torch.no_grad()
+    def run(self, model, batch):
+        from .evaluation import ordered_results
+        count = len(batch)
+        if not 0 < count <= self.capacity:
+            raise ValueError('invalid evaluation batch length')
+        # Keep the captured graph shape even for the tail. Padding slots are
+        # outside the scheduled ID space and can never enter scores or caches.
+        slots = batch + [batch[-1]] * (self.capacity - count)
+        if self.env is None:
+            self.env = self._build(slots)
+            self.env.prepare_evaluation()
+            obs = self.env.observe()
+        else:
+            obs = self.env.reset_evaluation(slots)
+        self.batches += 1
         records = {}
-        with torch.no_grad():
-            for _ in range(max(c['max_steps'] for c in batch)):
-                obs, _, _, info = env.step(model(obs))
-                for episode in info['episodes']:
-                    i = episode['env_id']
-                    if i in records:
-                        raise RuntimeError('duplicate terminal episode')
-                    quality = episode['quality']
-                    if quality['case_sha256'] != batch[i]['case_sha256']:
-                        raise ValueError('evaluation case identity changed')
-                    flags = info['frame']['failure_masks']
-                    records[i] = dict(quality, terminal_phase=info['frame']['phase'][i],
-                                      physical_failures=[name for name, mask in flags.items() if bool(mask[i])])
-                if len(records) == len(batch):
-                    return [records[i] for i in range(len(batch))]
+        for _ in range(max(c['max_steps'] for c in batch)):
+            obs, _, _, info = self.env.step(model(obs))
+            self.steps += 1
+            for episode in info['episodes']:
+                i = episode['env_id']
+                if not 0 <= i < self.capacity or i in records:
+                    raise RuntimeError('invalid or duplicate terminal episode')
+                if i >= count:
+                    continue
+                quality = episode['quality']
+                if quality['case_sha256'] != batch[i]['case_sha256']:
+                    raise ValueError('evaluation case identity changed')
+                flags = info['frame']['failure_masks']
+                records[i] = dict(quality, terminal_phase=info['frame']['phase'][i],
+                                  physical_failures=[name for name, mask in flags.items() if bool(mask[i])])
+            if len(records) == count:
+                return ordered_results(batch, records.values())
         raise RuntimeError('evaluation did not terminate every scheduled case')
-    finally:
-        env.close()
 
 
-def _measure(model, manifest, stage, mode, device, batch_size, cache, config):
+def _evaluate_batch(model, batch, stage, mode, device, config):
+    with BatchRunner(len(batch), stage, mode, device, config) as runner:
+        return runner.run(model, batch)
+
+
+def _measure(model, manifest, stage, mode, device, batch_size, cache, config, *, runner=None):
+    from .evaluation import ordered_results
+    if runner is None:
+        with BatchRunner(min(batch_size, len(manifest)), stage, mode, device, config) as local:
+            return _measure(model, manifest, stage, mode, device, batch_size, cache, config, runner=local)
     profile = asdict(config) if mode != 'nominal' else None
     key = cases.digest(dict(domain=profile, weights=state_fingerprint(model.state_dict()), source=code_fingerprint(),
                             manifest=cases.digest(manifest), stage=stage if mode != 'nominal' else None,
                             mode=mode, batch_size=batch_size, seed=spec.SEED))
     folder = Path(cache) / key
     results = []
-    for start in range(0, len(manifest), batch_size):
-        batch = manifest[start:start + batch_size]
+    # Similar time limits reduce idle slots. Restore frozen order before grading.
+    planned = sorted(manifest, key=lambda c: c['max_steps'])
+    for start in range(0, len(planned), batch_size):
+        batch = planned[start:start + batch_size]
         path = folder / f'{start:06d}.json'
         if path.exists():
             entry = json.loads(path.read_text())
@@ -62,16 +110,11 @@ def _measure(model, manifest, stage, mode, device, batch_size, cache, config):
             if entry['digest'] != cases.digest(rows):
                 raise ValueError('damaged evaluation cache')
         else:
-            rows = _evaluate_batch(model, batch, stage, mode, device, config)
-            release_host_memory()
-            if torch.device(device).type == 'cuda':
-                torch.cuda.empty_cache()
+            rows = ordered_results(batch, runner.run(model, batch))
             print(f'P2 {stage} {mode} {start+len(batch)}/{len(manifest)}', flush=True)
             atomic_json(path, dict(digest=cases.digest(rows), rows=rows))
-        if [r['case_sha256'] for r in rows] != [c['case_sha256'] for c in batch]:
-            raise ValueError('evaluation batch does not match the scheduled cases')
-        results.extend(rows)
-    return results
+        results.extend(ordered_results(batch, rows))
+    return ordered_results(manifest, results)
 
 
 def diagnostic_cases():
@@ -199,7 +242,7 @@ def _nominal_grades(manifest, rows, references):
             raise ValueError('nominal reference case identifiers differ')
         absolute = grade_absolute_group(group, final=True)
         relative = grade_group(group, reference, final=True)
-        grades[k] = dict(passed=absolute['passed'] and relative['passed'],
+        grades[k] = dict(absolute=absolute, relative=relative, passed=absolute['passed'] and relative['passed'],
                          warnings=relative['warnings'], reasons=sorted(set(absolute['reasons'] + relative['reasons'])))
     return grades
 
@@ -221,33 +264,34 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
         if focus:
             manifest = [c for c in manifest if c.get('stairs', 0) <= focus['max_stairs']]
         comparison = {}
-        for name, model in [('candidate', actor), ('p1', baseline)]:
-            rows = _measure(model, manifest, stage, mode, device, num_envs, cache_dir, config)
-            comparison[name] = _summary(manifest, rows)
-            if final and mode == 'nominal' and name == 'candidate':
-                if focus and 'dagger_checkpoint' in focus:
-                    # A+B waiver supplies no measured FINAL reference. Evaluate
-                    # the original frozen DAgger only at the P2 nominal final.
-                    from .model import V10ActorCritic
-                    path = Path(focus['dagger_checkpoint'])
-                    if sha256(path) != focus['dagger_sha256']:
-                        raise ValueError('focus DAgger checkpoint changed')
-                    dagger = V10ActorCritic()
-                    dagger.load_state_dict(torch.load(path, weights_only=False, map_location='cpu', mmap=True)['keep'])
-                    references = defaultdict(list)
-                    for row in _measure(dagger.eval().to(device), manifest, stage, mode, device, num_envs, cache_dir, config):
-                        references[row['group_id']].append(row)
-                    formal = _nominal_grades(manifest, rows, references)
-                elif focus:
-                    path = Path(focus['final_path'])
-                    if sha256(path) != focus['final_sha256']:
-                        raise ValueError('accepted focus reference changed')
-                    ref = json.loads(path.read_text())
-                    if ref['suite_sha256'] != cases.digest(manifest):
-                        raise ValueError('focus nominal suite changed')
-                    formal = _nominal_grades(manifest, rows, ref['dagger'])
-                else:
-                    formal = _formal_nominal(manifest, rows, p1_root)
+        with BatchRunner(min(num_envs, len(manifest)), stage, mode, device, config) as runner:
+            for name, model in [('candidate', actor), ('p1', baseline)]:
+                rows = _measure(model, manifest, stage, mode, device, num_envs, cache_dir, config, runner=runner)
+                comparison[name] = _summary(manifest, rows)
+                if final and mode == 'nominal' and name == 'candidate':
+                    if focus and 'dagger_checkpoint' in focus:
+                        # A+B waiver supplies no measured FINAL reference. Evaluate
+                        # the original frozen DAgger only at the P2 nominal final.
+                        from .model import V10ActorCritic
+                        path = Path(focus['dagger_checkpoint'])
+                        if sha256(path) != focus['dagger_sha256']:
+                            raise ValueError('focus DAgger checkpoint changed')
+                        dagger = V10ActorCritic()
+                        dagger.load_state_dict(torch.load(path, weights_only=False, map_location='cpu', mmap=True)['keep'])
+                        references = defaultdict(list)
+                        for row in _measure(dagger.eval().to(device), manifest, stage, mode, device, num_envs, cache_dir, config, runner=runner):
+                            references[row['group_id']].append(row)
+                        formal = _nominal_grades(manifest, rows, references)
+                    elif focus:
+                        path = Path(focus['final_path'])
+                        if sha256(path) != focus['final_sha256']:
+                            raise ValueError('accepted focus reference changed')
+                        ref = json.loads(path.read_text())
+                        if ref['suite_sha256'] != cases.digest(manifest):
+                            raise ValueError('focus nominal suite changed')
+                        formal = _nominal_grades(manifest, rows, ref['dagger'])
+                    else:
+                        formal = _formal_nominal(manifest, rows, p1_root)
         comparison['delta'] = {k:v-comparison['p1']['rates'][k] for k,v in comparison['candidate']['rates'].items()}
         modes[mode] = comparison
     nominal_ok = all(modes['nominal']['delta'][task] >= -.03-1e-12 for task in spec.ROLES)
@@ -256,7 +300,7 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
     passed = nominal_ok and worst >= (.90 if final else .85)
     if final:
         passed = passed and rates['narrow_stairs'] >= .85 and all(g['passed'] for g in formal.values())
-    report = dict(stage=stage, configuration=asdict(config), final=final, passed=passed, score=worst, nominal_retention=nominal_ok,
+    report = dict(stage=stage, evaluator_source=code_fingerprint(), eval_num_envs=num_envs, configuration=asdict(config), final=final, passed=passed, score=worst, nominal_retention=nominal_ok,
                   modes=modes, formal_nominal=formal)
     atomic_json(output_dir/'evaluation.json', report)
     return report

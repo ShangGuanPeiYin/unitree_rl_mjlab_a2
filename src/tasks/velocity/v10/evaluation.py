@@ -256,6 +256,20 @@ class EpisodeMetrics:
         self.rows[self.count]=row
         self.count+=1
 
+    def update_packed(self, phase, a, event):
+        """Same trace as update(), directly from V10Env's post-step CPU row.
+        grade_case checks every measurement for finiteness at finish.
+        """
+        if self.count >= len(self.rows):
+            raise RuntimeError('quality trace exceeded frozen case bound')
+        row = self.rows[self.count]
+        row[:4] = self.PHASES.index(phase), a[19], a[0], a[1]
+        row[4:16] = a[3:15]
+        row[16:20] = event['top'], event['failure'], event['timeout'], phase not in ('CLIMB', 'SETUP')
+        if self.transition:
+            row[20:] = event['handoff'], a[20]
+        self.count += 1
+
     def finish(self,*,completed=True):
         trace=[]
         for row in self.rows[:self.count]:
@@ -266,3 +280,22 @@ class EpisodeMetrics:
         if self.transition:
             for frame,row in zip(trace,self.rows[:self.count]):frame.update(handoff_event=bool(row[20]),setup_ready=bool(row[21]))
         return grade_case(self.case,trace,completed=completed,short_stair_practice=self.short_stair_practice)
+
+
+def ordered_results(manifest, results):
+    """Restore the frozen case order, rejecting missing, duplicated or foreign rows."""
+    by_id = {}
+    for row in results:
+        key = row['case_sha256']
+        if key in by_id:
+            raise ValueError('duplicate evaluation case')
+        by_id[key] = row
+    ordered = []
+    for case in manifest:
+        row = by_id.pop(case['case_sha256'], None)
+        if row is None or row['group_id'] != case['group_id'] or type(row['passed']) is not bool:
+            raise ValueError('evaluation case or group mismatch')
+        ordered.append(row)
+    if by_id:
+        raise ValueError('unexpected evaluation case')
+    return ordered
