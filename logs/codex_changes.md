@@ -5717,3 +5717,11 @@ rewards.py、environment.py、common/physics.py 实现动作时航向系速度�
 按审核意见将 src/tasks/velocity/watch_your_step/common/physics.py 中通用严重低姿态终止阈值从 0.16 m 降到 0.12 m，给 20 cm 台阶跨立面时的机身下沉留出余量。其余碰撞、姿态和站稳判据不变。检查 tests/test_watch_your_step.py，未发现绑定该阈值的断言。按要求一并纳入此前未暂存的 12 行第 773 轮视频记录。
 
 a2 环境运行 pytest -q tests，74 项全部通过，1 条 torch.jit 弃用警告。已核对 R100/FPM v4 交接权重 SHA-256 与指定来源一致。启动前 GPU 1 空闲 18768 MiB。此次回归未重跑完整楼梯验收，正式实验使用独立目录 logs/watch_your_step/ppo_reward_v3_from100。
+
+## 2026-12-15 WYS 高分提前晋级与跨指纹续训
+
+原 PID 1579936 未响应 SIGINT。确认 R275 写盘、SHA-256 一致后发送 SIGTERM，核实进程退出及运行锁释放，再修改源码。停机点 /home/xingshenxu/research/unitree_rl_mjlab_a2_multiskill/logs/watch_your_step/ppo_reward_v3_from100/ppo_000275_fpm0006_a4c291871107.pt，SHA-256 5085f004db229a9a4b6b4a5e19e728a3a2d2b8e827a8500384cbbc9484ac438d，Level 2、streak 1、assessed 250、FPM v6、优化步 5132。
+
+src/tasks/velocity/watch_your_step/curriculum.py 保留基础通过条件，非末关全组至少 18/20 且总体至少 98% 即单次晋级，其余及末关仍需连续两次。scripts/train_watch_your_step.py 和 training.py 新增互斥 --continue-from，仅显式导入至新目录时跨指纹，检查 PPO 阶段、奖励版本、环境数和原账本，记录 continuation.json，沿用优化器、随机状态、采样游标及课程状态，从新回合继续，不重跑初始复评。常规恢复仍核对指纹。
+
+tests/test_watch_your_step.py 增加 98% 边界、普通通过、17/20、末关及跨指纹恢复和共用账本测试。a2 环境 pytest -q tests 全部 79 项通过，1 条 torch.jit 弃用警告。本次提交前未执行新目录正式续训或完整课程验收。

@@ -90,7 +90,7 @@ def test_train_and_eval_geometry_streams_disjoint():
 
 def test_gate_needs_two_complete_passes():
     expected=manifest(0);c=Curriculum()
-    result=dict(manifest_sha256=cases.digest(expected),invalid_count=0,summaries={x['group_id']:dict(passed=True,denominator=20,successes=20) for x in expected})
+    result=dict(manifest_sha256=cases.digest(expected),invalid_count=0,summaries={x['group_id']:dict(passed=True,denominator=20,successes=19) for x in expected})
     assert not c.assess(result,expected)
     assert c.assess(result,expected) and c.level==1
     result['manifest_sha256']='wrong'
@@ -322,3 +322,56 @@ def test_schedule_and_batching():
     assert sum(len(p) for p in pools)==440
     assert sum(math.ceil(len(p)/cases.EVAL_BATCH) for p in pools)<22
     assert all(len({c['max_steps'] for c in p})==1 for p in pools)
+
+
+@pytest.mark.parametrize('level,scores,fast',[
+    (0,[18]*2+[20]*8,True), (0,[19]*8+[20]*2,False),
+    (0,[17]+[20]*9,False), (22,[20]*10,False)])
+def test_fast_track_thresholds(level,scores,fast):
+    groups=lesson_groups(level)
+    expected=groups[:10] if level==0 else groups+[lesson_groups(21)[0]]
+    report=dict(manifest_sha256=cases.digest(expected),invalid_count=0,
+                summaries={g['group_id']:dict(successes=n,denominator=20)
+                           for g,n in zip(expected,scores)})
+    c=Curriculum(level)
+    assert c.assess(report,expected) is fast
+    if not fast:
+        assert c.streak==1 and not c.complete and c.assess(report,expected)
+    assert c.complete==(level==22) and c.level==min(level+1,22)
+
+
+def test_cross_code_ppo_continuation(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step import training,budget
+    from src.tasks.velocity.watch_your_step.common.checkpoint import sha256
+    ledger=tmp_path/'ledger';ledger.mkdir()
+    for name in ('learning','evaluation','fpm'):
+        (ledger/f'{name}_costs.jsonl').touch()
+    state=dict(phase='ppo',round=275,assessed=250,curriculum=Curriculum(2,1).state_dict(),
+               fpm_refit_at=200,num_envs=2,ledger_dir=str(ledger),reward_version=training.REWARD_VERSION,
+               source_sha256=training.SOURCE_SHA256,handoff_sha256=training.ROUND100_SHA)
+    p=Policy();f=Predictor();f.version.fill_(6);l=Learner(p)
+    l.updates=123;l.optimizer.param_groups[0]['lr']=.00023
+    l.rng.manual_seed(888)
+    path=save_checkpoint(tmp_path/'parent',p,f,l,state)
+    data=torch.load(path,weights_only=False);data['code']='old';torch.save(data,path)
+    with pytest.raises(ValueError):load_checkpoint(path,'cpu')
+    class Env:
+        def __init__(self,*a,**kw):pass
+        def close(self):pass
+    def collect(self,env,cost,**kw):
+        assert self.updates==123 and torch.equal(self.rng.get_state(),l.rng.get_state())
+        assert self.optimizer.param_groups[0]['lr']==.00023
+        uid=cost.reserve(2,{});cost.commit(uid)
+        raise StopIteration
+    monkeypatch.setattr(budget,'plan',lambda *a:{})
+    monkeypatch.setattr(training,'Environment',Env)
+    monkeypatch.setattr(training,'evaluate',lambda *a,**kw:pytest.fail('unexpected retention'))
+    monkeypatch.setattr(Learner,'collect',collect)
+    args=SimpleNamespace(output=path.parent,continue_from=path,device='cpu',num_envs=2,stop_after=None)
+    with pytest.raises(ValueError):training.train(args)
+    args.output=tmp_path/'new'
+    with pytest.raises(StopIteration):training.train(args)
+    receipt=json.loads((args.output/'continuation.json').read_text())
+    assert receipt['state']==state and receipt['sha256']==sha256(path) and receipt['fpm_version']==6
+    assert (ledger/'learning_costs.jsonl').stat().st_size and not (args.output/'learning_costs.jsonl').exists()

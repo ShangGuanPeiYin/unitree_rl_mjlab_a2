@@ -47,12 +47,20 @@ def refit(env,policy,predictor,ledger,seed,teacher=None,samples=500_000):
 
 
 def train(args, monitor=None):
-    out=Path(args.output);out.mkdir(parents=True,exist_ok=True)
+    out=Path(args.output)
+    parent=getattr(args,'continue_from',None)
+    if parent:
+        parent=Path(parent).resolve(strict=True)
+        allowed={'launcher.log','launcher.pid','train.log','run.lock'}
+        if (getattr(args,'ppo_from',None) or out.resolve()==parent.parent or
+                (out.exists() and any(p.name not in allowed for p in out.iterdir()))):
+            raise ValueError('continuation requires a new output directory')
+    out.mkdir(parents=True,exist_ok=True)
     source=ROOT/'weights/watch_your_step/full175.pt'
     evidence=source.parent/'source_evidence'
     adaptation_cases=adaptation_manifest(evidence)
     from .budget import plan, EVALUATION_LIMIT, PPO_INTERVAL
-    atomic_json(out/'budget_plan.json',plan(evidence,args.num_envs))
+
     random.seed(42);np.random.seed(42);torch.manual_seed(42)
     device=args.device
     adaptation_budget=200*args.num_envs*48
@@ -60,25 +68,36 @@ def train(args, monitor=None):
     ppo_from = getattr(args,'ppo_from',None)
     latest = out/'latest.json'
     prior = json.loads(latest.read_text())['state'] if latest.exists() else {}
+    if parent:
+        digest=sha256(parent)
+        policy,predictor,saved=load_checkpoint(parent,device,check_code=False)
+        prior=saved['state']
+        if (prior['phase']!='ppo' or prior.get('reward_version')!=REWARD_VERSION
+                or prior['num_envs']!=args.num_envs or not prior.get('ledger_dir')):
+            raise ValueError('incompatible PPO continuation')
     if ppo_from and (Path(ppo_from).resolve().parent == out.resolve() or
                      prior and prior.get('handoff_sha256') != ROUND100_SHA):
         raise ValueError('PPO handoff needs a distinct experiment directory')
     # The child spends from the same physical ledgers, including on resume.
     ledger_dir = Path(prior.get('ledger_dir', Path(ppo_from).resolve().parent if ppo_from else out))
-    if ppo_from or prior.get('handoff_sha256'):
+    if parent or ppo_from or prior.get('handoff_sha256'):
         for name in ('learning_costs','fpm_costs','evaluation_costs'):
             if not (ledger_dir/(name+'.jsonl')).is_file():
                 raise ValueError('missing parent budget ledger: '+name)
+    atomic_json(out/'budget_plan.json',plan(evidence,args.num_envs))
     adapt_ledger=Ledger(ledger_dir/'learning_costs.jsonl','adaptation',adaptation_budget)
     ppo_ledger=Ledger(ledger_dir/'learning_costs.jsonl','ppo',ppo_budget)
     fpm_ledger=Ledger(ledger_dir/'fpm_costs.jsonl','fpm',50_000_000)
     latest=out/'latest.json'
     sampler=None
     saved_rng=None
-    if latest.exists():
-        receipt=json.loads(latest.read_text());path=out/receipt['path']
-        if sha256(path)!=receipt['sha256']:raise ValueError('checkpoint hash mismatch')
-        policy,predictor,saved=load_checkpoint(path,device)
+    if parent or latest.exists():
+        if parent:
+            path=parent
+        else:
+            receipt=json.loads(latest.read_text());path=out/receipt['path']
+            if sha256(path)!=receipt['sha256']:raise ValueError('checkpoint hash mismatch')
+            policy,predictor,saved=load_checkpoint(path,device)
         state=saved['state']
         if state != prior:
             raise ValueError('latest receipt and checkpoint state differ')
@@ -90,6 +109,9 @@ def train(args, monitor=None):
         learner.rng.set_state(saved['learner_rng']);learner.updates=saved['updates']
         saved_rng=saved['rng']
         sampler=saved['sampler']
+        if parent:
+            atomic_json(out/'continuation.json',dict(checkpoint=str(parent),sha256=digest,
+                code=saved['code'],state=state,updates=learner.updates,fpm_version=int(predictor.version)))
         teacher=load_teacher(source,device) if state['phase']=='adaptation' else None
     elif ppo_from:
         policy,predictor=import_round100(ppo_from,device)
@@ -116,7 +138,7 @@ def train(args, monitor=None):
     try:
         if state['phase'] in ('complete','adaptation_failed','budget_exhausted','final_failed'):
             emit(event='finished',state=state);return
-        if state.get('handoff_sha256') and state['round']==0:
+        if not parent and state.get('handoff_sha256') and state['round']==0:
             evaluate(path,out/'retention_000000',policy,predictor,adaptation_cases,device=device,
                      adaptation=True,ledger_path=ledger_dir/'evaluation_costs.jsonl')
         env=Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,

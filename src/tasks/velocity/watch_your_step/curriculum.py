@@ -94,7 +94,12 @@ class Curriculum:
         current = {g['group_id'] for g in lesson_groups(self.level)}
         passed = development_pass(report['summaries'], current)
         self.streak = self.streak + 1 if passed else 0
-        promoted = self.streak >= 2
+        rows = report['summaries'].values()
+        fast_track = (passed and self.level < len(LEVELS)-1
+                      and all(r['successes'] >= 18 for r in rows)
+                      and sum(r['successes'] for r in rows) >=
+                      (.98 - 1e-9) * sum(r['denominator'] for r in rows))
+        promoted = fast_track or self.streak >= 2
         if promoted:
             self.complete = self.level == len(LEVELS)-1
             self.level = min(self.level+1, len(LEVELS)-1)
