@@ -36,6 +36,7 @@ def main():
         parser.error('require 1..145 groups and at least 20 slots')
     args.output_dir.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
+    source = code_fingerprint()
     config = read(args.checkpoint.parent/'manifest.json')
     state = torch.load(args.checkpoint, mmap=True, map_location='cpu', weights_only=False)
     number = state['extra']['p1_focus']['round']
@@ -96,7 +97,7 @@ def main():
     result = dict(replay=args.replay, capacity=capacity, groups=len(grades), cases=len(ordered),
                   roles=list(models), builds=runner.builds, batches=runner.batches, steps=runner.steps,
                   elapsed_seconds=time.monotonic()-started, measurement_seconds=time.monotonic()-t0,
-                  source=code_fingerprint(), reference_sha256=sha256(ref_path),
+                  source=source, reference_sha256=sha256(ref_path),
                   peak_reserved_mib=0 if args.replay else torch.cuda.max_memory_reserved()/2**20,
                   successes=sum(r['passed'] for r in ordered),
                   hard_failures=[k for k, gs in grades.items() if not all(g['passed'] for g in gs)],
@@ -107,7 +108,8 @@ def main():
     atomic_json(args.output_dir/'grades.json', grades)
     atomic_json(args.output_dir/'benchmark.json', result)
     print(result, flush=True)
-    if result['changed_verdicts'] or args.replay and (ordered != prior or result['identical_group_metrics'] != args.groups):
+    if (result['changed_verdicts'] or result['changed_successes']
+            or args.replay and (ordered != prior or result['identical_group_metrics'] != args.groups)):
         raise SystemExit(2)
 
 

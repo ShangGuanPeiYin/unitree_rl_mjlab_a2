@@ -75,3 +75,10 @@ PYTHONPATH=. OMP_NUM_THREADS=2 MUJOCO_GL=egl python -u -m scripts.benchmark_focu
 ```
 
 `benchmark.json` 分别报告场景构建次数、实测批次数、物理控制步、成功状态变化、逐组指标完全相等数及判定差异。真实 GPU 重跑可能因为批大小和浮点运算顺序不同而出现数值偏差。缓存回放须逐项一致，重跑出现组判定差异时脚本以状态码 2 退出。
+
+评估专用的接触力提取沿用原几何、方向、法向和高度条件。物理子步只检查机身碰撞和非足部持续接触，控制步再计算足力和支撑面。掩码归约避免每次索引前同步 GPU 计算有效行数。训练环境仍调用原接触力提取。可通过以下命令对照两条物理路径，默认用 CPU 跑六类任务各 20 例、双策略各 12 步的短测，以及一个完整的 20 例行走组。短测的人为超时只用于比较记录和计时。
+
+```sh
+P2_BENCH_CHECKPOINT=logs/a2_v10/p1_focus_import175/P1_focus_000050.pt \
+  PYTHONPATH=. OMP_NUM_THREADS=2 MUJOCO_GL=egl python -m pytest -qs tests/test_p2_batch_physics.py
+```

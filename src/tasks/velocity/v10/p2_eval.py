@@ -2,13 +2,14 @@
 from collections import Counter, defaultdict
 from dataclasses import asdict
 import json
+import time
 from pathlib import Path
 
 import torch
 
 from . import cases, spec
 from .checkpoint import atomic_json, release_host_memory, sha256, state_fingerprint
-from .evaluation import grade_absolute_group, grade_group
+from .evaluation import SCORING_VERSION, grade_absolute_group, grade_group, ordered_results
 from .identity import code_fingerprint
 from .orchestration import EventJournal
 
@@ -48,7 +49,6 @@ class BatchRunner:
 
     @torch.no_grad()
     def run(self, model, batch):
-        from .evaluation import ordered_results
         count = len(batch)
         if not 0 < count <= self.capacity:
             raise ValueError('invalid evaluation batch length')
@@ -63,9 +63,13 @@ class BatchRunner:
             obs = self.env.reset_evaluation(slots)
         self.batches += 1
         records = {}
-        for _ in range(max(c['max_steps'] for c in batch)):
+        started = time.monotonic()
+        for step in range(1, 1 + max(c['max_steps'] for c in batch)):
             obs, _, _, info = self.env.step(model(obs))
             self.steps += 1
+            if step % 500 == 0:
+                print(f'{self.mode} batch={self.batches} steps={step} completed={len(records)}/{count} '
+                      f'seconds={time.monotonic()-started:.1f}', flush=True)
             for episode in info['episodes']:
                 i = episode['env_id']
                 if not 0 <= i < self.capacity or i in records:
@@ -89,7 +93,6 @@ def _evaluate_batch(model, batch, stage, mode, device, config):
 
 
 def _measure(model, manifest, stage, mode, device, batch_size, cache, config, *, runner=None):
-    from .evaluation import ordered_results
     if runner is None:
         with BatchRunner(min(batch_size, len(manifest)), stage, mode, device, config) as local:
             return _measure(model, manifest, stage, mode, device, batch_size, cache, config, runner=local)
@@ -292,6 +295,7 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
                         formal = _nominal_grades(manifest, rows, ref['dagger'])
                     else:
                         formal = _formal_nominal(manifest, rows, p1_root)
+            comparison['simulation'] = dict(builds=runner.builds, batches=runner.batches, steps=runner.steps)
         comparison['delta'] = {k:v-comparison['p1']['rates'][k] for k,v in comparison['candidate']['rates'].items()}
         modes[mode] = comparison
     nominal_ok = all(modes['nominal']['delta'][task] >= -.03-1e-12 for task in spec.ROLES)
@@ -300,7 +304,9 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
     passed = nominal_ok and worst >= (.90 if final else .85)
     if final:
         passed = passed and rates['narrow_stairs'] >= .85 and all(g['passed'] for g in formal.values())
-    report = dict(stage=stage, evaluator_source=code_fingerprint(), eval_num_envs=num_envs, configuration=asdict(config), final=final, passed=passed, score=worst, nominal_retention=nominal_ok,
+    report = dict(stage=stage, evaluator_source=code_fingerprint(), eval_num_envs=num_envs,
+                  configuration=asdict(config), final=final, passed=passed, score=worst,
+                  nominal_retention=nominal_ok, scoring=SCORING_VERSION,
                   modes=modes, formal_nominal=formal)
     atomic_json(output_dir/'evaluation.json', report)
     return report

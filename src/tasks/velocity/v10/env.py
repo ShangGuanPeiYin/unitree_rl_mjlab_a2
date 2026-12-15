@@ -109,6 +109,8 @@ class V10Env:
         terrain_body=model.body('terrain').id
         if int((model.geom_bodyid==terrain_body).sum())!=len(self.primitive_geom):raise RuntimeError('unexpected collision primitive')
         self.contacts=ActualContacts(self.sim,geom_tile,geom_top,str(device))
+        self.sample_contacts = self.contacts.sample
+        self.body_ids = self.contacts.body_link_mask
         self.filter=ContactFilter(num_envs,self.device);self.airtime=AirtimeTracker(num_envs,self.device)
         self.map_cache=HeightMap(num_envs,self.device,self.query_surface)
         self.history_cache=ProprioHistory(num_envs,self.device)
@@ -223,8 +225,12 @@ class V10Env:
         return self.observe()
 
     def prepare_evaluation(self):
-        if self.auto_reset or self.fixed_cases is None:
+        if self.auto_reset or self.fixed_cases is None or not self.capture_metrics:
             raise ValueError('evaluation requires fixed episodes')
+        from functools import partial
+        from .eval_contacts import sample
+        self.sample_contacts = partial(sample, self.contacts)
+        self.body_ids = self.contacts.body_link_mask.nonzero().flatten()
         self.evaluation_only = True
         by_tile = {}
         for i, case in enumerate(self.fixed_cases):
@@ -318,12 +324,12 @@ class V10Env:
             self.physics._sim_step_counter+=1
             self.action_manager.apply_action();self.scene.write_data_to_sim();self.sim.step();self.sim.forward()
             self.scene.update(dt=.005)
-            self.contacts.sample(self.tile_ids,physics_dt=.005)
-            body_hit|=(self.contacts.link_force[:,self.contacts.body_link_mask].norm(dim=-1)>0).any(-1)
+            self.sample_contacts(self.tile_ids,physics_dt=.005)
+            body_hit|=(self.contacts.link_force[:,self.body_ids].norm(dim=-1)>0).any(-1)
             long_hit|=(self.contacts.nonfoot_duration>=.1-1e-6).any(-1)
         actual=self.action_manager.action.detach().clone()
         requested = self.delay.actions.current if self.delay is not None else actions
-        self.contacts.sample(self.tile_ids,control=True);self.sim.sense()
+        self.sample_contacts(self.tile_ids,control=True);self.sim.sense()
         self.control_steps+=1;self.physics.common_step_counter+=1
         if not torch.isfinite(self.sim.data.qpos).all() or not torch.isfinite(self.sim.data.qvel).all():raise FloatingPointError('nonfinite physics state')
         d=self.robot.data;local=d.root_link_pos_w-self.origins[self.tile_ids]
@@ -338,14 +344,12 @@ class V10Env:
         platform_projection=torch.zeros_like(top_condition);approach_level=torch.zeros_like(top_condition)
         bounds=torch.ones_like(top_condition);route_h=torch.zeros(self.num_envs,device=self.device)
         foot_stairs=torch.zeros_like(inside)
-        tiles = self.evaluation_tiles if self.evaluation_only else enumerate(self.terrains)
-        for tid, item in tiles:
+        tiles = self.evaluation_tiles if self.evaluation_only else (
+            (tid, self.tile_ids == tid) for tid in range(len(self.terrains)))
+        for tid, mask in tiles:
+            if not self.evaluation_only and not bool(mask.any()):
+                continue
             t = self.terrains[tid]
-            if self.evaluation_only:
-                mask = item
-            else:
-                mask = self.tile_ids == tid
-                if not bool(mask.any()):continue
             pts=feet_local[mask,:,:2]
             inside[mask]=safe_top(pts,support_h[mask],t)
             bounds[mask]=corridor(local[mask,:2],t)

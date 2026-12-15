@@ -237,3 +237,35 @@ def test_group_packing_cache_and_failure_boundaries(tmp_path):
                 failed.append(i)
         assert failed == [20]
     assert [n for _,n in runner.calls] == [40,40,40,40,20,20]
+
+
+def test_evaluation_contacts_match_physical_reduction():
+    from types import SimpleNamespace
+    from src.tasks.velocity.v07.contacts import reduce_contacts
+    from src.tasks.velocity.v10.eval_contacts import accumulate
+    c = SimpleNamespace(link_force=torch.empty(2,2,3), foot_force=torch.empty(2,4,3),
+                        top_forces=torch.empty(2,4,6),
+                        tile_by_geom=torch.tensor([-1,-1,-1,-1,0,1]),
+                        geom_top=torch.tensor([0.,0.,0.,0.,.5,1.]),
+                        foot_lookup=torch.tensor([0,3,-1,-1,-1,-1]),
+                        nonfoot_lookup=torch.tensor([-1,-1,0,1,-1,-1]))
+    assigned = torch.arange(2)
+    g = torch.Generator().manual_seed(238)
+    geom = torch.randint(0,6,(300,2),generator=g)
+    world = torch.randint(0,2,(300,),generator=g)
+    force = torch.randn(300,3,generator=g)
+    normal = torch.sign(torch.randn(300,3,generator=g))
+    pos = torch.zeros_like(force)
+    pos[:,2] = (world+1)*.5
+    valid = torch.rand(300,generator=g) > .1
+    expected = reduce_contacts(geom,world,pos,normal,force,valid,c.foot_lookup,c.nonfoot_lookup,
+                               c.tile_by_geom,c.geom_top,assigned,2)
+    geom[~valid] = -999
+    world[~valid] = 999
+    force[~valid] = torch.nan
+    for control in (True,False):
+        accumulate(c,assigned,geom,world,pos,normal,force,valid,control)
+        torch.testing.assert_close(c.link_force,expected[2])
+        if control:
+            torch.testing.assert_close(c.foot_force,expected[0])
+            torch.testing.assert_close(c.top_forces,expected[1])

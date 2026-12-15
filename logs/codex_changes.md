@@ -5659,3 +5659,9 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - scripts/benchmark_focus_eval.py、doc/p2_robustness.md、tests/test_p2_eval.py 提供乱序回放、双策略实测和缓存/错组/填充测试。新代码指纹 cd10b7e0fecc1ca64f89fb4a2c11b3c02383351fd589ebc00639d15ac7cf12b6。B 全套 2900 例原物理缓存逆序回放，6 批，145 组逐项完全一致，21 警告。CPU 与 GPU 各自验证名义及 C 扰动下同场景连续三批重置。CPU 12 步、六任务各 20 例双策略对比 49.38s 到 11.45s，240 条记录完全一致。
 - GPU 1 共享负载下运行 logs/a2_v10/eval_gpu_400_v1，均匀抽 20 组、400 例双策略完整物理轨迹，构建 1 次、2 批、7301 控制步，耗时 962.25s。按原各组最后缓存时间减上组最后缓存时间（首组从 A.json 起算）合计 9342.96s，约 9.71 倍，非同负载严格对照。400/400 通过，成败和组判定无变化，无警告。浮点重跑的 20 组原始指标均有差异，配对候选组均 RMSE 最大差 0.000578 m/s 以内；完整 2900 例 GPU 用时及 15 分钟目标未验证。
 - pytest tests/test_p2*.py tests/test_p1_focus*.py tests/test_v10*.py 为 346 通过、7 跳过、9 失败、7 错误。以 5694ac2 源码复跑 learning_core、resource_a1、resource_v2，失败和错误测试名完全相同，涉及旧外部权重/归档不存在、历史 AST 断言和 Monitor 测试替身。git diff --check 通过。P2 启动器仍在等待其他任务释放显存。
+
+### 2026-12-15 12:07 — 减少评估接触力同步并补充物理回归
+
+- src/tasks/velocity/v10/eval_contacts.py、env.py 在固定评估场景用带掩码的索引归约计算同一套接触力，子步保留碰撞与持续接触判据。训练仍用原始 ActualContacts。p2_eval.py 补充长批次进度、评分版本和场景计数。scripts/benchmark_focus_eval.py 在计时开始时固定源码指纹并检查用例成败。doc/p2_robustness.md、tests/test_p2_batch_physics.py、tests/test_p2_eval.py 增加物理对照与填充接触回归。
+- CPU 实测 logs/a2_v10/eval_opt_physics.log 两项通过。短测 240 条记录完全相等，50.34s 到 16.47s；完整行走 20 例双策略 40 条记录逐项一致，284.08s 到 280.09s。B 乱序回放 145 组指标一致。核心回归 113 通过 3 跳过，扩展 347 通过 9 跳过，9 失败 7 错误与 5694ac2 的失败及错误名称完全一致。
+- 接触力优化尚未在空闲 GPU 上实测。当前 P2 训练快照固定 3be51af，门禁选用已通过 400 例 GPU 对照的 f249e3c。等待显存的 PID 2099733 将原位执行训练器，监视程序 2136400 校验清单后登记评估版本并记录最初两轮的更新文件、显存和日志。P2 未实际占用 GPU，未执行正式训练及 2900 例 GPU 全量验证。
