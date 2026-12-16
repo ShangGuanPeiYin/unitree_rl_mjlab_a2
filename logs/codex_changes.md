@@ -5676,3 +5676,8 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 
 - doc/p2_robustness.md 同步 4096 环境下的评估轮次、CLI、配对保持率、回退与指标说明。核对 logs/a2_v10/p2_focus50_N4096_stable/manifest.json 的五项微调设置、4096/1024 规模和 A 档 100 至 790 轮评估计划。
 - 从 9003066 的独立源码快照运行，GPU 0，主进程 2610130，训练输出与旧目录隔离。预检进程完整更新期间观测到 4656 MiB。P2_GPU_TEST=1 pytest tests/test_p2_env.py tests/test_v10_learning_core.py 共 18 通过，含名义轨迹和 CUDA RNG。正式训练与门禁结果待观测。
+
+### 2026-12-16 13:26 — P2 正式更新与回放回归复核
+
+- 9003066 训练快照三轮预检通过。第 0 轮诊断两策略在名义、零扰动 P2 均为 6/6，扰动均为 4/6。Stage A 前三轮 entropy 为 -10.60746、-10.61765、-10.62473，std 均值 0.099925、0.099837、0.099841，value loss 1.02962、0.01315、0.40431。PID 2610130，GPU 0 实测占用 4668 MiB，日志无 OOM。尚未到 R100，无法判断长期退化和超时改善。
+- CPU 补跑 test_p2_batch_physics、test_v10_runtime_core、test_v10_runtime_task_logging、test_v10_runtime_memory、test_v10_env_contract，34 通过，1 项需显式开启的 196608 条回放池往返测试用 V10_FULL_REPLAY_CPU=1 单独通过。保留原历史基准文件。未运行全仓 pytest。
