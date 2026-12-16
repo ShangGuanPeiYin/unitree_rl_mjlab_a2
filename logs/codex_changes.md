@@ -5671,3 +5671,8 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - 核查旧 P2 共 790 轮。P1 std 为 0.2062–0.2713，R593 全部升到 0.30。R198 名义超时 208 例，重启 180、平台行走 28。value loss 与当轮结束回合数相关系数 0.965，存在同步终止影响，不能仅凭损失值推断熵项主导梯度。六任务回放池各 32768 条，按任务等量抽样，未按阶段分层。保留原时延、奖励和终止条件。
 - src/tasks/velocity/v10 下 dagger.py、model.py、ppo.py、runtime.py 为学习率、熵、保留损失、采样与更新的 std 上限提供可选参数，保留 P1 默认值。p2_train.py、p2_worker.py 共用微调配置，初始 std 精确设为 0.10，记录各任务 timeout、std 和学习率。p2_eval.py 计算 P1 名义通过用例的配对保持率。A 每 100 轮及末轮评估；各阶段首评建立 best，后续未通过且分数下降超过 0.08 或保持率低于 0.92 时校验并恢复本阶段 best，重建 Adam、学习率减半，每阶段至多两次，不退回物理预算。
 - tests/test_p2_{train,eval,stability,update_metrics}.py、tests/test_v10_learning_core.py 覆盖调参、梯度、时序、恢复与指标，使用项目教师路径。a2 环境 pytest tests/test_p2*.py tests/test_p1_focus*.py tests/test_v10_learning_core.py 62 通过、4 跳过。实载 P1_focus_000050.pt 核对除 std 外全部参数与冻结副本相同。git diff --check 通过。尚未完成 GPU 新训练与正式评估，未跑全仓测试。
+
+### 2026-12-16 13:01 — 核对 P2 运行配置与可复现启动
+
+- doc/p2_robustness.md 同步 4096 环境下的评估轮次、CLI、配对保持率、回退与指标说明。核对 logs/a2_v10/p2_focus50_N4096_stable/manifest.json 的五项微调设置、4096/1024 规模和 A 档 100 至 790 轮评估计划。
+- 从 9003066 的独立源码快照运行，GPU 0，主进程 2610130，训练输出与旧目录隔离。预检进程完整更新期间观测到 4656 MiB。P2_GPU_TEST=1 pytest tests/test_p2_env.py tests/test_v10_learning_core.py 共 18 通过，含名义轨迹和 CUDA RNG。正式训练与门禁结果待观测。
