@@ -5665,3 +5665,9 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - src/tasks/velocity/v10/eval_contacts.py、env.py 在固定评估场景用带掩码的索引归约计算同一套接触力，子步保留碰撞与持续接触判据。训练仍用原始 ActualContacts。p2_eval.py 补充长批次进度、评分版本和场景计数。scripts/benchmark_focus_eval.py 在计时开始时固定源码指纹并检查用例成败。doc/p2_robustness.md、tests/test_p2_batch_physics.py、tests/test_p2_eval.py 增加物理对照与填充接触回归。
 - CPU 实测 logs/a2_v10/eval_opt_physics.log 两项通过。短测 240 条记录完全相等，50.34s 到 16.47s；完整行走 20 例双策略 40 条记录逐项一致，284.08s 到 280.09s。B 乱序回放 145 组指标一致。核心回归 113 通过 3 跳过，扩展 347 通过 9 跳过，9 失败 7 错误与 5694ac2 的失败及错误名称完全一致。
 - 接触力优化尚未在空闲 GPU 上实测。当前 P2 训练快照固定 3be51af，门禁选用已通过 400 例 GPU 对照的 f249e3c。等待显存的 PID 2099733 将原位执行训练器，监视程序 2136400 校验清单后登记评估版本并记录最初两轮的更新文件、显存和日志。P2 未实际占用 GPU，未执行正式训练及 2900 例 GPU 全量验证。
+
+### 2026-12-16 12:58 — P2 微调与阶段回退
+
+- 核查旧 P2 共 790 轮。P1 std 为 0.2062–0.2713，R593 全部升到 0.30。R198 名义超时 208 例，重启 180、平台行走 28。value loss 与当轮结束回合数相关系数 0.965，存在同步终止影响，不能仅凭损失值推断熵项主导梯度。六任务回放池各 32768 条，按任务等量抽样，未按阶段分层。保留原时延、奖励和终止条件。
+- src/tasks/velocity/v10 下 dagger.py、model.py、ppo.py、runtime.py 为学习率、熵、保留损失、采样与更新的 std 上限提供可选参数，保留 P1 默认值。p2_train.py、p2_worker.py 共用微调配置，初始 std 精确设为 0.10，记录各任务 timeout、std 和学习率。p2_eval.py 计算 P1 名义通过用例的配对保持率。A 每 100 轮及末轮评估；各阶段首评建立 best，后续未通过且分数下降超过 0.08 或保持率低于 0.92 时校验并恢复本阶段 best，重建 Adam、学习率减半，每阶段至多两次，不退回物理预算。
+- tests/test_p2_{train,eval,stability,update_metrics}.py、tests/test_v10_learning_core.py 覆盖调参、梯度、时序、恢复与指标，使用项目教师路径。a2 环境 pytest tests/test_p2*.py tests/test_p1_focus*.py tests/test_v10_learning_core.py 62 通过、4 跳过。实载 P1_focus_000050.pt 核对除 std 外全部参数与冻结副本相同。git diff --check 通过。尚未完成 GPU 新训练与正式评估，未跑全仓测试。

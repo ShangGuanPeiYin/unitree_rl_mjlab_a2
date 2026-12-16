@@ -3,8 +3,8 @@ import torch
 from .replay import index_batch
 from . import spec
 
-def adam(parameters):
-    return torch.optim.Adam(parameters,lr=spec.LR,betas=(.9,.999),eps=1e-8,weight_decay=0)
+def adam(parameters, *, lr=spec.LR):
+    return torch.optim.Adam(parameters,lr=lr,betas=(.9,.999),eps=1e-8,weight_decay=0)
 
 def observation_to(obs,device): return {k:v.to(device) for k,v in obs.items()}
 

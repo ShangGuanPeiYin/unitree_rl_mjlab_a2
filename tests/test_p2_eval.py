@@ -63,6 +63,7 @@ def test_gate_thresholds_and_paired_cases(tmp_path, monkeypatch, final, nominal,
         return {'rates': dict.fromkeys(spec.ROLES, rate) | {'narrow_stairs':narrow}}
     monkeypatch.setattr(p2_eval, '_measure', measure)
     monkeypatch.setattr(p2_eval, '_summary', lambda _manifest, rows: rows)
+    monkeypatch.setattr(p2_eval, '_retention_rate', lambda current, reference: nominal)
     monkeypatch.setattr(p2_eval, '_formal_nominal', lambda *args: {'g':{'passed':True}})
     monkeypatch.setattr(cases, 'suite', lambda course, suite, replicas: (suite, replicas))
     custom = replace(STAGES['C'], com_xy_m=.018)
@@ -70,6 +71,7 @@ def test_gate_thresholds_and_paired_cases(tmp_path, monkeypatch, final, nominal,
                                    device='cpu', num_envs=10, output_dir=tmp_path, p1_root=tmp_path,
                                    cache_dir=tmp_path, config=custom)
     assert result['passed'] == passed
+    assert result['nominal_retention_rate'] == nominal
     assert visits[0] == visits[1] and visits[2] == visits[3]
     assert visits[0][3] == custom
     assert visits[0][0] == (('PPO_FINAL',100) if final else ('P2_DEV',10))

@@ -58,7 +58,8 @@ def test_real_actor_identity_and_ppo_initialization():
  model.set_phase('P1'); assert model.std.requires_grad
  with torch.no_grad(): model.std[:6]=2;model.std[6:]=-1
  model.constrain_std(); assert model.std.max()<=.30 and model.std.min()>=.05
- blind=BlindTeacher(); state=torch.load('/home/xxs/dog/eth_a2_locomotion_controller/models/model_2000.pt',map_location='cpu',weights_only=False)['actor_state_dict']
+ from src.tasks.velocity.v10.spec import BLIND_PATH
+ blind=BlindTeacher(); state=torch.load(BLIND_PATH,map_location='cpu',weights_only=False)['actor_state_dict']
  net=mlp([45,512,256,128,12]); norm=FrozenETHNormalizer()
  net.load_state_dict({k[4:]:v for k,v in state.items() if k.startswith('mlp.')})
  norm.load_state_dict({k[15:]:v for k,v in state.items() if k.startswith('obs_normalizer.')})

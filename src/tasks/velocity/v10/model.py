@@ -46,7 +46,7 @@ class V10ActorCritic(V09ActorCritic):
         with torch.no_grad(): self.std.fill_(.10)
         self.set_phase('P0')
         return keep
-    def action_distribution(self,obs):
-        return Normal(self(obs),self.std.clamp(.05,.30))
+    def action_distribution(self,obs,max_std=.30):
+        return Normal(self(obs),self.std.clamp(.05,max_std))
     @torch.no_grad()
-    def constrain_std(self): self.std.clamp_(.05,.30)
+    def constrain_std(self,max_std=.30): self.std.clamp_(.05,max_std)

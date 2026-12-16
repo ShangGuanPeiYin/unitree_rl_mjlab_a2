@@ -66,12 +66,12 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
         seen.append((stage, final, sha256(candidate)))
         assert digest == sha256(candidate)
         if len(seen) == 1:
-            return dict(passed=False, score=.5)
+            return dict(passed=False, score=.5, nominal_retention_rate=.95)
         if len(seen) == 2:
             raise InterruptedError('interrupted evaluation')
         for name, weight in model.state_dict().items():
             torch.testing.assert_close(weight, train._load(candidate)['model'][name])
-        return dict(passed=True, score=1.)
+        return dict(passed=True, score=1., nominal_retention_rate=1.)
 
     monkeypatch.setattr(train, '_evaluate', evaluate)
     monkeypatch.setattr(train, '_export', lambda *a: dict(actor_sha256='verified_export'))
@@ -145,13 +145,16 @@ def test_fixed_early_diagnostic_and_retry(tmp_path, monkeypatch):
 def test_sample_aligned_schedule():
     limits, gates, diagnostics = train.schedule(4096)
     assert limits == dict(A=790, B=988, C=1185)
-    assert gates['A'] == [198, 396, 593, 790]
+    assert gates['A'] == [100, 200, 300, 400, 500, 600, 700, 790]
     assert diagnostics == [0, 10, 20, 50]
     for stage, rounds in gates.items():
         assert rounds[-1] == limits[stage]
         assert 0 <= train.STAGE_LIMITS[stage]*8096 - limits[stage]*4096 < 4096
         for i, n in enumerate(rounds[:-1], 1):
-            assert 0 <= n*4096 - 100*i*8096 < 4096
+            if stage == 'A':
+                assert n == 100*i
+            else:
+                assert 0 <= n*4096 - 100*i*8096 < 4096
     assert train.schedule(8096)[0] == train.STAGE_LIMITS
 
 

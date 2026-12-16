@@ -1,4 +1,5 @@
 """On-policy PPO with rollout-normalized GAE and frozen-student retention."""
+import math
 import torch
 from . import spec
 from .dagger import adam,observation_to
@@ -21,10 +22,32 @@ def epoch_batches(size,generator=None):
 def normalize_advantage(a): return (a-a.mean())/(a.std(unbiased=False)+1e-8)
 
 class PPOLearner:
-    def __init__(self,model,seed=42):
-        self.model=model
-        # Both P0 and P1 groups exist at construction so state survives unfreeze.
-        self.optimizer=adam(model.parameters()); self.rng=torch.Generator().manual_seed(seed)
+    def __init__(self, model, seed=42, *, lr=spec.LR, entropy_coef=.003, keep_coef=1., max_std=.30):
+        if (not all(math.isfinite(x) for x in (entropy_coef, keep_coef, max_std))
+                or min(entropy_coef, keep_coef) < 0 or max_std < .05):
+            raise ValueError('invalid PPO coefficients or action std bound')
+        self.model = model
+        self.entropy_coef = entropy_coef
+        self.keep_coef = keep_coef
+        self.max_std = max_std
+        # Preserve the original P0/P1 model protocol for policies with no extra arguments.
+        self._std_options = {} if max_std == .30 else dict(max_std=max_std)
+        self.rng = torch.Generator().manual_seed(seed)
+        self.reset_optimizer(lr)
+
+    @property
+    def lr(self):
+        return self.optimizer.param_groups[0]['lr']
+
+    def reset_optimizer(self, lr):
+        if not math.isfinite(lr) or lr <= 0:
+            raise ValueError('PPO learning rate must be positive and finite')
+        # Keep the sampler stream independent of Adam moments, including on rollback.
+        self.optimizer = adam(self.model.parameters(), lr=lr)
+
+    def action_distribution(self, obs):
+        return self.model.action_distribution(obs, **self._std_options)
+
     def update(self,rollout,keep,reservoir,phase):
         """Flat rollout obs/actions/log_prob/values/returns/advantages; raw sampled actions."""
         if phase not in ('P0','P1'): raise ValueError(phase)
@@ -42,12 +65,12 @@ class PPOLearner:
                     value=torch.maximum((values-target).square(),(old_value+(values-old_value).clamp(-.2,.2)-target).square()).sum()/n
                     loss=value; totals['value']+=float(value.detach())
                     if phase=='P1':
-                        dist=self.model.action_distribution(obs)
+                        dist=self.action_distribution(obs)
                         logp=dist.log_prob(b['actions'].to(device)).sum(-1)
                         old_logp=b['log_prob'].to(device); ratio=(logp-old_logp).exp(); a=b['advantages'].to(device)
                         policy=-torch.minimum(ratio*a,ratio.clamp(.8,1.2)*a).sum()/n
                         entropy=dist.entropy().sum(-1).sum()/n
-                        loss=loss+policy-.003*entropy
+                        loss=loss+policy-self.entropy_coef*entropy
                         totals['policy']+=float(policy.detach()); totals['entropy']+=float(entropy.detach())
                         totals['kl']+=float(((ratio-1)-(logp-old_logp)).detach().sum()/n)
                     loss.backward()
@@ -57,9 +80,9 @@ class PPOLearner:
                         obs=observation_to(index_batch(old,range(start,min(start+spec.MICROBATCH,count)))['obs'],device)
                         with torch.no_grad(): target=keep(obs)
                         retention=(self.model(obs)-target).square().sum()/(12*count)
-                        retention.backward(); totals['keep']+=float(retention.detach())
+                        (self.keep_coef*retention).backward(); totals['keep']+=float(retention.detach())
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(),1.,error_if_nonfinite=True)
-                self.optimizer.step(); self.model.constrain_std()
+                self.optimizer.step(); self.model.constrain_std(**self._std_options)
         return {k:v/20 for k,v in totals.items()}
     def state_dict(self): return dict(optimizer=self.optimizer.state_dict(),rng=self.rng.get_state())
     def load_state_dict(self,state): self.optimizer.load_state_dict(state['optimizer']); self.rng.set_state(state['rng'])

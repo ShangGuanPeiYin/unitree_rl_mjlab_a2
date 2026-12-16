@@ -11,7 +11,7 @@ from .identity import code_fingerprint
 from .model import V10ActorCritic
 from .p2_env import P2Env, StageConfig
 from .p2_eval import evaluate_gate
-from .p2_train import _load, _read, _sample_update, _save, _start_models, _worker
+from .p2_train import P2Tuning, _load, _read, _sample_update, _save, _start_models, _worker
 from .runtime import seed_all
 
 
@@ -22,7 +22,7 @@ def _preflight(path, manifest, device, output, config):
     start = time.monotonic()
     free_before, total = torch.cuda.mem_get_info(device)
     with ResourceMonitor(device) as monitor:
-        model, baseline, learner, bank = _start_models(path, device, manifest['seed'])
+        model, baseline, learner, bank = _start_models(path, device, manifest['seed'], P2Tuning(**manifest['tuning']))
         env = P2Env(num_envs=manifest['num_envs'], seed=manifest['seed'], stage='C', mode='train', device=device,
                     config=config, max_stairs=(manifest['focus'] or {}).get('max_stairs'))
         try:
@@ -40,7 +40,8 @@ def _preflight(path, manifest, device, output, config):
                 resume = _sample_update(env, model, baseline, learner, bank)
                 torch.cuda.synchronize(device)
                 record = _read(output/f'probe_{cycle}.json')
-                record.update(resumed_samples=resume['samples'], free_after_resume=torch.cuda.mem_get_info(device)[0])
+                record.update(std_mean=resume['std_mean'], entropy=resume['losses']['entropy'], lr=resume['lr'],
+                              resumed_samples=resume['samples'], free_after_resume=torch.cuda.mem_get_info(device)[0])
                 cycles.append(record)
                 print(f'preflight cycle {cycle+1}/3 {record}', flush=True)
             probe.unlink()

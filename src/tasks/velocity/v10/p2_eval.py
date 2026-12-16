@@ -250,6 +250,20 @@ def _nominal_grades(manifest, rows, references):
     return grades
 
 
+def _retention_rate(candidate, baseline):
+    """Fraction of the frozen P1 successes still successful on the same cases."""
+    retained = eligible = 0
+    for current, reference in zip(candidate, baseline, strict=True):
+        if current['case_sha256'] != reference['case_sha256']:
+            raise ValueError('nominal retention requires paired cases')
+        if reference['passed']:
+            eligible += 1
+            retained += int(current['passed'])
+    if not eligible:
+        raise ValueError('nominal P1 baseline has no successful cases')
+    return retained / eligible
+
+
 def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir, p1_root, cache_dir, config=None, focus=None):
     from .p2_env import STAGES, StageConfig
     if config is None:
@@ -271,6 +285,11 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
             for name, model in [('candidate', actor), ('p1', baseline)]:
                 rows = _measure(model, manifest, stage, mode, device, num_envs, cache_dir, config, runner=runner)
                 comparison[name] = _summary(manifest, rows)
+                if mode == 'nominal':
+                    if name == 'candidate':
+                        nominal_rows = rows
+                    else:
+                        retention_rate = _retention_rate(nominal_rows, rows)
                 if final and mode == 'nominal' and name == 'candidate':
                     if focus and 'dagger_checkpoint' in focus:
                         # A+B waiver supplies no measured FINAL reference. Evaluate
@@ -306,7 +325,7 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
         passed = passed and rates['narrow_stairs'] >= .85 and all(g['passed'] for g in formal.values())
     report = dict(stage=stage, evaluator_source=code_fingerprint(), eval_num_envs=num_envs,
                   configuration=asdict(config), final=final, passed=passed, score=worst,
-                  nominal_retention=nominal_ok, scoring=SCORING_VERSION,
+                  nominal_retention=nominal_ok, nominal_retention_rate=retention_rate, scoring=SCORING_VERSION,
                   modes=modes, formal_nominal=formal)
     atomic_json(output_dir/'evaluation.json', report)
     return report

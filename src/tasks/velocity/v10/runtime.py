@@ -135,7 +135,7 @@ class FocusSamplingCounts:
 
 
 @torch.no_grad()
-def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budget_limit=None,steps=48):
+def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budget_limit=None,steps=48,action_distribution=None):
     """Same o_t labels/means/value; env keeps physical episodes across calls."""
     is_dagger=phase.startswith('D');result=None;rewards=[];values=[];dones=[];logps=[];executed=[];episodes=[]
     key='PPO' if phase.startswith('P') else phase
@@ -155,7 +155,8 @@ def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budge
                 raise ValueError('teacher labels must be finite Tensor[N,12]; engineering failure before physics')
             row=dict(obs=obs,actions=label,**meta)
         else:
-            dist=model.action_distribution(obs);action=dist.sample();value=model.evaluate(obs).flatten()
+            dist=(action_distribution or model.action_distribution)(obs)
+            action=dist.sample();value=model.evaluate(obs).flatten()
             row=dict(obs=obs,actions=action)
             values.append(value.detach().cpu());logps.append(dist.log_prob(action).sum(-1).detach().cpu())
         reservation=f'{attempt}:{control}'

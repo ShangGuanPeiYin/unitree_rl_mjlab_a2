@@ -1,5 +1,6 @@
 """Train the three robustness courses from a certified P1 checkpoint."""
 import argparse
+from collections import Counter
 import copy
 import fcntl
 import json
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 
 import torch
 
@@ -28,6 +29,23 @@ DIAGNOSTIC_ROUNDS = (0, 5, 10, 25)
 SCHEMA = 'a2-p2-ppo-v2'
 REFERENCE_ENVS = 8096
 DEFAULT_ENVS = 4096
+ROLLBACK_LIMIT = 2
+MAX_SCORE_DROP = .08
+MIN_RETENTION = .92
+
+
+@dataclass(frozen=True)
+class P2Tuning:
+    lr: float = 1.5e-5
+    entropy_coef: float = 0.
+    init_std: float = .10
+    max_std: float = .15
+    keep_coef: float = 2.
+
+    def __post_init__(self):
+        if (not all(math.isfinite(x) for x in asdict(self).values()) or self.lr <= 0
+                or min(self.entropy_coef, self.keep_coef) < 0 or not .05 <= self.init_std <= self.max_std):
+            raise ValueError('require finite PPO settings, lr > 0, nonnegative coefficients and .05 <= init_std <= max_std')
 
 
 def schedule(num_envs):
@@ -39,6 +57,8 @@ def schedule(num_envs):
         raise ValueError('not enough physical budget for a full rollout')
     gates = {s: sorted({aligned(n) for n in range(GATE_INTERVAL, limit, GATE_INTERVAL)
                         if aligned(n) < limits[s]} | {limits[s]}) for s, limit in STAGE_LIMITS.items()}
+    # Bound the time between A checks in actual optimizer rounds.
+    gates['A'] = list(range(GATE_INTERVAL, limits['A'], GATE_INTERVAL)) + [limits['A']]
     return limits, gates, sorted({aligned(n) for n in DIAGNOSTIC_ROUNDS})
 
 
@@ -89,7 +109,7 @@ def _load(path):
     return torch.load(path, weights_only=False, map_location='cpu', mmap=True)
 
 
-def _start_models(path, device, seed):
+def _start_models(path, device, seed, tuning=P2Tuning()):
     p1 = _load(path)
     if p1['course'] != 'P1' or not p1['rounds'].get('PPO'):
         raise ValueError('P2 warm-start requires completed P1 learning state')
@@ -97,7 +117,10 @@ def _start_models(path, device, seed):
     model.load_state_dict(p1['model'], strict=True)
     baseline = copy.deepcopy(model).eval().requires_grad_(False)
     model.set_phase('P1')
-    learner = PPOLearner(model, seed=seed)
+    with torch.no_grad():
+        model.std.fill_(tuning.init_std)
+    learner = PPOLearner(model, seed=seed, lr=tuning.lr, entropy_coef=tuning.entropy_coef,
+                         keep_coef=tuning.keep_coef, max_std=tuning.max_std)
     # The accepted run owns the immutable, balanced replay observations. Only
     # our sampler RNG changes, so P2 checkpoints reference the certified source.
     bank = TaskReservoir(capacity=p1['reservoir']['capacity'], seed=seed)
@@ -155,12 +178,19 @@ def _next_after_gate(stage, rounds, passed, limits=None):
 
 def _sample_update(env, model, baseline, learner, bank, *, ledger=None, stage='C', cap=None):
     batch, stats = collect_rollout(env, model, None, phase='P1', ledger=ledger,
-                                   kind=f'P2-{stage}', budget_limit=cap)
+                                   kind=f'P2-{stage}', budget_limit=cap, action_distribution=learner.action_distribution)
     losses = learner.update(batch, baseline, bank, 'P1')
     if not all(math.isfinite(value) for value in losses.values()):
         raise FloatingPointError('P2 optimizer reported nonfinite metrics')
-    return dict(losses=losses, focus_sampling=stats['focus_sampling'], rollout_id=stats['rollout_id'], samples=stats['samples'],
-                per_task={task: {key: row[key] for key in ('collected_samples', 'completed_episodes', 'failures')}
+    # A completed episode can fail a quality window without a physical timeout.
+    timeouts = Counter(e['task'] for e in stats['episodes'] if e['timeout'])
+    std = model.std.detach()
+    if not torch.isfinite(std).all() or (std < .05).any() or (std > learner.max_std).any():
+        raise FloatingPointError('P2 action std outside configured bounds')
+    return dict(losses=losses, lr=learner.lr, std_min=std.min().item(), std_mean=std.mean().item(),
+                std_max=std.max().item(), focus_sampling=stats['focus_sampling'], rollout_id=stats['rollout_id'], samples=stats['samples'],
+                per_task={task: dict(collected_samples=row['collected_samples'], completed_episodes=row['completed_episodes'],
+                                     failures=row['failures'], timeouts=timeouts[task])
                           for task, row in stats['per_task'].items()})
 
 
@@ -205,10 +235,48 @@ def _evaluate(output, stage, final, device, gate_dir, digest):
     return result
 
 
+def _record_gate(progress, record, passed, model, learner, run_id):
+    """Only rewind weights. Keep RNG streams, episode state and charged rounds current."""
+    stage = progress['stage']
+    best = progress['best'].get(stage)
+    rate = record['nominal_retention_rate']
+    if not 0 <= rate <= 1 or not 0 <= record['score'] <= 1:
+        raise ValueError('invalid gate score or nominal retention')
+    reasons = []
+    if best and not passed:
+        if best['score'] - record['score'] > MAX_SCORE_DROP + 1e-12:
+            reasons.append('score_drop')
+        if rate < MIN_RETENTION:
+            reasons.append('nominal_retention')
+    if not reasons:
+        if best is None or record['score'] > best['score']:
+            progress['best'][stage] = record
+        return None
+    events = progress['rollbacks']
+    if sum(e['stage'] == stage for e in events) >= ROLLBACK_LIMIT:
+        return None
+    source = Path(best['checkpoint'])
+    if sha256(source) != best['sha256']:
+        raise ValueError('rollback checkpoint digest changed')
+    state = _load(source)
+    if (state['schema'] != SCHEMA or state['manifest_sha256'] != run_id
+            or state['progress']['stage'] != stage or state['progress']['round'] != best['round']):
+        raise ValueError('rollback checkpoint does not match stage or run')
+    model.load_state_dict(state['model'], strict=True)
+    old_lr = learner.lr
+    learner.reset_optimizer(old_lr * .5)
+    event = dict(stage=stage, round=progress['round'], total_round=progress['total_round'],
+                 reasons=reasons, score=record['score'], nominal_retention_rate=rate,
+                 best_round=best['round'], best_score=best['score'], best_sha256=best['sha256'],
+                 candidate_sha256=record['sha256'], old_lr=old_lr, lr=learner.lr)
+    events.append(event)
+    return event
+
+
 def _terminal(output, manifest_sha, progress, model, context):
     passed = progress['phase'] == 'passed'
     report = dict(passed=passed, manifest_sha256=manifest_sha, stage=progress['stage'],
-                  total_round=progress['total_round'], status=progress['phase'], best=progress['best'],
+                  total_round=progress['total_round'], status=progress['phase'], best=progress['best'], rollbacks=progress['rollbacks'],
                   last_gate=progress.get('last_gate'), reason=progress.get('reason'))
     if passed:
         candidate = Path(progress['last_gate']['checkpoint'])
@@ -221,7 +289,8 @@ def _terminal(output, manifest_sha, progress, model, context):
     return passed
 
 
-def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS, eval_n=1024, seed=42, config_path=None):
+def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS, eval_n=1024, seed=42, config_path=None,
+          tuning=P2Tuning()):
     from .p2_env import P2Env, STAGES
     curriculum = STAGES
     if config_path is not None:
@@ -236,6 +305,8 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
     manifest = dict(p1_root=str(context['p1_root']), focus=focus, schema=SCHEMA, source=code_fingerprint(), p1_checkpoint=str(checkpoint),
                     p1_sha256=context['checkpoint_sha256'], certificate_sha256=context['certificate_sha256'],
                     acceptance_event=context['acceptance_event'], seed=seed, num_envs=num_envs,
+                    tuning=asdict(tuning), rollback=dict(max_per_stage=ROLLBACK_LIMIT, lr_factor=.5,
+                                                        max_score_drop=MAX_SCORE_DROP, min_retention=MIN_RETENTION),
                     eval_batch=eval_n, rollout=spec.ROLLOUT, round_limits=limits,
                     gate_rounds=gates, diagnostic_rounds=diagnostics, curriculum={k:asdict(v) for k,v in curriculum.items()})
     # Normalize tuples from dataclasses to their persisted JSON form.
@@ -249,7 +320,7 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
 
     _preflight(output, device)
     seed_all(seed)
-    model, baseline, learner, bank = _start_models(checkpoint, device, seed)
+    model, baseline, learner, bank = _start_models(checkpoint, device, seed, tuning)
     ledger = BudgetLedger(output/'training_costs.jsonl')
     ledger.reconcile_uncertain()
     latest = output/'latest.pt'
@@ -264,7 +335,7 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
         restore_rng(payload['rng'])
         del payload
     else:
-        progress = dict(stage='A', phase='train', round=0, total_round=0, best={},
+        progress = dict(stage='A', phase='train', round=0, total_round=0, best={}, rollbacks=[],
                         last_update=None, env_state=None)
         _snapshot(latest, run_id, model, learner, bank, progress)
     _publish_update(output, progress, ledger)
@@ -325,13 +396,14 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
                 result = _evaluate(output, stage, phase=='final', device, gate_dir, digest)
                 result = dict(result, checkpoint_sha256=digest, manifest_sha256=run_id)
                 atomic_json(report_path, result)
-            record = dict(checkpoint=str(candidate), sha256=digest, report=str(report_path), score=result['score'])
+            record = dict(checkpoint=str(candidate), sha256=digest, report=str(report_path), score=result['score'],
+                          round=progress['round'], nominal_retention_rate=result['nominal_retention_rate'])
+            rollback = None
             progress['last_gate'] = record
             if phase == 'final':
                 progress['phase'] = 'passed' if result['passed'] else 'final_failed'
             else:
-                if stage not in progress['best'] or record['score'] > progress['best'][stage]['score']:
-                    progress['best'][stage] = record
+                rollback = _record_gate(progress, record, result['passed'], model, learner, run_id)
                 next_stage, stage_round, next_phase = _next_after_gate(stage, progress['round'], result['passed'], limits)
                 if next_stage != stage:
                     if env is not None:
@@ -342,13 +414,15 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
                     progress['env_state'] = None
                 progress.update(stage=next_stage, round=stage_round, phase=next_phase)
             _snapshot(latest, run_id, model, learner, bank, progress)
+            if rollback:
+                print(json.dumps(dict(event='rollback', **rollback)), flush=True)
         return _terminal(output, run_id, progress, model, context)
     finally:
         if env is not None:
             env.close()
 
 
-def main():
+def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
@@ -356,13 +430,27 @@ def main():
     parser.add_argument('--num-envs', type=int, default=DEFAULT_ENVS)
     parser.add_argument('--eval-num-envs', '--eval-batch', dest='eval_batch', type=int, default=1024)
     parser.add_argument('--config', type=Path, help='JSON dynamics, latency and map error profiles keyed by A, B and C')
+    parser.add_argument('--lr', type=float, default=P2Tuning.lr)
+    parser.add_argument('--entropy-coef', type=float, default=P2Tuning.entropy_coef)
+    parser.add_argument('--init-std', type=float, default=P2Tuning.init_std)
+    parser.add_argument('--max-std', type=float, default=P2Tuning.max_std)
+    parser.add_argument('--keep-coef', type=float, default=P2Tuning.keep_coef)
     acceptance = parser.add_mutually_exclusive_group()
     acceptance.add_argument('--approved-focus-ab', type=Path,
                             help='Explicitly waive P1 FINAL using complete focused A and B reports under this run')
     acceptance.add_argument('--focus-certificate', type=Path)
     acceptance.add_argument('--approved-aggregate-result', type=Path,
                         help='Operator-approved completed P1 evaluation for this checkpoint')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        tuning = P2Tuning(**{key: getattr(args, key) for key in asdict(P2Tuning())})
+    except ValueError as error:
+        parser.error(str(error))
+    return args, tuning
+
+
+def main():
+    args, tuning = _parse_args()
     from .p2_handoff import verify_accepted, verify_focus
     from scripts.run_main_with_watchdog import install_capture_guard
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -393,7 +481,7 @@ def main():
             context = verify_accepted(checkpoint)
         install_capture_guard()
         passed = train(args.checkpoint, args.output_dir, context, device=args.device,
-                       num_envs=args.num_envs, eval_n=args.eval_batch, config_path=args.config)
+                       num_envs=args.num_envs, eval_n=args.eval_batch, config_path=args.config, tuning=tuning)
     return 0 if passed else 2
 
 
