@@ -131,7 +131,7 @@ def test_resume_services_pending_gate_before_next_rollout(tmp_path,monkeypatch):
     import src.tasks.velocity.watch_your_step.training as training
     from types import SimpleNamespace
     p=Policy();f=Predictor();f.version.fill_(1);l=Learner(p)
-    state=dict(phase='adaptation',round=25,assessed=0,adaptation_streak=0,
+    state=dict(phase='adaptation',round=25,assessed=0,adaptation_streak=0,reward_version=training.REWARD_VERSION,
                curriculum=Curriculum().state_dict(),num_envs=2,seed=42,fpm_refit_at=25)
     save_checkpoint(tmp_path,p,f,l,state)
     events=[]
@@ -156,8 +156,8 @@ def test_restart_requires_actual_signed_distance():
         row['position'][0]=3.01 if v>0 else -3.01
         assert t.advance(row)['success']
 
-def test_success_reward_cannot_mask_physical_failure():
-    from src.tasks.velocity.watch_your_step.rewards import compute_reward
+@pytest.fixture
+def reward_frame():
     n=2
     frame=dict(command=torch.tensor([[.3,0,0],[-.3,0,0]]),body_velocity=torch.tensor([[.3,0,0],[-.3,0,0]]),
       body_angular_velocity=torch.zeros(n,3),reward_contact=torch.ones(n,4,dtype=torch.bool),
@@ -168,6 +168,14 @@ def test_success_reward_cannot_mask_physical_failure():
       undesired_contact=torch.zeros(n,dtype=torch.bool),success=torch.zeros(n,dtype=torch.bool))
     frame.update(v_body=frame['body_velocity'], yaw_rate=torch.zeros(n),stable=torch.ones(n,dtype=torch.bool),
                  hold_phase=torch.zeros(n,dtype=torch.bool), hold_drift_m=torch.zeros(n))
+    frame.update(on_rough=torch.zeros(n,dtype=torch.bool),clearance=torch.full((n,),.36),
+                 roll_deg=torch.zeros(n),pitch_deg=torch.zeros(n),relative_attitude_deg=torch.zeros(n,2))
+    return frame
+
+
+def test_success_reward_cannot_mask_physical_failure(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward
+    frame=reward_frame
     reward,terms=compute_reward(frame)
     assert (reward<-19).all() and not terms['raw']['progress'].any()
     frame['physical_failure'].fill_(False);r,_=compute_reward(frame)
@@ -176,14 +184,14 @@ def test_success_reward_cannot_mask_physical_failure():
     frame['v_body']=frame['v_body']*(2/3)
     frame['delta_world']*=2/3
     slow=compute_reward(frame)[1]['raw']
-    torch.testing.assert_close(slow['tracking_x'],torch.full((n,),0.1690133),atol=1e-5,rtol=0)
+    torch.testing.assert_close(slow['tracking_x'],torch.full_like(slow['tracking_x'],0.1690133),atol=1e-5,rtol=0)
     assert (slow['shortfall']>0).all()
     frame['delta_world']*=-1
     assert (compute_reward(frame)[1]['raw']['progress']<0).all()
     frame['delta_world']*=-3
     torch.testing.assert_close(compute_reward(frame)[1]['raw']['progress'],baseline['progress'])
     frame['command'].fill_(0.)
-    for name in ('hold_support','hold_linear','hold_angular','hold_feet','hold_joints'):
+    for name in ('hold_pose','hold_support','hold_linear','hold_angular','hold_feet','hold_joints'):
         assert not baseline[name].any()
     frame['hold_phase'].fill_(True)
     frame['stable'][1]=False
@@ -340,7 +348,8 @@ def test_fast_track_thresholds(level,scores,fast):
     assert c.complete==(level==22) and c.level==min(level+1,22)
 
 
-def test_cross_code_ppo_continuation(tmp_path,monkeypatch):
+@pytest.mark.parametrize('upgrade',[False,True])
+def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
     from types import SimpleNamespace
     from src.tasks.velocity.watch_your_step import training,budget
     from src.tasks.velocity.watch_your_step.common.checkpoint import sha256
@@ -348,20 +357,35 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch):
     for name in ('learning','evaluation','fpm'):
         (ledger/f'{name}_costs.jsonl').touch()
     state=dict(phase='ppo',round=275,assessed=250,curriculum=Curriculum(2,1).state_dict(),
-               fpm_refit_at=200,num_envs=2,ledger_dir=str(ledger),reward_version=training.REWARD_VERSION,
+               fpm_refit_at=200,num_envs=2,ledger_dir=str(ledger),
+               reward_version='wys-task-v3' if upgrade else training.REWARD_VERSION,
                source_sha256=training.SOURCE_SHA256,handoff_sha256=training.ROUND100_SHA)
     p=Policy();f=Predictor();f.version.fill_(6);l=Learner(p)
+    # Seed real Adam moments, not just a different learning rate.
+    weight=next(p.parameters())
+    weight.grad=torch.ones_like(weight)
+    l.optimizer.step()
+    assert l.optimizer.state
     l.updates=123;l.optimizer.param_groups[0]['lr']=.00023
     l.rng.manual_seed(888)
     path=save_checkpoint(tmp_path/'parent',p,f,l,state)
+    if upgrade:
+        args=SimpleNamespace(output=path.parent,device='cpu',num_envs=2,stop_after=275)
+        with pytest.raises(ValueError,match='reward version mismatch'):
+            training.train(args)
     data=torch.load(path,weights_only=False);data['code']='old';torch.save(data,path)
     with pytest.raises(ValueError):load_checkpoint(path,'cpu')
     class Env:
-        def __init__(self,*a,**kw):pass
+        def __init__(self,*a,**kw):
+            assert kw['level']==2
+            torch.testing.assert_close(kw['predictor'].state_dict(),f.state_dict(),rtol=0,atol=0)
         def close(self):pass
     def collect(self,env,cost,**kw):
-        assert self.updates==123 and torch.equal(self.rng.get_state(),l.rng.get_state())
-        assert self.optimizer.param_groups[0]['lr']==.00023
+        torch.testing.assert_close(self.policy.state_dict(),p.state_dict(),rtol=0,atol=0)
+        expected=Learner(p) if upgrade else l
+        assert self.updates==expected.updates
+        assert torch.equal(self.rng.get_state(),expected.rng.get_state())
+        torch.testing.assert_close(self.optimizer.state_dict(),expected.optimizer.state_dict(),rtol=0,atol=0)
         uid=cost.reserve(2,{});cost.commit(uid)
         raise StopIteration
     monkeypatch.setattr(budget,'plan',lambda *a:{})
@@ -373,5 +397,43 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch):
     args.output=tmp_path/'new'
     with pytest.raises(StopIteration):training.train(args)
     receipt=json.loads((args.output/'continuation.json').read_text())
-    assert receipt['state']==state and receipt['sha256']==sha256(path) and receipt['fpm_version']==6
+    assert receipt['previous_reward_version']==state['reward_version']
+    assert receipt['reward_version']==training.REWARD_VERSION
+    assert receipt['optimizer_reset'] is upgrade
+    assert receipt['state']==dict(state,reward_version=training.REWARD_VERSION)
+    assert receipt['sha256']==sha256(path) and receipt['fpm_version']==6
     assert (ledger/'learning_costs.jsonl').stat().st_size and not (args.output/'learning_costs.jsonl').exists()
+
+
+@pytest.mark.parametrize('rough,height,roll,pitch,relative,gate',[
+    (False,.29,0.,0.,(0.,0.),math.exp(-(.07/.04)**2)),
+    (False,.36,-12.,0.,(0.,0.),math.exp(-4)),
+    (False,.3978,.38,-10.4335,(0.,0.),math.exp(-(10.4335/6)**2)),
+    (False,.37,0.,11.,(0.,0.),math.exp(-(11/6)**2)),
+    (True,.34,12.,5.,(0.,0.),1.),
+    (True,.30,0.,0.,(3.,-6.),math.exp(-2)),
+])
+def test_v4_pose_scales_all_hold_shaping(reward_frame,rough,height,roll,pitch,relative,gate):
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward,REWARD_VERSION
+    assert REWARD_VERSION=='wys-task-v4'
+    frame=reward_frame
+    frame['physical_failure'].zero_()
+    frame['command'].zero_()
+    frame['v_body'].zero_()
+    frame['hold_phase'].fill_(True)
+    frame['on_rough'][1]=rough
+    frame['clearance'][1]=height
+    frame['roll_deg'][1]=roll
+    frame['pitch_deg'][1]=pitch
+    frame['relative_attitude_deg'][1]=torch.tensor(relative)
+    frame['stable'][1]=False
+    _,terms=compute_reward(frame)
+    names=('hold_pose','hold_support','hold_linear','hold_angular','hold_feet','hold_joints')
+    for key in names:
+        assert terms['raw'][key].tolist()==pytest.approx([1.,gate],rel=1e-5)
+    assert terms['weighted']['stand'].tolist()==pytest.approx([.02,0.])
+    assert terms['weighted']['hold_pose'].tolist()==pytest.approx([.02,.02*gate],rel=1e-5)
+    total=sum(terms['weighted'][key] for key in names)
+    assert total.tolist()==pytest.approx([.07,.07*gate],rel=1e-5)
+    if not rough:
+        assert total[1] < total[0]*.06

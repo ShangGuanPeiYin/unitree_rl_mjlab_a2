@@ -68,11 +68,13 @@ def train(args, monitor=None):
     ppo_from = getattr(args,'ppo_from',None)
     latest = out/'latest.json'
     prior = json.loads(latest.read_text())['state'] if latest.exists() else {}
+    if latest.exists() and prior.get('reward_version') != REWARD_VERSION:
+        raise ValueError('reward version mismatch')
     if parent:
         digest=sha256(parent)
         policy,predictor,saved=load_checkpoint(parent,device,check_code=False)
         prior=saved['state']
-        if (prior['phase']!='ppo' or prior.get('reward_version')!=REWARD_VERSION
+        if (prior['phase']!='ppo' or not prior.get('reward_version')
                 or prior['num_envs']!=args.num_envs or not prior.get('ledger_dir')):
             raise ValueError('incompatible PPO continuation')
     if ppo_from and (Path(ppo_from).resolve().parent == out.resolve() or
@@ -88,7 +90,6 @@ def train(args, monitor=None):
     adapt_ledger=Ledger(ledger_dir/'learning_costs.jsonl','adaptation',adaptation_budget)
     ppo_ledger=Ledger(ledger_dir/'learning_costs.jsonl','ppo',ppo_budget)
     fpm_ledger=Ledger(ledger_dir/'fpm_costs.jsonl','fpm',50_000_000)
-    latest=out/'latest.json'
     sampler=None
     saved_rng=None
     if parent or latest.exists():
@@ -101,16 +102,23 @@ def train(args, monitor=None):
         state=saved['state']
         if state != prior:
             raise ValueError('latest receipt and checkpoint state differ')
-        if state.get('handoff_sha256') and state['reward_version'] != REWARD_VERSION:
-            raise ValueError('reward version mismatch')
         if state['num_envs']!=args.num_envs:raise ValueError('environment count differs')
+        previous_reward_version=state['reward_version']
+        optimizer_reset=previous_reward_version != REWARD_VERSION
         learner=Learner(policy)
-        learner.optimizer.load_state_dict(saved['optimizer'])
-        learner.rng.set_state(saved['learner_rng']);learner.updates=saved['updates']
+        if optimizer_reset:
+            # Only an explicit import into a fresh run may change the value scale.
+            state=dict(state, reward_version=REWARD_VERSION)
+        else:
+            learner.optimizer.load_state_dict(saved['optimizer'])
+            learner.rng.set_state(saved['learner_rng'])
+            learner.updates=saved['updates']
         saved_rng=saved['rng']
         sampler=saved['sampler']
         if parent:
             atomic_json(out/'continuation.json',dict(checkpoint=str(parent),sha256=digest,
+                previous_reward_version=previous_reward_version,reward_version=REWARD_VERSION,
+                optimizer_reset=optimizer_reset,previous_updates=saved['updates'],reward=CONFIG,
                 code=saved['code'],state=state,updates=learner.updates,fpm_version=int(predictor.version)))
         teacher=load_teacher(source,device) if state['phase']=='adaptation' else None
     elif ppo_from:
@@ -132,7 +140,7 @@ def train(args, monitor=None):
         learner=Learner(policy)
         state=dict(phase='adaptation',round=0,assessed=0,adaptation_streak=0,
                    curriculum=Curriculum().state_dict(),num_envs=args.num_envs,seed=42,
-                   fpm_refit_at=0,source_sha256=report['source_sha256'])
+                   fpm_refit_at=0,source_sha256=report['source_sha256'],reward_version=REWARD_VERSION)
     curriculum=Curriculum(**state['curriculum'])
     env=None
     try:
@@ -151,7 +159,8 @@ def train(args, monitor=None):
             emit(event='initialized',fpm=report)
         if saved_rng is not None:
             restore_random(saved_rng,device)
-            emit(event='resumed',semantics='fresh episodes; optimizer, sampler, budgets and FPM retained',state=state)
+            emit(event='resumed',semantics='fresh episodes with sampler, budgets and FPM retained',
+                 optimizer_reset=optimizer_reset,updates=learner.updates,state=state)
         while True:
             if monitor is not None:
                 atomic_json(out/'resources.json',monitor.check())

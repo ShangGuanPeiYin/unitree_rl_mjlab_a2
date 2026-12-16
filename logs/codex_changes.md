@@ -5725,3 +5725,20 @@ a2 环境运行 pytest -q tests，74 项全部通过，1 条 torch.jit 弃用警
 src/tasks/velocity/watch_your_step/curriculum.py 保留基础通过条件，非末关全组至少 18/20 且总体至少 98% 即单次晋级，其余及末关仍需连续两次。scripts/train_watch_your_step.py 和 training.py 新增互斥 --continue-from，仅显式导入至新目录时跨指纹，检查 PPO 阶段、奖励版本、环境数和原账本，记录 continuation.json，沿用优化器、随机状态、采样游标及课程状态，从新回合继续，不重跑初始复评。常规恢复仍核对指纹。
 
 tests/test_watch_your_step.py 增加 98% 边界、普通通过、17/20、末关及跨指纹恢复和共用账本测试。a2 环境 pytest -q tests 全部 79 项通过，1 条 torch.jit 弃用警告。本次提交前未执行新目录正式续训或完整课程验收。
+
+## 2026-12-16 Watch Your Step Level 2 停车姿态诊断与 wys-task-v4
+
+为排查 R450、R500、R550 仅剩的 hold_continuity 失败，等待 PID 2250200 完成 R565，校验 latest.json 和实际文件的 SHA-256 后发送 SIGINT。该后台进程忽略 SIGINT，随即用 SIGTERM 停机，确认进程退出并释放锁。来源为 /home/xingshenxu/research/unitree_rl_mjlab_a2_multiskill/logs/watch_your_step/ppo_reward_v3_fasttrack/ppo_000565_fpm0007_ea47d5702ed1.pt，SHA-256 e52517ae6cd454038bc37bf435dc76d4ddf83e09db4be741653b1e8063d2bda6，FPM v7，Level 2，streak 0，assessed 550，fpm_refit_at 450，原优化步 10684。
+
+GPU 1 上用 v3 代码、确定性均值动作和单环境重放 R550 平地 +0.3 m/s STOP 失败案例 c013cf2fe0f4d821fc021f93a54a7b6774b495fae96b086ce35fbf54d096e83a。每次完整重放 500 步行走、100 步减速、1000 步 HOLD。逐帧对照评分器 bad_bits，两个版本均在 HOLD 第 25 帧建立锚点。完整 HOLD 的最小值至最大值如下，角速度为世界系向量范数。
+
+| 策略 | 离地 m | roll ° | pitch ° | 角速度 rad/s | 锚定后异常帧 |
+|---|---|---|---|---|---|
+| R565 | 0.382822 至 0.395991 | -3.64710 至 -1.92781 | -9.44685 至 -6.48121 | 0.000945 至 0.085773 | 0/976 |
+| R550 | 0.382558 至 0.397807 | -3.21460 至 0.37597 | -10.43346 至 -7.38884 | 0.003379 至 0.039073 | 46/976 |
+
+最新策略未复现，因此用原评估身份匹配的 R550 权重 b1feb41548979f8f6f840314795046a6dc1c1a0cd72cb52e32ed2b4fa5c247b5 做同例对照。该单环境轨迹在第 955 帧开始俯仰角越界，第 960 帧触发连续性失败。最后 50 帧有 46 帧异常，原批评估为 50 帧。46 帧全部由 pitch 引起，未出现高度、横滚、角速度、线速度、支撑或漂移越界。无法由本例确定力矩惩罚的因果作用。logs/watch_your_step/hold_v4_diagnostic/ 保留明细、角速度分量和诊断脚本。首次尝试第 1153 步中断，连同两次完整诊断，工程账本新增计费 4353、确认执行 4352、未决 1。
+
+src/tasks/velocity/watch_your_step/rewards.py 升级 v4，平地与粗糙地目标高度分别为 0.36 和 0.34 m，低于目标的高度差与姿态误差分别用 0.04 m、6° 指数衰减，粗糙地用相对姿态。新增权重 1 的 hold_pose，五项静止奖励共用此门控，保留独立 stand、漂移和原验收条件。training.py 对同目录恢复严格检查版本，新目录显式跨版本导入时重建 Learner，重置 Adam、内部打乱随机数和优化步，保留策略、FPM、课程、采样状态及原账本，continuation.json 记录前后版本、来源和优化步。相同版本迁移仍恢复优化器。
+
+tests/test_watch_your_step.py 覆盖 0.36 m 水平站立满奖、低蹲和俯仰横滚衰减、实际失败姿态、粗糙地相对姿态、原地版本拒绝、同版本继承和跨版本重置（含真实 Adam 动量、权重、课程和账本）。提取测试夹具后修复一处旧断言的变量引用，a2 环境最终 pytest -q tests 全部 86 项通过，仅 torch.jit 弃用告警。提交前未执行 v4 完整开发评估或最终验收。

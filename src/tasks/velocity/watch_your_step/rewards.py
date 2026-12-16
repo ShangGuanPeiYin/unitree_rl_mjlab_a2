@@ -4,11 +4,11 @@ import torch
 DT = .02
 
 
-REWARD_VERSION = 'wys-task-v3'
+REWARD_VERSION = 'wys-task-v4'
 WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                vertical_velocity=-.5, roll_pitch_velocity=-.05, torque=-1e-5,
                joint_acceleration=-2.5e-8, action_rate=-.01, undesired_contact=-1.,
-               joint_deviation=-1., stand=1., hold_support=.6, hold_linear=.5,
+               joint_deviation=-1., stand=1., hold_pose=1., hold_support=.6, hold_linear=.5,
                hold_angular=.4, hold_feet=.5, hold_joints=.5, drift=-.5, progress=1., shortfall=-1., slip=-.1)
 CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, dt=DT, sigma_min=.05,
               sigma_fraction=.25, moving_threshold=.05, min_progress=.8,
@@ -25,6 +25,15 @@ def compute_reward(frame):
     ratio = displacement / (DT * speed.abs().clamp_min(CONFIG['moving_threshold']))
     support = frame['reward_contact'].any(-1)
     holding = frame['hold_phase'] & (command == 0).all(-1)
+    # Reward clearance above the grading floor and alignment to the support plane.
+    rough = frame['on_rough']
+    target_h = torch.where(rough, .34, .36)
+    height_gate = torch.exp(-((target_h - frame['clearance']).clamp_min(0.) / .04).square())
+    att_err = torch.where(rough[:, None], frame['relative_attitude_deg'],
+                          torch.stack((frame['roll_deg'], frame['pitch_deg']), -1)).abs().amax(-1)
+    att_gate = torch.exp(-(att_err / 6.).square())
+    pose_gate = height_gate * att_gate
+    hold_pose = pose_gate * holding
     failure = frame['physical_failure']
     omega = frame['body_angular_velocity']
     raw = dict(
@@ -34,11 +43,12 @@ def compute_reward(frame):
         progress=ratio.clamp(-1, 1) * moving * support * ~failure,
         shortfall=(CONFIG['min_progress']-ratio).clamp(0, 1) * moving,
         stand=(holding & frame['stable']).float(),
-        hold_support=frame['safe_support'].float().mean(-1)*holding,
-        hold_linear=torch.exp(-velocity.square().sum(-1)/.10**2)*holding,
-        hold_angular=torch.exp(-omega.square().sum(-1)/.35**2)*holding,
-        hold_feet=torch.exp(-(frame['foot_tangent_speed']/.15).square()).mean(-1)*holding,
-        hold_joints=torch.exp(-(frame['qdot']/1.5).square()).mean(-1)*holding,
+        hold_pose=hold_pose,
+        hold_support=frame['safe_support'].float().mean(-1) * hold_pose,
+        hold_linear=torch.exp(-velocity.square().sum(-1)/.10**2) * hold_pose,
+        hold_angular=torch.exp(-omega.square().sum(-1)/.35**2) * hold_pose,
+        hold_feet=torch.exp(-(frame['foot_tangent_speed']/.15).square()).mean(-1) * hold_pose,
+        hold_joints=torch.exp(-(frame['qdot']/1.5).square()).mean(-1) * hold_pose,
         drift=torch.log1p(frame['hold_drift_m']/CONFIG['drift_scale']) * holding,
         slip=(frame['foot_tangent_speed'].square()*frame['reward_contact']).sum(-1),
         vertical_velocity=frame['body_velocity'][:,2].square(),
