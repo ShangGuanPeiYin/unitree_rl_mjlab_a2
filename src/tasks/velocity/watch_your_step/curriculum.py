@@ -57,6 +57,17 @@ def cumulative_groups(level):
     return list(rows.values())
 
 
+def training_groups(level):
+    """Emphasize braking after forward travel in early lessons only."""
+    current = lesson_groups(level)
+    review = cumulative_groups(level-1) if level else []
+    if level < LEVELS.index('up_10'):
+        for pool in (current, review):
+            # Two extra slots per 11 ground groups, including on the older terrains.
+            pool.extend([g for g in pool if g['task']=='STOP' and g['command'][0]>0])
+    return current, review
+
+
 def manifest(level, final=False):
     suite, count = ('final',100) if final else ('dev',20)
     return [cases.case_from_group(g,i,suite=suite,seed=42)

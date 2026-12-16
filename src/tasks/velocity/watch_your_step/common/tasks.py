@@ -5,6 +5,7 @@ from copy import deepcopy
 from enum import StrEnum
 import math
 
+from .cases import short_training_stop
 from .geometry import support_bands
 from .physical_utils import motion_at
 
@@ -62,7 +63,7 @@ class TaskState:
         self.down_start_x = None
         self.down_start_step = None
         self.max_steps = int(case['max_steps'])
-        self.short_stop = self.task == 'STOP' and case.get('suite') == 'train'
+        self.short_stop = short_training_stop(case)
         self.episode_steps = 300 if self.short_stop else 1000
         self.restart_y = 0.
         self.restart_distance = 0.

@@ -125,6 +125,10 @@ class PhysicalEnvironment:
         self.physics_step_id = 0
         self._allocate_roles()
         self.terrains = terrain_catalog(self.fixed_cases if terrain_templates is None else terrain_templates)
+        self.ground = None
+        if (all(t.kind in ('flat','rough','slope') for t in self.terrains)
+                and any(t.kind != 'flat' for t in self.terrains)):
+            self.ground = geometry.GroundHeights(self.terrains, self.device)
         self._terrain_ids = {t: i for i, t in enumerate(self.terrains)}
         self._origins = geometry.atlas_origins(self.terrains)
         self.origins = torch.as_tensor(self._origins, dtype=torch.float32, device=device)
@@ -310,6 +314,14 @@ class PhysicalEnvironment:
             if len(points) != self.num_envs:
                 raise ValueError('partial map queries need explicit world ids')
             env_ids = torch.arange(self.num_envs, device=self.device)
+        if self.ground is not None:
+            # Bound the temporary grid tensors when refreshing thousands of maps.
+            if points.ndim == 4 and len(points) > 512:
+                parts = [self.query_surface(p, t, i) for p,t,i in zip(
+                    points.split(512), tile_ids.split(512), env_ids.split(512))]
+                return torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts])
+            origin = self.origins[tile_ids, :2].view(len(points), *([1]*(points.ndim-2)), 2)
+            return self.ground.query(points-origin, tile_ids)[:2]
         width = self.widths[env_ids]
         out = torch.zeros(points.shape[:-1], device=points.device, dtype=points.dtype)
         valid = torch.zeros_like(out, dtype=torch.bool)
@@ -451,6 +463,10 @@ class PhysicalEnvironment:
         g_level = self.g_level.clone()
         cruise = torch.tensor([p in MOVING_PHASES for p in phase], device=self.device)
         hold_phase = torch.tensor([p in ('HOLD', 'STAND') for p in phase], device=self.device)
+        # Snapshot before advance/reset so frame 301 is the first late HOLD.
+        stand = torch.tensor([p == 'STAND' for p in phase], device=self.device)
+        late_hold = torch.tensor([s.phase == 'HOLD' and s.phase_steps >= 300 for s in self.states],
+                                 device=self.device)
         climb = torch.tensor([p == 'CLIMB' for p in phase], device=self.device)
         actions = torch.where(padding[:, None], torch.zeros_like(actions), actions)
         self.action_manager.process_action(actions)
@@ -494,7 +510,17 @@ class PhysicalEnvironment:
         support_h = self.contacts.point[..., 2]
         world_command = yaw_to_world(command[:, :2], action_yaw)
         bottom_side = feet_local[..., 0] < 0.
-        for tid, terrain in enumerate(self.terrains):
+        if self.ground is not None:
+            # Ground tiles have identical bounds and insets. Only the surface varies.
+            inside = geometry.safe_top(feet_local[..., :2], support_h, self.terrains[0])
+            bounds = geometry.corridor(local[:, :2], self.terrains[0])
+            expected_h = base_h
+            _, hvalid, normal = self.ground.query(local[:, :2], self.tile_ids)
+            on_rough = hvalid & self.ground.rough[self.tile_ids]
+            query_normal = torch.where(on_rough[:, None], normal, query_normal)
+            landing_height, landing_valid, _ = self.ground.query(
+                feet_local[..., :2]+.2*world_command[:, None], self.tile_ids)
+        for tid, terrain in enumerate(self.terrains if self.ground is None else ()):
             mask = self.tile_ids == tid
             if not bool(mask.any()):
                 continue
@@ -630,6 +656,7 @@ class PhysicalEnvironment:
         self._build_observation(True)
         terminal = self.observe()
         info = dict(frame=frame, episodes=episodes, terminal_observation=terminal, metadata=metadata,
+                    stand=stand, late_hold=late_hold,
                     success=success, failure=failure, timeout=tensor(timeouts), physical_samples=self.num_envs,
                     reward_terms=terms, hold_drift_m=reward_frame['hold_drift_m'])
         info['touchdown_events'] = {key: torch.cat([event[key] for event in touchdown_events])

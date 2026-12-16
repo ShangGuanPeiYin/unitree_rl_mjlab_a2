@@ -109,6 +109,10 @@ def train(args, monitor=None):
         if optimizer_reset:
             # Only an explicit import into a fresh run may change the value scale.
             state=dict(state, reward_version=REWARD_VERSION)
+            # The first Adam update has no second-moment history. Start at the
+            # adaptive KL schedule's floor and let that schedule ramp back up.
+            for group in learner.optimizer.param_groups:
+                group['lr']=1e-5
         else:
             learner.optimizer.load_state_dict(saved['optimizer'])
             learner.rng.set_state(saved['learner_rng'])
@@ -119,6 +123,7 @@ def train(args, monitor=None):
             atomic_json(out/'continuation.json',dict(checkpoint=str(parent),sha256=digest,
                 previous_reward_version=previous_reward_version,reward_version=REWARD_VERSION,
                 optimizer_reset=optimizer_reset,previous_updates=saved['updates'],reward=CONFIG,
+                initial_learning_rate=learner.optimizer.param_groups[0]['lr'],
                 code=saved['code'],state=state,updates=learner.updates,fpm_version=int(predictor.version)))
         teacher=load_teacher(source,device) if state['phase']=='adaptation' else None
     elif ppo_from:
@@ -217,6 +222,10 @@ def train(args, monitor=None):
                 state['phase']='adaptation_failed' if adapting else 'budget_exhausted'
                 save_checkpoint(out,policy,predictor,learner,state,env);break
             number+=1
+            # Split each PPO minibatch into fewer device transfers. Rollout
+            # length, minibatch size and the number of Adam steps stay fixed.
+            if not adapting and learner.device.type == 'cuda':
+                learner.microbatch = 1024
             batch=learner.collect(env,adapt_ledger if adapting else ppo_ledger,
                 teacher=teacher,adaptation_round=number if adapting else 0)
             verify_first = bool(state.get('handoff_sha256') and number == 1)

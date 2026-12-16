@@ -5742,3 +5742,15 @@ GPU 1 上用 v3 代码、确定性均值动作和单环境重放 R550 平地 +0.
 src/tasks/velocity/watch_your_step/rewards.py 升级 v4，平地与粗糙地目标高度分别为 0.36 和 0.34 m，低于目标的高度差与姿态误差分别用 0.04 m、6° 指数衰减，粗糙地用相对姿态。新增权重 1 的 hold_pose，五项静止奖励共用此门控，保留独立 stand、漂移和原验收条件。training.py 对同目录恢复严格检查版本，新目录显式跨版本导入时重建 Learner，重置 Adam、内部打乱随机数和优化步，保留策略、FPM、课程、采样状态及原账本，continuation.json 记录前后版本、来源和优化步。相同版本迁移仍恢复优化器。
 
 tests/test_watch_your_step.py 覆盖 0.36 m 水平站立满奖、低蹲和俯仰横滚衰减、实际失败姿态、粗糙地相对姿态、原地版本拒绝、同版本继承和跨版本重置（含真实 Adam 动量、权重、课程和账本）。提取测试夹具后修复一处旧断言的变量引用，a2 环境最终 pytest -q tests 全部 86 项通过，仅 torch.jit 弃用告警。提交前未执行 v4 完整开发评估或最终验收。
+
+## 2026-12-16 13:18 CST · Watch Your Step 地面课程姿态与长停车
+
+本阶段集中在 Level 0 至 5 的地面控制，上楼留待原 Level 6 及以后。原后台进程 2594149 忽略 SIGINT，确认 R580 写完后核对文件 SHA-256 并以 SIGTERM 停止，已复核进程退出及 GPU 释放。来源 logs/watch_your_step/ppo_reward_v4_fasttrack/ppo_000580_fpm0007_711e07ffbdc5.pt，SHA-256 14111a80cd6dd0835a4297f701a8f91dca3305570c71f0c0015d5ae97c7be3fc，8096 环境、FPM 7、Level 2、streak 0、assessed 550。
+
+GPU 1 取 Level 2 的 33 个组各一条固定开发用例（index 18），确定性均值动作、关闭训练扰动，运行到全部结束。R580 通过 20/33，其中行走 15/15、前进停车 5/6、倒退停车 0/9、原地站立 0/3。13 例失败全部包含 hold_continuity，11 例评估锚点漂移超过 0.10 m。完整 HOLD 平均绝对俯仰角按前进、倒退分组为 8.227°、9.227°，STAND 为 9.573°。对应越过 10° 的俯仰帧数为 10/6000、1817/9000、1120/3000（粗糙地用相对角度）。固定小样只用于诊断，工程账本计入 33×2625 步，原始数据在 logs/watch_your_step/pose_ground/。开发集哈希与 R550 一致。
+
+- src/tasks/velocity/watch_your_step/rewards.py 升为 wys-task-v5，保留原高度、姿态门控和漂移项。对地面任务的俯仰和横滚超出 2° 的部分分别除以 8° 再平方求和，上限 2。行走时按 0.4 倍计罚，停车请求下速度指令低于 0.15 m/s 后平滑增强至全量。粗糙地用相对支撑面角度，路线任务免除此项。
+- curriculum.py、environment.py、common/cases.py、common/tasks.py、common/evaluation.py 保持当前和复习池各半，地面每 11 组加入 2 个前进停车训练槽，所有原有速度均保留。用训练种子分别选择地形和长短停车。R580 采样状态下首批预计有 2193 个 10+2+20 秒完整停车、2165 个 3+2+6 秒短停车。任务和评分器采用同一时序选择，开发和验收时长、通过标准不变。
+- common/physics.py、learning.py 分别记录行走、原地站立、停车和超过 6 秒的停车帧数与姿态。common/evaluation.py 记录各段角度和锚定后七类异常次数、首帧及首次窗口失败时刻。common/geometry.py、common/physics.py 按地形编号并行查询同尺寸地面，避免多种子时逐块同步 GPU，保留原三角面和楼梯查询。training.py 跨奖励版本仍重置 Adam，初始学习率降为 1e-5，由已有 KL 规则调整。CUDA PPO 梯度累积分块扩大到 1024，每轮采样数、优化批次和真实预算保持不变。
+- tests/test_watch_your_step.py 覆盖新奖励、动作时序与评分一致性、采样复现、连续性异常归因、相对姿态、分块查询等价、Adam 重置和 PPO 分块等价。a2 下 pytest -q tests 通过 96 项，仅 torch.jit 弃用告警。
+- GPU 1 的 32 环境训练冒烟共 910 步，记入工程账本 29120 个样本，前 48 步执行 PPO 更新，策略参数确实改变，8 次优化步，KL 0.01818，loss 0.04903。4 个短停车样本在第 551 帧进入 RESTART，8 个长停车在第 901 帧进入超过 6 秒的 HOLD。该临时策略不用于续训。提交时尚未运行 v5 的 8096 环境训练、完整开发集或最终验收。

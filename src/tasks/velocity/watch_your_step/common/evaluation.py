@@ -81,7 +81,7 @@ class EpisodeMetrics:
     def __init__(self,case):
         self.case = copy.deepcopy(case)
         self.training_lesson = False
-        self.short_stop = case['task']=='STOP' and case.get('suite')=='train'
+        self.short_stop = cases.short_training_stop(case)
         self.expected_steps = 300 if self.short_stop else 1000
         self.motion_segments = None
         self.start_window = None
@@ -121,15 +121,21 @@ class EpisodeMetrics:
         self._close_segment()
         self.segment = dict(phase=phase,count=0,scored=0,error_xy2=0.,error_yaw2=0.,
             actual=np.zeros(3),requested=np.zeros(3),turn_origin=None,turn_drift=0.,
+            abs_pitch_sum=0.,abs_roll_sum=0.,max_abs_pitch_deg=0.,max_abs_roll_deg=0.,
             stable_streak=0,stable_bits=0,bad_bits=0,established_at=None,anchor=None,mean_speed_sum=0.,
             tangent_sum=0.,four_support=0,hold_scored=0,last_command=None,
             command_zero=True,command_match=True,max_drift=0.,down_start=None,
             direction_verified=False)
+        if phase in ('HOLD','STAND'):
+            self.segment.update(bad_counts={},first_bad_at={},continuity_failed_at=None)
 
     def _close_segment(self):
         s=self.segment
         if s is None:return
         phase=s['phase']
+        if s['count']:
+            s['mean_abs_pitch_deg']=s.pop('abs_pitch_sum')/s['count']
+            s['mean_abs_roll_deg']=s.pop('abs_roll_sum')/s['count']
         if phase in MOVING_PHASES:
             minimum = 10 if phase=='POST_WALK' else 25 if self.motion_segments else 50
             if s['scored'] < minimum:
@@ -207,9 +213,17 @@ class EpisodeMetrics:
         speed=float(np.linalg.norm(vw)); angular=float(np.linalg.norm(omega))
         rough=self.case['terrain']['kind'] in ('rough','slope') or bool(row.get('on_rough',False))
         relative=_array(row,'relative_attitude_deg',(2,),default=(roll,pitch))
-        pose_ok=(np.max(np.abs(relative))<=10.+1e-7 and max(abs(roll),abs(pitch))<=20.+1e-7
-                 and clearance>=.28-1e-7) if rough else (
-                 max(abs(roll),abs(pitch))<=10.+1e-7 and clearance>=.30-1e-7)
+        s['abs_pitch_sum']+=abs(pitch)
+        s['abs_roll_sum']+=abs(roll)
+        s['max_abs_pitch_deg']=max(s['max_abs_pitch_deg'],abs(pitch))
+        s['max_abs_roll_deg']=max(s['max_abs_roll_deg'],abs(roll))
+        bad_roll=abs(roll)>10.+1e-7
+        bad_pitch=abs(pitch)>10.+1e-7
+        if rough:
+            bad_roll=abs(relative[0])>10.+1e-7 or abs(roll)>20.+1e-7
+            bad_pitch=abs(relative[1])>10.+1e-7 or abs(pitch)>20.+1e-7
+        low=clearance < (.28 if rough else .30)-1e-7
+        pose_ok=not (bad_roll or bad_pitch or low)
         zero=bool(np.max(np.abs(c))<=1e-7 and np.max(np.abs(request))<=1e-7)
         stable=bool(zero and speed<=.05+1e-9 and angular<=.25+1e-9 and pose_ok
                     and support.all() and tangent.mean()<=.05+1e-9)
@@ -292,9 +306,18 @@ class EpisodeMetrics:
             if s['established_at'] is not None:
                 drift=float(np.linalg.norm(p[:2]-s['anchor']))
                 s['max_drift']=max(s['max_drift'],drift)
-                bad=speed>.10+1e-9 or angular>.25+1e-9 or not pose_ok or support.sum()<3 or drift>.10+1e-9
+                violations=dict(speed=speed>.10+1e-9,angular=angular>.25+1e-9,roll=bad_roll,
+                                pitch=bad_pitch,clearance=low,support=support.sum()<3,drift=drift>.10+1e-9)
+                bad=any(violations.values())
+                if bad:
+                    for name,flag in violations.items():
+                        if flag:
+                            s['bad_counts'][name]=s['bad_counts'].get(name,0)+1
+                            s['first_bad_at'].setdefault(name,s['count'])
                 s['bad_bits']=((s['bad_bits']<<1)|int(bad)) & ((1<<50)-1)
-                if s['bad_bits'].bit_count()>5:self.reasons.add('hold_continuity')
+                if s['bad_bits'].bit_count()>5:
+                    self.reasons.add('hold_continuity')
+                    if s['continuity_failed_at'] is None:s['continuity_failed_at']=s['count']
             if s['count']>self.hold_warmup_steps:
                 s['hold_scored']+=1;s['mean_speed_sum']+=speed
                 s['tangent_sum']+=float(tangent[support].mean()) if support.any() else float(tangent.mean())

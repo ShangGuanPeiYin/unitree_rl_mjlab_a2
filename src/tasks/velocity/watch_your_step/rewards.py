@@ -4,15 +4,31 @@ import torch
 DT = .02
 
 
-REWARD_VERSION = 'wys-task-v4'
+REWARD_VERSION = 'wys-task-v5'
 WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                vertical_velocity=-.5, roll_pitch_velocity=-.05, torque=-1e-5,
                joint_acceleration=-2.5e-8, action_rate=-.01, undesired_contact=-1.,
                joint_deviation=-1., stand=1., hold_pose=1., hold_support=.6, hold_linear=.5,
-               hold_angular=.4, hold_feet=.5, hold_joints=.5, drift=-.5, progress=1., shortfall=-1., slip=-.1)
+               hold_angular=.4, hold_feet=.5, hold_joints=.5, drift=-.5, progress=1., shortfall=-1., slip=-.1,
+               ground_tilt=-1.)
 CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, dt=DT, sigma_min=.05,
               sigma_fraction=.25, moving_threshold=.05, min_progress=.8,
-              lateral_sigma=.10, yaw_sigma=.15, drift_scale=.10, failure=-20., completion=5.)
+              lateral_sigma=.10, yaw_sigma=.15, drift_scale=.10, failure=-20., completion=5.,
+              tilt_free_deg=2., tilt_scale_deg=8., moving_tilt_fraction=.4, brake_speed=.15)
+
+
+def ground_tilt(frame, attitude, holding):
+    """Penalize both axes before the 10 degree limit, including during braking."""
+    excess = (attitude.abs() - CONFIG['tilt_free_deg']).clamp_min(0.)
+    cost = (excess / CONFIG['tilt_scale_deg']).square().sum(-1).clamp_max(2.)
+    # DECEL requests zero while the velocity command ramps down. A constant
+    # slow walk must not receive the stronger stopping penalty.
+    braking = (frame['request'] == 0).all(-1)
+    ramp = (1. - frame['command'][:, 0].abs()/CONFIG['brake_speed']).clamp_min(0.)
+    base = CONFIG['moving_tilt_fraction']
+    scale = base + (1. - base) * torch.where(holding, 1., braking*ramp)
+    # Route tasks (stairs, chains and platforms) need different trunk angles.
+    return cost * scale * ~frame['route_enabled']
 
 
 def compute_reward(frame):
@@ -29,8 +45,9 @@ def compute_reward(frame):
     rough = frame['on_rough']
     target_h = torch.where(rough, .34, .36)
     height_gate = torch.exp(-((target_h - frame['clearance']).clamp_min(0.) / .04).square())
-    att_err = torch.where(rough[:, None], frame['relative_attitude_deg'],
-                          torch.stack((frame['roll_deg'], frame['pitch_deg']), -1)).abs().amax(-1)
+    attitude = torch.where(rough[:, None], frame['relative_attitude_deg'],
+                           torch.stack((frame['roll_deg'], frame['pitch_deg']), -1))
+    att_err = attitude.abs().amax(-1)
     att_gate = torch.exp(-(att_err / 6.).square())
     pose_gate = height_gate * att_gate
     hold_pose = pose_gate * holding
@@ -43,6 +60,7 @@ def compute_reward(frame):
         progress=ratio.clamp(-1, 1) * moving * support * ~failure,
         shortfall=(CONFIG['min_progress']-ratio).clamp(0, 1) * moving,
         stand=(holding & frame['stable']).float(),
+        ground_tilt=ground_tilt(frame, attitude, holding),
         hold_pose=hold_pose,
         hold_support=frame['safe_support'].float().mean(-1) * hold_pose,
         hold_linear=torch.exp(-velocity.square().sum(-1)/.10**2) * hold_pose,

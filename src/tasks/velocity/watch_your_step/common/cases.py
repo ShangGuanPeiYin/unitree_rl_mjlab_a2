@@ -57,6 +57,11 @@ def training_seed_pool(t):
     return tuple(terrain_seed('train',key,i,42) for i in range(8))
 
 
+def short_training_stop(case):
+    return (case['task'] == 'STOP' and case.get('suite') == 'train'
+            and not case.get('full_stop', False))
+
+
 def max_steps(case):
     task, t = case['task'], case['terrain']
     command = case.get('command',(case.get('speed',0.),0.,0.))

@@ -233,15 +233,22 @@ def _hf_tensor(t, device, dtype):
 
 def query_heightfield(points, t):
     """Exact piecewise planar surface used by MuJoCo's collision prisms."""
-    hf = heightfield(t)
-    h = _hf_tensor(t, points.device, points.dtype)
+    return _interpolate(points, heightfield(t), _hf_tensor(t, points.device, points.dtype))
+
+
+def _interpolate(points, hf, h, tiles=None):
     x, y = points.unbind(-1)
-    dx, dy = (hf.x1-hf.x0)/(h.shape[1]-1), (hf.y1-hf.y0)/(h.shape[0]-1)
+    dx, dy = (hf.x1-hf.x0)/(h.shape[-1]-1), (hf.y1-hf.y0)/(h.shape[-2]-1)
     u, v = (x-hf.x0)/dx, (y-hf.y0)/dy
-    col = u.floor().long().clamp(0, h.shape[1]-2)
-    row = v.floor().long().clamp(0, h.shape[0]-2)
+    col = u.floor().long().clamp(0, h.shape[-1]-2)
+    row = v.floor().long().clamp(0, h.shape[-2]-2)
     fx, fy = (u-col).clamp(0, 1), (v-row).clamp(0, 1)
-    z00, z10, z01, z11 = h[row, col], h[row, col+1], h[row+1, col], h[row+1, col+1]
+    if tiles is None:
+        z00, z10, z01, z11 = h[row, col], h[row, col+1], h[row+1, col], h[row+1, col+1]
+    else:
+        ids = tiles.view(-1, *([1]*(row.ndim-1)))
+        z00, z10 = h[ids, row, col], h[ids, row, col+1]
+        z01, z11 = h[ids, row+1, col], h[ids, row+1, col+1]
     lower = fy <= fx
     gx = torch.where(lower, z10-z00, z11-z01)/dx
     gy = torch.where(lower, z11-z10, z01-z00)/dy
@@ -250,6 +257,19 @@ def query_heightfield(points, t):
     normal = normal/normal.norm(dim=-1, keepdim=True)
     valid = (x >= hf.x0) & (x <= hf.x1) & (y >= hf.y0) & (y <= hf.y1)
     return torch.where(valid, z, 0.), valid, normal
+
+
+class GroundHeights:
+    """Batched lookup for the common 32 m ground grid across training seeds."""
+    def __init__(self, terrains, device):
+        self.grid = next(heightfield(t) for t in terrains if t.kind != 'flat')
+        self.rough = torch.tensor([t.kind != 'flat' for t in terrains], device=device)
+        self.heights = torch.stack([
+            _hf_tensor(t, device, torch.float32) if t.kind != 'flat'
+            else torch.zeros(self.grid.heights.shape, device=device) for t in terrains])
+
+    def query(self, local_xy, tiles):
+        return _interpolate(local_xy, self.grid, self.heights, tiles)
 
 
 def query_map(points, t, width=None):

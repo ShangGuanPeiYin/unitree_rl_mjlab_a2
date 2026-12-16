@@ -166,7 +166,8 @@ def reward_frame():
       foot_tangent_speed=torch.zeros(n,4),q=torch.zeros(n,12),q0=torch.zeros(n,12),torque=torch.zeros(n,12),
       qdot=torch.zeros(n,12),previous_qdot=torch.zeros(n,12),action=torch.zeros(n,12),previous_action=torch.zeros(n,12),
       undesired_contact=torch.zeros(n,dtype=torch.bool),success=torch.zeros(n,dtype=torch.bool))
-    frame.update(v_body=frame['body_velocity'], yaw_rate=torch.zeros(n),stable=torch.ones(n,dtype=torch.bool),
+    frame.update(request=frame['command'].clone(),route_enabled=torch.zeros(n,dtype=torch.bool),
+                 v_body=frame['body_velocity'], yaw_rate=torch.zeros(n),stable=torch.ones(n,dtype=torch.bool),
                  hold_phase=torch.zeros(n,dtype=torch.bool), hold_drift_m=torch.zeros(n))
     frame.update(on_rough=torch.zeros(n,dtype=torch.bool),clearance=torch.full((n,),.36),
                  roll_deg=torch.zeros(n),pitch_deg=torch.zeros(n),relative_attitude_deg=torch.zeros(n,2))
@@ -214,12 +215,14 @@ def test_success_reward_cannot_mask_physical_failure(reward_frame):
 
 
 @pytest.mark.parametrize('speed',[.3,-.3])
-@pytest.mark.parametrize('suite,angle',[('dev',0.),('dev',math.pi/2),('train',math.pi/2)])
-def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed,suite,angle):
+@pytest.mark.parametrize('suite,angle,full',[('dev',0.,False),('dev',math.pi/2,True),
+                                             ('train',math.pi/2,False),('train',math.pi/2,True)])
+def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed,suite,angle,full):
     from src.tasks.velocity.watch_your_step.common.tasks import TaskState
     from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
     group=cases._group('STOP',cases.terrain(),(speed,0,0),restart_m=3.,stop_mode='ramp_2s')
     case=cases.case_from_group(group,suite=suite);y=0.
+    case['full_stop']=full
     task=TaskState(case);grader=EpisodeMetrics(case);x=case['spawn_x']
     for step in range(case['max_steps']):
         c=list(task.command);phase=task.phase
@@ -243,7 +246,8 @@ def test_physical_grader_accepts_three_metre_restart_and_rejects_shortcut(speed,
     final=grader.finish(completed=result['success'])
     assert final['passed'],final['reasons']
     assert final['segments'][-1]['count']>=500
-    assert [s['count'] for s in final['segments'][:-1]]==([150,100,300] if suite=='train' else [500,100,1000])
+    short=suite=='train' and not full
+    assert [s['count'] for s in final['segments'][:-1]]==([150,100,300] if short else [500,100,1000])
 
 def test_hold_anchor_tracks_each_entry_and_relies_on_physical_stability(monkeypatch):
     from types import SimpleNamespace
@@ -358,7 +362,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
         (ledger/f'{name}_costs.jsonl').touch()
     state=dict(phase='ppo',round=275,assessed=250,curriculum=Curriculum(2,1).state_dict(),
                fpm_refit_at=200,num_envs=2,ledger_dir=str(ledger),
-               reward_version='wys-task-v3' if upgrade else training.REWARD_VERSION,
+               reward_version='wys-task-v4' if upgrade else training.REWARD_VERSION,
                source_sha256=training.SOURCE_SHA256,handoff_sha256=training.ROUND100_SHA)
     p=Policy();f=Predictor();f.version.fill_(6);l=Learner(p)
     # Seed real Adam moments, not just a different learning rate.
@@ -383,6 +387,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
     def collect(self,env,cost,**kw):
         torch.testing.assert_close(self.policy.state_dict(),p.state_dict(),rtol=0,atol=0)
         expected=Learner(p) if upgrade else l
+        if upgrade:expected.optimizer.param_groups[0]['lr']=1e-5
         assert self.updates==expected.updates
         assert torch.equal(self.rng.get_state(),expected.rng.get_state())
         torch.testing.assert_close(self.optimizer.state_dict(),expected.optimizer.state_dict(),rtol=0,atol=0)
@@ -400,6 +405,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
     assert receipt['previous_reward_version']==state['reward_version']
     assert receipt['reward_version']==training.REWARD_VERSION
     assert receipt['optimizer_reset'] is upgrade
+    assert receipt['initial_learning_rate']==(1e-5 if upgrade else l.optimizer.param_groups[0]['lr'])
     assert receipt['state']==dict(state,reward_version=training.REWARD_VERSION)
     assert receipt['sha256']==sha256(path) and receipt['fpm_version']==6
     assert (ledger/'learning_costs.jsonl').stat().st_size and not (args.output/'learning_costs.jsonl').exists()
@@ -413,9 +419,9 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
     (True,.34,12.,5.,(0.,0.),1.),
     (True,.30,0.,0.,(3.,-6.),math.exp(-2)),
 ])
-def test_v4_pose_scales_all_hold_shaping(reward_frame,rough,height,roll,pitch,relative,gate):
+def test_pose_scales_all_hold_shaping(reward_frame,rough,height,roll,pitch,relative,gate):
     from src.tasks.velocity.watch_your_step.rewards import compute_reward,REWARD_VERSION
-    assert REWARD_VERSION=='wys-task-v4'
+    assert REWARD_VERSION=='wys-task-v5'
     frame=reward_frame
     frame['physical_failure'].zero_()
     frame['command'].zero_()
@@ -437,3 +443,130 @@ def test_v4_pose_scales_all_hold_shaping(reward_frame,rough,height,roll,pitch,re
     assert total.tolist()==pytest.approx([.07,.07*gate],rel=1e-5)
     if not rough:
         assert total[1] < total[0]*.06
+
+
+def test_ground_tilt_is_continuous_and_stronger_as_robot_stops(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward
+    frame=reward_frame
+    def tilt():
+        return compute_reward(frame)[1]['weighted']['ground_tilt']/.02
+    frame['pitch_deg'][:]=torch.tensor([-10.,10.])
+    torch.testing.assert_close(tilt(),torch.full((2,),-.4))
+    frame['command'][:,0]=torch.tensor([.075,-.075])
+    frame['request'].zero_()
+    torch.testing.assert_close(tilt(),torch.full((2,),-.7))
+    frame['hold_phase'].fill_(True)
+    frame['command'].zero_()
+    torch.testing.assert_close(tilt(),torch.full((2,),-1.))
+    frame['pitch_deg'][:]=torch.tensor([2.,-6.])
+    torch.testing.assert_close(tilt(),torch.tensor([0.,-.25]))
+    frame['roll_deg'].fill_(10.)
+    torch.testing.assert_close(tilt(),torch.tensor([-1.,-1.25]))
+    frame['pitch_deg'].fill_(45.)
+    torch.testing.assert_close(tilt(),torch.full((2,),-2.))
+    frame['on_rough'].fill_(True)
+    frame['relative_attitude_deg'][0,1]=-6.
+    torch.testing.assert_close(tilt(),torch.tensor([-.25,0.]))
+    frame['route_enabled'].fill_(True)
+    assert not tilt().any()
+
+
+def test_early_sampling_mixes_stop_lengths_without_changing_assessment():
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step.curriculum import training_groups,cumulative_groups
+    from src.tasks.velocity.watch_your_step.environment import Environment
+    current,review=training_groups(2)
+    assert (len(current),len(review))==(13,26)
+    assert sum(g['task']=='STOP' and g['command'][0]>0 for g in current)==4
+    assert training_groups(6)==(lesson_groups(6),cumulative_groups(5))
+    assert len(manifest(2))==660 and all('full_stop' not in c for c in manifest(2))
+    n=1040
+    env=SimpleNamespace(fixed_cases=None,adaptation_cases=None,sample_cursor=[0]*n,
+                        num_envs=n,current_groups=current,review_groups=review,seed=42)
+    batch=[Environment._new_case(env,i) for i in range(n)]
+    assert all((c['terrain']['amplitude']==.04)==(i%2==0) for i,c in enumerate(batch))
+    stops=[c for c in batch if c['task']=='STOP']
+    assert .4 < sum(c['full_stop'] for c in stops)/len(stops) < .6
+    assert len({c['terrain']['terrain_seed'] for c in batch[::2]})==8
+    for c in stops:
+        assert c['case_sha256']==cases.digest({k:v for k,v in c.items() if k!='case_sha256'})
+    env.sample_cursor=[0]*n
+    assert batch==[Environment._new_case(env,i) for i in range(n)]
+
+
+def test_hold_reports_late_pitch_and_separates_multiple_causes():
+    from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
+    grader=EpisodeMetrics(cases.case_from_group(lesson_groups(1)[10]))
+    row=dict(phase='STAND',command=[0.]*3,position=[0.,0.,.4],v_world=[0.]*3,
+             angular_velocity=[0.]*3,action_yaw=0.,roll_deg=0.,pitch_deg=-5.,
+             relative_attitude_deg=[0.,-5.],safe_support=[True]*4,
+             foot_tangent_speed=[0.]*4,clearance=.4)
+    for _ in range(730):grader.update(row)
+    for _ in range(6):grader.update(dict(row,relative_attitude_deg=[0.,-10.5]))
+    grader.update(dict(row,roll_deg=21.,angular_velocity=[.3,0.,0.]))
+    for _ in range(263):grader.update(row)
+    record=grader.finish(completed=True)
+    s=record['segments'][0]
+    assert record['reasons']==['hold_continuity']
+    assert s['bad_counts']==dict(pitch=6,roll=1,angular=1)
+    assert s['first_bad_at']['pitch']==731 and s['continuity_failed_at']==736
+    assert s['bad_bits']==0 and s['mean_abs_pitch_deg']==5. and s['max_abs_roll_deg']==21.
+
+
+@pytest.mark.parametrize('shape',[(),(4,),(40,30)])
+def test_batched_ground_matches_individual_triangulation(shape):
+    from src.tasks.velocity.watch_your_step.common import geometry as geo
+    terrains=[geo.Terrain(),geo.Terrain(kind='rough',terrain_seed=2,amplitude=.04),
+              geo.Terrain(kind='rough',terrain_seed=9,amplitude=.08,gravel=True)]
+    tiles=torch.tensor([2,1,0,1,2])
+    xy=torch.rand(len(tiles),*shape,2,generator=torch.Generator().manual_seed(51))*34-17
+    xy[0].fill_(-16.)
+    xy[-1].fill_(16.1)
+    h,valid,normal=geo.GroundHeights(terrains,'cpu').query(xy,tiles)
+    for i,tile in enumerate(tiles):
+        terrain=terrains[tile]
+        z,v=geo.query_map(xy[i],terrain)
+        torch.testing.assert_close(h[i],z,rtol=0,atol=0)
+        assert torch.equal(valid[i],v)
+        if tile:
+            torch.testing.assert_close(normal[i],geo.query_heightfield(xy[i],terrain)[2],rtol=0,atol=0)
+
+
+def test_ground_map_chunking_preserves_origins_and_subset_order():
+    from src.tasks.velocity.watch_your_step.common import geometry as geo
+    from src.tasks.velocity.watch_your_step.common.physics import PhysicalEnvironment
+    env=PhysicalEnvironment.__new__(PhysicalEnvironment)
+    env.terrains=[geo.Terrain(),geo.Terrain(kind='rough',terrain_seed=73,amplitude=.04)]
+    env.origins=torch.tensor([[0.,-17.,0.],[0.,17.,0.]])
+    env.ground=geo.GroundHeights(env.terrains,'cpu')
+    env.num_envs=600
+    ids=torch.arange(513).flip(0)
+    tiles=ids%2
+    xy=torch.rand((513,4,3,2),generator=torch.Generator().manual_seed(7))
+    xy+=env.origins[tiles,None,None,:2]
+    result=env.query_surface(xy,tiles,env_ids=ids)
+    env.widths=torch.ones(env.num_envs)
+    env.ground=None
+    reference=env.query_surface(xy,tiles,env_ids=ids)
+    torch.testing.assert_close(result,reference,rtol=0,atol=0)
+
+
+def test_ppo_microbatch_split_preserves_update_and_kl():
+    torch.manual_seed(2026)
+    policy=Policy()
+    predictor=Predictor()
+    predictor.version.fill_(1)
+    obs=observation(32)
+    with torch.no_grad():
+        dist=policy.distribution(obs)
+        actions=dist.sample()
+        batch=dict(version=1,samples=len(actions),obs=obs,actions=actions,
+                   log_prob=dist.log_prob(actions).sum(-1),values=policy.evaluate(obs),
+                   advantages=torch.randn(32),returns=torch.randn(32))
+    a,b=Learner(policy,microbatch=3),Learner(copy.deepcopy(policy),microbatch=8)
+    stats_a=a.update(batch,predictor)
+    stats_b=b.update(batch,predictor)
+    assert stats_a['updates']==stats_b['updates']
+    assert stats_a['kl']==pytest.approx(stats_b['kl'],abs=2e-5,rel=1e-3)
+    with torch.no_grad():
+        torch.testing.assert_close(a.policy(obs),b.policy(obs),atol=1e-4,rtol=1e-3)

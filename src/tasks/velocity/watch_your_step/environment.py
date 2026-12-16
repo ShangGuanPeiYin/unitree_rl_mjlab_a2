@@ -4,7 +4,7 @@ import copy
 import torch
 from .common.physics import PhysicalEnvironment
 from .common import cases
-from .curriculum import lesson_groups, cumulative_groups
+from .curriculum import training_groups, cumulative_groups
 from .perception import gather_scan
 from .rewards import compute_reward
 
@@ -33,8 +33,7 @@ class Environment(PhysicalEnvironment):
         self.hold_anchor = torch.zeros(num_envs,2,device=device)
         self.was_holding = torch.zeros(num_envs,dtype=torch.bool,device=device)
         self.latest_scan = None
-        self.current_groups = lesson_groups(level)
-        self.review_groups = cumulative_groups(level-1) if level else []
+        self.current_groups, self.review_groups = training_groups(level)
         templates = ([dict(c, terrain=dict(c['terrain'], terrain_seed=seed))
                       for c in self.adaptation_cases for seed in cases.training_seed_pool(c['terrain'])]
                      if adaptation_cases is not None else
@@ -76,10 +75,16 @@ class Environment(PhysicalEnvironment):
             case['case_sha256'] = cases.digest({k:v for k,v in case.items() if k!='case_sha256'})
             return case
         pool = self.review_groups if self.review_groups and i%2 else self.current_groups
-        group = pool[(index + i//2) % len(pool)]
+        slot = i//2 if self.review_groups else i
+        group = pool[(index + slot) % len(pool)]
         case = cases.case_from_group(group, index*self.num_envs+i, suite='train', seed=42)
         seeds = cases.training_seed_pool(group['terrain'])
-        case['terrain']['terrain_seed'] = seeds[index % len(seeds)]
+        # Avoid synchronizing thousands of worlds on a single heightfield.
+        case['terrain']['terrain_seed'] = seeds[(case['seed'] >> 1) % len(seeds)]
+        if group['task'] == 'STOP':
+            # Independent, reproducible 50/50 draw. Keep fast restart practice
+            # and expose late instability after a full ten-second approach.
+            case['full_stop'] = bool(case['seed'] & 1)
         case['case_sha256'] = cases.digest({k:v for k,v in case.items() if k!='case_sha256'})
         return case
 

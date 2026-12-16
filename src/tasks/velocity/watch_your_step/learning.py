@@ -76,6 +76,14 @@ class Learner:
                 stats.update(hold_steps=hold.sum(), hold_drift_m=info['hold_drift_m'].sum(),
                              stable_steps=(frame['stable'] & hold).sum(),
                              supported_steps=(frame['safe_support'].all(-1) & hold).sum())
+                pitch = frame['pitch_deg'].abs()
+                roll = frame['roll_deg'].abs()
+                for name, mask in (('forward',cmd >= .05), ('backward',cmd <= -.05),
+                                   ('stand',info['stand']), ('stop_hold',hold & ~info['stand']),
+                                   ('late_hold',info['late_hold'])):
+                    stats[name+'_frames'] = mask.sum()
+                    stats[name+'_abs_pitch_deg'] = (pitch*mask).sum()
+                    stats[name+'_abs_roll_deg'] = (roll*mask).sum()
                 for name,value in stats.items():
                     totals[name] = totals.get(name,0) + value
             del info
@@ -103,6 +111,12 @@ class Learner:
                 metrics[direction+'_progress_ratio'] = stats[direction+'_distance_m']/target if target else None
             for key in ('hold_drift_m','stable_steps','supported_steps'):
                 metrics['hold_mean_'+key] = stats[key]/stats['hold_steps'] if stats['hold_steps'] else None
+            for name in ('forward','backward','stand','stop_hold','late_hold'):
+                count = stats[name+'_frames']
+                metrics[name+'_frames'] = int(count)
+                for axis in ('pitch','roll'):
+                    key = name+'_abs_'+axis+'_deg'
+                    metrics[key] = stats[key]/count if count else None
             batch['rollout_metrics'] = metrics
         return batch
 
