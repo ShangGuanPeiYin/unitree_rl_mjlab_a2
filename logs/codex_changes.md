@@ -5681,3 +5681,9 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 
 - 9003066 训练快照三轮预检通过。第 0 轮诊断两策略在名义、零扰动 P2 均为 6/6，扰动均为 4/6。Stage A 前三轮 entropy 为 -10.60746、-10.61765、-10.62473，std 均值 0.099925、0.099837、0.099841，value loss 1.02962、0.01315、0.40431。PID 2610130，GPU 0 实测占用 4668 MiB，日志无 OOM。尚未到 R100，无法判断长期退化和超时改善。
 - CPU 补跑 test_p2_batch_physics、test_v10_runtime_core、test_v10_runtime_task_logging、test_v10_runtime_memory、test_v10_env_contract，34 通过，1 项需显式开启的 196608 条回放池往返测试用 V10_FULL_REPLAY_CPU=1 单独通过。保留原历史基准文件。未运行全仓 pytest。
+
+### 2026-12-16 13:26 — P2 稳定版启动实测与旧门禁回放
+
+- 对 9003066 的 P2、P1 focus 和 v10 学习、协议、运行时、环境相关用例执行 pytest。CPU 常规回归 137 项通过。启用 P2_BENCH_CHECKPOINT 补测两项 CPU 物理对照，240 条短轨迹记录与 40 条完整行走记录均逐项一致。GPU 1 补测名义轨迹、C 档扰动字段和 CUDA 随机状态两项通过。共 141 项通过，未跑全仓测试。
+- 只读回放 p2_focus50_N4096 的四份 gate_result.json 和真实 candidate.pt。原 P1 名义用例全部通过，按六任务计算配对保持率。R396、R593 各恢复一次 R198，逐张量一致，Adam 状态为空，学习率依次为 7.5e-6、3.75e-6。R790 不再回退。该回放验证控制逻辑，未模拟回退后的训练轨迹。
+- 核查 logs/a2_v10/p2_focus50_N4096_stable 的 preflight.json、diagnostics/000000.json、training.log 和 updates/。三次评估后均成功恢复更新。A 档初始权重仅 std 与 P1 不同，12 维均为 0.10。R1–3 每轮采样 196608 条，平均 std 依次为 0.099925、0.099837、0.099841，entropy 为 -10.6075、-10.6176、-10.6247，value loss 为 1.0296、0.0131、0.4043。PID 2610130 在 GPU 0 使用 4668 MiB，未见 OOM。尚未到 R100 门禁，长期稳定性待验证。
