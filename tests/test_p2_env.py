@@ -1,12 +1,15 @@
 """Domain draws and guarded integration regressions for the P2 physical environment."""
 import os
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
 
 from src.tasks.velocity.v10 import cases
 from src.tasks.velocity.v10.env import V10Env
-from src.tasks.velocity.v10.p2_env import P2Env, STAGES, draw_episode
+from src.tasks.velocity.v10.p2_env import P2Env, STAGES, draw_episode, load_stages
 
 
 def test_seeded_episode_profiles_and_ladder():
@@ -14,12 +17,12 @@ def test_seeded_episode_profiles_and_ladder():
     for stage, cfg in STAGES.items():
         sample = [draw_episode(i, 42, stage, 'train', cfg) for i in ids]
         assert len(set(s.jitter_seed for s in sample)) == len(ids)
-        assert .1 < sum(not s.latency and not s.dynamics for s in sample) / len(sample) < .4
+        assert abs(sum(not s.latency and not s.dynamics for s in sample) / len(sample) - cfg.nominal_fraction) < .1
         combinations = {(s.latency, s.dynamics) for s in sample}
         if stage == 'A':
-            assert combinations == {(False, False), (False, True), (True, False), (True, True)}
+            assert combinations == {(False, False), (False, True), (True, False)}
         else:
-            assert combinations == {(False, False), (True, True)}
+            assert combinations == {(False, False), (False, True), (True, False), (True, True)}
         assert all(cfg.friction_range[0] <= s.friction <= cfg.friction_range[1] for s in sample)
         assert all(1-cfg.mass_fraction <= s.mass_scale <= 1+cfg.mass_fraction for s in sample)
         assert all(all(abs(v) <= cfg.com_xy_m for v in s.com_xy_m) for s in sample)
@@ -29,6 +32,52 @@ def test_seeded_episode_profiles_and_ladder():
             assert p.dynamics or p.latency
             n = draw_episode(i, 42, stage, 'nominal', cfg)
             assert n.mass_scale == 1 and n.base_delay_ms == (0,0,0)
+
+
+@pytest.mark.parametrize('stage, fractions, limit, jitter, patch', [
+    ('A', (.50, .25, .25, 0.), 5, 0, 0),
+    ('B', (.35, .20, .25, .20), 10, 0, 1),
+    ('C', (.25, .15, .20, .40), 10, 2, 2),
+])
+def test_progressive_curriculum(stage, fractions, limit, jitter, patch):
+    from src.tasks.velocity.v10.p2_delay import P2Delay
+    from src.tasks.velocity.v10.p2_map import MapErrors
+    cfg = STAGES[stage]
+    assert cfg.max_delay_ms == (limit,) * 3 and cfg.jitter_ms == (jitter,) * 3
+    for mode in ('train', 'perturbed'):
+        samples = [draw_episode(i, 42, stage, mode, cfg) for i in range(4096)]
+        counts = Counter(int(s.dynamics) + 2*int(s.latency) for s in samples)
+        for i, expected in enumerate(fractions):
+            if mode == 'perturbed':
+                expected = expected / (1 - fractions[0]) if i else 0.
+            assert counts[i] / len(samples) == pytest.approx(expected, abs=.025)
+            if not expected:
+                assert counts[i] == 0
+        assert all(0 <= x <= limit for s in samples for x in s.base_delay_ms)
+    links = P2Delay(64, 'cpu', cfg.max_delay_ms)
+    links.reset(links.ids, torch.zeros(64,45), torch.zeros(64,3,40,30),
+                cfg.max_delay_ms, cfg.max_delay_ms, cfg.jitter_ms, links.ids)
+    for i in range(3):
+        assert links._packet_delay(links.ids, i).max() == limit
+    errors = MapErrors(cfg, 64, 'cpu')
+    errors.reset(links.ids, samples[:64], [dict(task='S_ROUTE', stairs=10)] * 64)
+    assert not errors.profiles[:, 0].any() and not errors.profiles[:, 6].any()
+    assert errors.profiles[:, 1].abs().max() == int(stage == 'C')
+    for sample, row in zip(samples[:64], errors.profiles, strict=True):
+        assert row[2] == (patch if sample.dynamics and sample.latency else 0)
+
+
+def test_reject_ambiguous_mixtures_and_preserve_stress_profile():
+    for change in (dict(dynamics_only_fraction=.6), dict(latency_only_fraction=None),
+                   dict(joint_fraction=.1), dict(map_shift_y_cells=-1)):
+        with pytest.raises(ValueError):
+            replace(STAGES['A'], **change)
+    old = load_stages(Path(cases.__file__).with_name('p2_stages_stress.json'))
+    assert old['C'].map_shift_y_cells == old['C'].map_shift_cells == 2
+    assert old['C'].max_delay_ms == (40,60,100)
+    for stage in 'BC':
+        assert all(s.dynamics and s.latency for s in
+                   (draw_episode(i, 42, stage, 'perturbed', old[stage]) for i in range(32)))
 
 
 gpu = pytest.mark.skipif(os.environ.get('P2_GPU_TEST') != '1', reason='explicit GPU physics test')
@@ -113,7 +162,7 @@ def test_legacy_config_and_exact_a_sampling():
 def test_map_errors_only_on_captured_packet_and_targeted_bursts():
     from src.tasks.velocity.v10.p2_map import MapErrors
     from src.tasks.velocity.v10.p2_delay import P2Delay
-    cfg = STAGES['C']
+    cfg = load_stages(Path(cases.__file__).with_name('p2_stages_stress.json'))['C']
     ids = torch.arange(4)
     errors = MapErrors(cfg, len(ids), 'cpu')
     samples = [draw_episode(i, 42, 'C', 'perturbed', cfg) for i in ids.tolist()]

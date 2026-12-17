@@ -22,7 +22,8 @@ def _preflight(path, manifest, device, output, config):
     start = time.monotonic()
     free_before, total = torch.cuda.mem_get_info(device)
     with ResourceMonitor(device) as monitor:
-        model, baseline, learner, bank = _start_models(path, device, manifest['seed'], P2Tuning(**manifest['tuning']))
+        model, baseline, learner, bank = _start_models(path, device, manifest['seed'], P2Tuning(**manifest['tuning']),
+                                                       manifest.get('warm_start_p2'))
         env = P2Env(num_envs=manifest['num_envs'], seed=manifest['seed'], stage='C', mode='train', device=device,
                     config=config, max_stairs=(manifest['focus'] or {}).get('max_stairs'))
         try:
@@ -120,6 +121,9 @@ def main(output, device, run_id, kind, *args):
         number, digest = args
         candidate = output/'latest.pt'
         stage = 'A'
+    elif kind == 'narrow':
+        stage, number, digest = args
+        candidate = output/'latest.pt'
     elif kind in ('gate', 'final'):
         stage, directory, digest = args
         candidate = Path(directory)/'candidate.pt'
@@ -130,6 +134,16 @@ def main(output, device, run_id, kind, *args):
             or state['progress']['stage'] != stage):
         raise ValueError('P2 worker candidate changed')
     model = _model(state['model'], device)
+    if kind == 'narrow':
+        from .p2_eval import evaluate_narrow
+        if state['progress']['round'] != int(number):
+            raise ValueError('wrong narrow diagnostic round')
+        report = evaluate_narrow(model, stage, device, size, output/'eval_cache',
+                                 (manifest['focus'] or {}).get('max_stairs'))
+        atomic_json(output/'diagnostics'/'narrow'/stage/f'{int(number):06d}.json',
+                    dict(report, stage=stage, round=int(number), checkpoint_sha256=digest, manifest_sha256=run_id))
+        print(f"P2 {stage} R{number} narrow nominal {report['passed_cases']}/{report['total']}", flush=True)
+        return
     baseline = _model(_load(path)['model'], device)
     if kind == 'diagnostic':
         if state['progress']['round'] != int(number):

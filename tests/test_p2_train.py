@@ -20,9 +20,12 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
     from src.tasks.velocity.v10.replay import TaskReservoir
     monkeypatch.setattr(train, 'REFERENCE_ENVS', 10)
     monkeypatch.setattr(train, 'GATE_INTERVAL', 1)
+    monkeypatch.setattr(train, 'NARROW_INTERVAL', 1)
     monkeypatch.setattr(train, 'STAGE_LIMITS', dict(A=2, B=1, C=1))
     monkeypatch.setattr(train, '_preflight', lambda *a: None)
     diagnostics = []
+    narrow = []
+    monkeypatch.setattr(train, '_narrow_check', lambda *a: narrow.append((a[3], a[4])))
     monkeypatch.setattr(train, '_diagnostic', lambda *a: diagnostics.append(a[3]))
 
     class Env:
@@ -83,6 +86,7 @@ def test_recover_at_gate_and_export_same_candidate(tmp_path, monkeypatch):
     assert stages == ['A', 'A', 'B', 'C']
     assert environments[0] is environments[1] and environments[2] is not environments[1]
     assert diagnostics == [0]
+    assert narrow == [('A', 1), ('A', 2), ('A', 2), ('B', 1), ('C', 1)]
     assert seen[1] == seen[2]
     assert seen[-2][:2] == ('C', False) and seen[-1][:2] == ('C', True)
     assert seen[-2][2] == seen[-1][2]
@@ -143,6 +147,7 @@ def test_fixed_early_diagnostic_and_retry(tmp_path, monkeypatch):
 
 
 def test_sample_aligned_schedule():
+    assert train.NARROW_INTERVAL == 25
     limits, gates, diagnostics = train.schedule(4096)
     assert limits == dict(A=790, B=988, C=1185)
     assert gates['A'] == [100, 200, 300, 400, 500, 600, 700, 790]
@@ -151,11 +156,22 @@ def test_sample_aligned_schedule():
         assert rounds[-1] == limits[stage]
         assert 0 <= train.STAGE_LIMITS[stage]*8096 - limits[stage]*4096 < 4096
         for i, n in enumerate(rounds[:-1], 1):
-            if stage == 'A':
-                assert n == 100*i
-            else:
-                assert 0 <= n*4096 - 100*i*8096 < 4096
+            assert n == 100*i
     assert train.schedule(8096)[0] == train.STAGE_LIMITS
+
+
+def test_narrow_diagnostic_is_independent_and_width_filtered(tmp_path, monkeypatch):
+    from src.tasks.velocity.v10 import p2_eval
+    def measure(actor, manifest, stage, mode, device, n, cache, config):
+        assert stage == 'B' and mode == 'nominal' and n == len(manifest)
+        assert all(c['width'] == .8 and c['suite'] == 'P2_DIAGNOSTIC' and c.get('stairs', 0) <= 20
+                   for c in manifest)
+        return [dict(passed=False, windows={'walk_0':dict(rmse=.11)}) for _ in manifest]
+    monkeypatch.setattr(p2_eval, '_measure', measure)
+    report = p2_eval.evaluate_narrow(None, 'B', 'cpu', 1024, tmp_path, 20)
+    assert report['total'] == 45 and report['passed_cases'] == 0
+    assert set(report['tasks']) == {'P_WALK', 'P_STOP', 'S_ROUTE'}
+    assert sum(t['rmse_failures'] for t in report['tasks'].values()) == 45
 
 
 def test_isolated_worker_error_propagates(monkeypatch, tmp_path):

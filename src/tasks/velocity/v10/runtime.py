@@ -135,7 +135,8 @@ class FocusSamplingCounts:
 
 
 @torch.no_grad()
-def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budget_limit=None,steps=48,action_distribution=None):
+def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budget_limit=None,steps=48,
+                    action_distribution=None, before_step=None):
     """Same o_t labels/means/value; env keeps physical episodes across calls."""
     is_dagger=phase.startswith('D');result=None;rewards=[];values=[];dones=[];logps=[];executed=[];episodes=[]
     key='PPO' if phase.startswith('P') else phase
@@ -163,6 +164,8 @@ def collect_rollout(env,model,teachers,*,phase,ledger=None,kind='learning',budge
         if ledger is not None:
             if not ledger.reserve(reservation,key,env.num_envs,limit=budget_limit,kind=kind,details=dict(phase=phase,rollout_control_step=control)):
                 raise RuntimeError('attempted replay of reserved control step')
+        if before_step is not None:
+            before_step(env, control * env.num_envs)
         _,reward,done,info=env.step(action)
         if focus is not None:
             focus.update(meta, info)

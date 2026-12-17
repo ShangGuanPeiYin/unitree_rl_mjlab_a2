@@ -27,6 +27,10 @@ class StageConfig:
     map_patch_cells: int = 0
     map_patch_frames: int = 0
     stair_event_fraction: float = 0.  # Among active stair episodes.
+    # Absolute training fractions. Omitting both preserves the original RNG and mixture.
+    dynamics_only_fraction: float | None = None
+    latency_only_fraction: float | None = None
+    map_shift_y_cells: int | None = None  # Legacy scalar controls both axes.
 
     def __post_init__(self):
         # JSON round trips tuples as lists; use one representation in checkpoints.
@@ -34,8 +38,15 @@ class StageConfig:
             object.__setattr__(self, field, tuple(getattr(self, field)))
         if not (0 <= self.joint_fraction <= 1 and 0 <= self.stair_event_fraction <= 1):
             raise ValueError('invalid P2 episode mixture')
+        d, l = self.dynamics_only_fraction, self.latency_only_fraction
+        if d is not None or l is not None:
+            if (d is None or l is None or self.joint_fraction or not 0 <= d <= 1 or not 0 <= l <= 1
+                    or not 0 < 1 - self.nominal_fraction or d + l > 1 - self.nominal_fraction + 1e-12):
+                raise ValueError('invalid P2 single-factor fractions')
+        if self.map_shift_y_cells is None:
+            object.__setattr__(self, 'map_shift_y_cells', self.map_shift_cells)
         for value, limit in ((self.map_shift_cells, 29), (self.map_patch_cells, 30),
-                             (self.map_patch_frames, 19)):
+                             (self.map_shift_y_cells, 29), (self.map_patch_frames, 19)):
             if type(value) is not int or not 0 <= value <= limit:
                 raise ValueError('invalid P2 map corruption extent')
         if bool(self.map_patch_frames) != bool(self.map_patch_cells):
@@ -82,7 +93,12 @@ def draw_episode(case_id, seed, stage, mode, cfg):
     """Draw once from the case identity. Padded evaluation batches do not affect it."""
     rng = random.Random(cases.digest(['P2-domain-v1', stage, seed, case_id]))
     active = mode == 'perturbed' or (mode == 'train' and rng.random() >= cfg.nominal_fraction)
-    if active and stage == 'A':
+    if active and cfg.dynamics_only_fraction is not None:
+        # Perturbed evaluation conditions the same mixture on a non-nominal episode.
+        draw = rng.random() * (1 - cfg.nominal_fraction)
+        dynamics = draw < cfg.dynamics_only_fraction or draw >= cfg.dynamics_only_fraction + cfg.latency_only_fraction
+        latency = draw >= cfg.dynamics_only_fraction
+    elif active and stage == 'A':
         draw = rng.random()
         single = (1 - cfg.joint_fraction) / 2
         dynamics = draw < single or draw >= 2 * single
@@ -124,7 +140,7 @@ class DomainRandomization:
         self.jitter_ms = torch.zeros_like(self.base_ms)
         self.seeds = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self.map_errors = None
-        if self.mode != 'nominal' and (self.cfg.map_shift_cells or self.cfg.map_patch_cells):
+        if self.mode != 'nominal' and (self.cfg.map_shift_cells or self.cfg.map_shift_y_cells or self.cfg.map_patch_cells):
             from .p2_map import MapErrors
             self.map_errors = MapErrors(self.cfg, env.num_envs, env.device)
         if self.mode == 'nominal':

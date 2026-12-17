@@ -5687,3 +5687,10 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - 对 9003066 的 P2、P1 focus 和 v10 学习、协议、运行时、环境相关用例执行 pytest。CPU 常规回归 137 项通过。启用 P2_BENCH_CHECKPOINT 补测两项 CPU 物理对照，240 条短轨迹记录与 40 条完整行走记录均逐项一致。GPU 1 补测名义轨迹、C 档扰动字段和 CUDA 随机状态两项通过。共 141 项通过，未跑全仓测试。
 - 只读回放 p2_focus50_N4096 的四份 gate_result.json 和真实 candidate.pt。原 P1 名义用例全部通过，按六任务计算配对保持率。R396、R593 各恢复一次 R198，逐张量一致，Adam 状态为空，学习率依次为 7.5e-6、3.75e-6。R790 不再回退。该回放验证控制逻辑，未模拟回退后的训练轨迹。
 - 核查 logs/a2_v10/p2_focus50_N4096_stable 的 preflight.json、diagnostics/000000.json、training.log 和 updates/。三次评估后均成功恢复更新。A 档初始权重仅 std 与 P1 不同，12 维均为 0.10。R1–3 每轮采样 196608 条，平均 std 依次为 0.099925、0.099837、0.099841，entropy 为 -10.6075、-10.6176、-10.6247，value loss 为 1.0296、0.0131、0.4043。PID 2610130 在 GPU 0 使用 4668 MiB，未见 OOM。尚未到 R100 门禁，长期稳定性待验证。
+
+### 2026-12-17 20:27 — P2 渐进课程、窄平台诊断与零更新门禁
+
+- 根据 R500 对联合扰动的敏感性和 R600 在 0.8 m 场景的速度跟踪退化，调整 src/tasks/velocity/v10 下 p2_stages.json、p2_env.py 和 p2_map.py。A/B/C 联合扰动占训练回合的 0/20/40%，传输延迟上限为 5/10/10 ms，C 档逐包抖动 ±2 ms 后截断。默认关闭前后偏移和专项事件，仅 C 档保留横向偏移。50 Hz 控制频率、动力学范围、奖励、超时和原评分标准不变。p2_stages_stress.json 逐字保留旧课程，显式指定才启用。
+- p2_train.py、p2_worker.py、p2_eval.py 新增 --warm-start-p2 和 --evaluate-only。校验候选、原清单与 P1 的关联，用冻结 P1 作为对照进行 A 档第 0 轮门禁，支持按判定从 A 或 B 续训。默认学习率改为 7.5e-6，每档每 100 轮及末轮评估，每 25 轮独立检查窄平台。每次刷新阶段最佳候选后恢复两次回退机会，保留历史和学习率衰减。runtime.py、p2_replay.py 在动作前记录本轮名义训练标签，按任务以窄平台行走和重新起步各至多 64 条补充原有 256 条保留抽样，缺额沿用 P1 池，不混入评估数据。
+- 更新 doc/p2_robustness.md 与 tests/test_p2_env.py、test_p2_stability.py、test_p2_train.py。P2、P1 focus、v10 学习及运行时和环境契约回归 102 项通过，5 项条件跳过均补测通过（GPU 轨迹及 CUDA RNG、CPU 两项物理对照、完整回放池往返）。未跑全仓 pytest。git diff --check 通过。
+- logs/a2_v10/p2_focus50_N4096_progressive10ms 采用独立源码快照，R500 与 P1 配对门禁进行中。另用 GPU 1 独立测试 B 档 128 环境、6144 条采样与一次 PPO 更新，窄平台 P_WALK 与 P_STOP 各识别 96 条，损失有限。试更新不持久化。重新加载 R500 后，窄平台名义专项通过 45/45。尚未执行长期训练。

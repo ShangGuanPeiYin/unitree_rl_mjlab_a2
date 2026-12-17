@@ -21,7 +21,8 @@ class MapErrors:
         for sample, case in zip(samples, cases, strict=True):
             rng = random.Random(sample.jitter_seed)
             enabled = sample.dynamics and sample.latency
-            shift = cfg.map_shift_cells if enabled else 0
+            dx = cfg.map_shift_cells if enabled else 0
+            dy = cfg.map_shift_y_cells if enabled else 0
             # Fixed body-frame blind spot in the forward half, recurring in short bursts.
             size = cfg.map_patch_cells if enabled else 0
             x0 = rng.randint(min(16, 40-size), 40-size)
@@ -29,7 +30,7 @@ class MapErrors:
             event = 0
             if enabled and case['task'] == 'S_ROUTE' and rng.random() < cfg.stair_event_fraction:
                 event = rng.choice((1, 2))  # first-step freeze or landing-edge occlusion
-            profiles.append((rng.randint(-shift, shift), rng.randint(-shift, shift),
+            profiles.append((rng.randint(-dx, dx), rng.randint(-dy, dy),
                              size, x0, y0, rng.randrange(20), event, case.get('stairs', 0)))
         self.profiles[ids] = torch.tensor(profiles, device=ids.device)
         self.event_started[ids] = False

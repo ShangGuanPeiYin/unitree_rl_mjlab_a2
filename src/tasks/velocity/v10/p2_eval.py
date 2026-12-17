@@ -152,6 +152,21 @@ def evaluate_diagnostic(actor, baseline, config, device, batch_size, cache, roun
                 modes=comparisons)
 
 
+def evaluate_narrow(actor, stage, device, batch_size, cache, max_stairs):
+    """Fixed 0.8 m nominal diagnostic, separate from development and final suites."""
+    manifest = [c for c in cases.suite('PPO', 'P2_DIAGNOSTIC', 1) if c.get('width') == .8
+                and (max_stairs is None or c.get('stairs', 0) <= max_stairs)]
+    rows = _measure(actor, manifest, stage, 'nominal', device, min(batch_size, len(manifest)), cache, None)
+    tasks = defaultdict(list)
+    for case, row in zip(manifest, rows, strict=True):
+        tasks[case['task']].append(row)
+    return dict(suite_sha256=cases.digest(manifest), total=len(rows), passed_cases=sum(r['passed'] for r in rows),
+                tasks={task: dict(total=len(group), passed=sum(r['passed'] for r in group),
+                                  rmse_failures=sum(any(w.get('rmse', 0) > .10 for w in r['windows'].values())
+                                                    for r in group), cases=group)
+                       for task, group in tasks.items()})
+
+
 def _failure_segments(case, row):
     """Attribute scored windows even when the endpoint is several phases later."""
     end_phase = row['terminal_phase']
@@ -325,6 +340,7 @@ def evaluate_gate(*, actor, baseline, stage, final, device, num_envs, output_dir
         passed = passed and rates['narrow_stairs'] >= .85 and all(g['passed'] for g in formal.values())
     report = dict(stage=stage, evaluator_source=code_fingerprint(), eval_num_envs=num_envs,
                   configuration=asdict(config), final=final, passed=passed, score=worst,
+                  p1_score=min(modes['perturbed']['p1']['rates'][k] for k in spec.ROLES),
                   nominal_retention=nominal_ok, nominal_retention_rate=retention_rate, scoring=SCORING_VERSION,
                   modes=modes, formal_nominal=formal)
     atomic_json(output_dir/'evaluation.json', report)

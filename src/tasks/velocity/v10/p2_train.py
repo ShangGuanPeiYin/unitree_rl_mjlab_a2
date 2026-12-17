@@ -20,11 +20,13 @@ from .checkpoint import BudgetLedger, atomic_json, release_host_memory, restore_
 from .identity import code_fingerprint
 from .model import V10ActorCritic
 from .ppo import PPOLearner
+from .p2_replay import RetentionSampler
 from .replay import TASKS, TaskReservoir
 from .runtime import collect_rollout, seed_all
 
 STAGE_LIMITS = {'A': 400, 'B': 500, 'C': 600}
 GATE_INTERVAL = 100
+NARROW_INTERVAL = 25
 DIAGNOSTIC_ROUNDS = (0, 5, 10, 25)
 SCHEMA = 'a2-p2-ppo-v2'
 REFERENCE_ENVS = 8096
@@ -36,7 +38,7 @@ MIN_RETENTION = .92
 
 @dataclass(frozen=True)
 class P2Tuning:
-    lr: float = 1.5e-5
+    lr: float = 7.5e-6
     entropy_coef: float = 0.
     init_std: float = .10
     max_std: float = .15
@@ -55,10 +57,7 @@ def schedule(num_envs):
     limits = {s: n * REFERENCE_ENVS // num_envs for s, n in STAGE_LIMITS.items()}
     if min(limits.values()) < 1:
         raise ValueError('not enough physical budget for a full rollout')
-    gates = {s: sorted({aligned(n) for n in range(GATE_INTERVAL, limit, GATE_INTERVAL)
-                        if aligned(n) < limits[s]} | {limits[s]}) for s, limit in STAGE_LIMITS.items()}
-    # Bound the time between A checks in actual optimizer rounds.
-    gates['A'] = list(range(GATE_INTERVAL, limits['A'], GATE_INTERVAL)) + [limits['A']]
+    gates = {s: list(range(GATE_INTERVAL, limit, GATE_INTERVAL)) + [limit] for s, limit in limits.items()}
     return limits, gates, sorted({aligned(n) for n in DIAGNOSTIC_ROUNDS})
 
 
@@ -109,13 +108,37 @@ def _load(path):
     return torch.load(path, weights_only=False, map_location='cpu', mmap=True)
 
 
-def _start_models(path, device, seed, tuning=P2Tuning()):
+def _warm_source(candidate, p1_sha256):
+    """Only import a graded candidate bound to this P1. Never inherit the old run budget."""
+    path = Path(candidate).resolve()
+    if path.name != 'candidate.pt' or path.parents[2].name != 'gates':
+        raise ValueError('expected a P2 gates/<stage>/<round>/candidate.pt')
+    manifest = path.parents[3] / 'manifest.json'
+    receipt = _read(path.with_name('gate_result.json'))
+    run_id, digest = sha256(manifest), sha256(path)
+    if (_read(manifest)['p1_sha256'] != p1_sha256 or receipt['manifest_sha256'] != run_id
+            or receipt['checkpoint_sha256'] != digest or receipt['stage'] != path.parent.parent.name):
+        raise ValueError('P2 warm start differs from P1 or gate receipt')
+    return dict(path=str(path), sha256=digest, manifest_sha256=run_id,
+                stage=receipt['stage'], round=int(path.parent.name))
+
+
+def _start_models(path, device, seed, tuning=P2Tuning(), warm=None):
     p1 = _load(path)
     if p1['course'] != 'P1' or not p1['rounds'].get('PPO'):
         raise ValueError('P2 warm-start requires completed P1 learning state')
     model = V10ActorCritic().to(device)
     model.load_state_dict(p1['model'], strict=True)
     baseline = copy.deepcopy(model).eval().requires_grad_(False)
+    if warm:
+        source = Path(warm['path'])
+        if sha256(source) != warm['sha256']:
+            raise ValueError('P2 warm start checkpoint changed')
+        state = _load(source)
+        if (state['schema'] != SCHEMA or state['manifest_sha256'] != warm['manifest_sha256']
+                or state['progress']['stage'] != warm['stage'] or state['progress']['round'] != warm['round']):
+            raise ValueError('incompatible P2 warm start')
+        model.load_state_dict(state['model'], strict=True)
     model.set_phase('P1')
     with torch.no_grad():
         model.std.fill_(tuning.init_std)
@@ -177,9 +200,12 @@ def _next_after_gate(stage, rounds, passed, limits=None):
 
 
 def _sample_update(env, model, baseline, learner, bank, *, ledger=None, stage='C', cap=None):
+    retention = RetentionSampler(bank)
     batch, stats = collect_rollout(env, model, None, phase='P1', ledger=ledger,
-                                   kind=f'P2-{stage}', budget_limit=cap, action_distribution=learner.action_distribution)
-    losses = learner.update(batch, baseline, bank, 'P1')
+                                   kind=f'P2-{stage}', budget_limit=cap, action_distribution=learner.action_distribution,
+                                   before_step=retention.before_step)
+    pools = retention.bind(batch)
+    losses = learner.update(batch, baseline, retention, 'P1')
     if not all(math.isfinite(value) for value in losses.values()):
         raise FloatingPointError('P2 optimizer reported nonfinite metrics')
     # A completed episode can fail a quality window without a physical timeout.
@@ -187,7 +213,7 @@ def _sample_update(env, model, baseline, learner, bank, *, ledger=None, stage='C
     std = model.std.detach()
     if not torch.isfinite(std).all() or (std < .05).any() or (std > learner.max_std).any():
         raise FloatingPointError('P2 action std outside configured bounds')
-    return dict(losses=losses, lr=learner.lr, std_min=std.min().item(), std_mean=std.mean().item(),
+    return dict(losses=losses, retention_pools=pools, lr=learner.lr, std_min=std.min().item(), std_mean=std.mean().item(),
                 std_max=std.max().item(), focus_sampling=stats['focus_sampling'], rollout_id=stats['rollout_id'], samples=stats['samples'],
                 per_task={task: dict(collected_samples=row['collected_samples'], completed_episodes=row['completed_episodes'],
                                      failures=row['failures'], timeouts=timeouts[task])
@@ -227,6 +253,17 @@ def _diagnostic(output, run_id, latest, rounds, device):
         raise ValueError('cached P2 diagnostic differs from the committed round')
 
 
+def _narrow_check(output, run_id, latest, stage, rounds, device):
+    path = output/'diagnostics'/'narrow'/stage/f'{rounds:06d}.json'
+    digest = sha256(latest)
+    if not path.exists():
+        _worker(output, device, 'narrow', stage, rounds, digest)
+    report = _read(path)
+    if (report['checkpoint_sha256'] != digest or report['manifest_sha256'] != run_id
+            or report['stage'] != stage or report['round'] != rounds):
+        raise ValueError('cached narrow diagnostic differs from the committed round')
+
+
 def _evaluate(output, stage, final, device, gate_dir, digest):
     _worker(output, device, 'final' if final else 'gate', stage, gate_dir, digest)
     result = _read(gate_dir/('final' if final else 'development')/'evaluation.json')
@@ -253,7 +290,7 @@ def _record_gate(progress, record, passed, model, learner, run_id):
             progress['best'][stage] = record
         return None
     events = progress['rollbacks']
-    if sum(e['stage'] == stage for e in events) >= ROLLBACK_LIMIT:
+    if sum(e['stage'] == stage and e['best_round'] == best['round'] for e in events) >= ROLLBACK_LIMIT:
         return None
     source = Path(best['checkpoint'])
     if sha256(source) != best['sha256']:
@@ -290,7 +327,7 @@ def _terminal(output, manifest_sha, progress, model, context):
 
 
 def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS, eval_n=1024, seed=42, config_path=None,
-          tuning=P2Tuning()):
+          tuning=P2Tuning(), warm_start_p2=None, evaluate_only=False):
     from .p2_env import P2Env, STAGES
     curriculum = STAGES
     if config_path is not None:
@@ -301,28 +338,41 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
     if num_envs < 10 or eval_n < 1:
         raise ValueError('P2 needs at least ten training environments and a positive evaluation batch size')
     limits, gates, diagnostics = schedule(num_envs)
+    warm = _warm_source(warm_start_p2, context['checkpoint_sha256']) if warm_start_p2 else None
+    if evaluate_only and not warm:
+        raise ValueError('paired zero-update evaluation requires a P2 candidate')
     focus = context.get('focus')
     manifest = dict(p1_root=str(context['p1_root']), focus=focus, schema=SCHEMA, source=code_fingerprint(), p1_checkpoint=str(checkpoint),
-                    p1_sha256=context['checkpoint_sha256'], certificate_sha256=context['certificate_sha256'],
+                    p1_sha256=context['checkpoint_sha256'], warm_start_p2=warm, certificate_sha256=context['certificate_sha256'],
                     acceptance_event=context['acceptance_event'], seed=seed, num_envs=num_envs,
-                    tuning=asdict(tuning), rollback=dict(max_per_stage=ROLLBACK_LIMIT, lr_factor=.5,
+                    tuning=asdict(tuning), rollback=dict(max_per_best=ROLLBACK_LIMIT, lr_factor=.5,
                                                         max_score_drop=MAX_SCORE_DROP, min_retention=MIN_RETENTION),
                     eval_batch=eval_n, rollout=spec.ROLLOUT, round_limits=limits,
-                    gate_rounds=gates, diagnostic_rounds=diagnostics, curriculum={k:asdict(v) for k,v in curriculum.items()})
+                    gate_rounds=gates, diagnostic_rounds=diagnostics, narrow_interval=NARROW_INTERVAL,
+                    curriculum={k:asdict(v) for k,v in curriculum.items()})
     # Normalize tuples from dataclasses to their persisted JSON form.
     _write_once(output/'manifest.json', json.loads(json.dumps(manifest)))
     run_id = sha256(output/'manifest.json')
+    if evaluate_only and (output/'gates/A/000000/gate_result.json').exists():
+        gate = output/'gates/A/000000'
+        report = _read(gate/'gate_result.json')
+        if report['manifest_sha256'] != run_id or report['checkpoint_sha256'] != sha256(gate/'candidate.pt'):
+            raise ValueError('cached round-zero gate has a different run or candidate')
+        print(f"Paired round-zero gate passed={report['passed']} score={report['score']}", flush=True)
+        return True
     if (output/'result.json').exists():
         result = _read(output/'result.json')
         if result.get('manifest_sha256') != run_id:
             raise ValueError('existing P2 result belongs to a different run')
         return result['passed']
 
-    _preflight(output, device)
+    if not evaluate_only:
+        _preflight(output, device)
     seed_all(seed)
-    model, baseline, learner, bank = _start_models(checkpoint, device, seed, tuning)
+    model, baseline, learner, bank = _start_models(checkpoint, device, seed, tuning, warm)
     ledger = BudgetLedger(output/'training_costs.jsonl')
-    ledger.reconcile_uncertain()
+    if not evaluate_only:
+        ledger.reconcile_uncertain()
     latest = output/'latest.pt'
     if latest.exists():
         payload = _load(latest)
@@ -335,7 +385,7 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
         restore_rng(payload['rng'])
         del payload
     else:
-        progress = dict(stage='A', phase='train', round=0, total_round=0, best={}, rollbacks=[],
+        progress = dict(stage='A', phase='gate' if warm else 'train', round=0, total_round=0, best={}, rollbacks=[],
                         last_update=None, env_state=None)
         _snapshot(latest, run_id, model, learner, bank, progress)
     _publish_update(output, progress, ledger)
@@ -343,6 +393,13 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
     try:
         while progress['phase'] in ('train','gate','final'):
             stage, phase = progress['stage'], progress['phase']
+            if evaluate_only and (stage != 'A' or phase != 'gate' or progress['round'] != 0):
+                raise ValueError('missing round-zero gate for an existing run')
+            rounds = progress['round']
+            # At a gate, measure the candidate before any rollback or transition.
+            if rounds and rounds % NARROW_INTERVAL == 0 and (
+                    phase == 'gate' or (phase == 'train' and rounds not in gates[stage])):
+                _narrow_check(output, run_id, latest, stage, rounds, device)
             if phase == 'train':
                 if stage == 'A' and progress['round'] in diagnostics:
                     _diagnostic(output, run_id, latest, progress['round'], device)
@@ -414,6 +471,8 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
                     progress['env_state'] = None
                 progress.update(stage=next_stage, round=stage_round, phase=next_phase)
             _snapshot(latest, run_id, model, learner, bank, progress)
+            if evaluate_only:
+                return True  # Successful comparison. Gate verdict is in the report.
             if rollback:
                 print(json.dumps(dict(event='rollback', **rollback)), flush=True)
         return _terminal(output, run_id, progress, model, context)
@@ -425,6 +484,10 @@ def train(checkpoint, output, context, *, device='cuda:0', num_envs=DEFAULT_ENVS
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, required=True)
+    parser.add_argument('--warm-start-p2', type=Path,
+                        help='Graded candidate.pt from the same P1, evaluated at A round zero before any training')
+    parser.add_argument('--evaluate-only', action='store_true',
+                        help='Stop after the paired P1/P2 round-zero gate. Omit on resume to train.')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--num-envs', type=int, default=DEFAULT_ENVS)
@@ -442,6 +505,8 @@ def _parse_args(argv=None):
     acceptance.add_argument('--approved-aggregate-result', type=Path,
                         help='Operator-approved completed P1 evaluation for this checkpoint')
     args = parser.parse_args(argv)
+    if args.evaluate_only and not args.warm_start_p2:
+        parser.error('--evaluate-only requires --warm-start-p2')
     try:
         tuning = P2Tuning(**{key: getattr(args, key) for key in asdict(P2Tuning())})
     except ValueError as error:
@@ -481,7 +546,8 @@ def main():
             context = verify_accepted(checkpoint)
         install_capture_guard()
         passed = train(args.checkpoint, args.output_dir, context, device=args.device,
-                       num_envs=args.num_envs, eval_n=args.eval_batch, config_path=args.config, tuning=tuning)
+                       num_envs=args.num_envs, eval_n=args.eval_batch, config_path=args.config, tuning=tuning,
+                       warm_start_p2=args.warm_start_p2, evaluate_only=args.evaluate_only)
     return 0 if passed else 2
 
 
