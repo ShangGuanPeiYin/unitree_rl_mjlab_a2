@@ -297,22 +297,8 @@ class V10Env:
         return self.reset()
     def close(self):self.physics.close()
 
-    @torch.no_grad()
-    def step(self,actions):
-        from src.tasks.velocity.v07.events import euler_heading
-        from src.tasks.velocity.v07.contacts import support_from_top_forces
-        from .rewards import compute_reward
-        if actions.shape!=(self.num_envs,12) or not torch.isfinite(actions).all():raise FloatingPointError('invalid actions')
-        previous=self.action_manager.action.detach().clone()
-        d=self.robot.data
-        before_x=(d.root_link_pos_w-self.origins[self.tile_ids])[:,0].clone()
-        phase=[s.phase for s in self.states]
-        metadata=self.metadata()
-        command=self.command[:,0].clone()
-        level=torch.tensor([s.g_level for s in self.states],device=self.device)
-        cruise=torch.tensor([p in CRUISE for p in phase],device=self.device)
-        padding=self.terminal_done.clone()
-        actions=torch.where(padding[:,None],torch.zeros_like(actions),actions)
+    def _simulate(self, actions):
+        """Shared control interval, including substep contact and delay accounting."""
         if self.delay is None:
             self.action_manager.process_action(actions)
         else:
@@ -332,6 +318,25 @@ class V10Env:
         self.sample_contacts(self.tile_ids,control=True);self.sim.sense()
         self.control_steps+=1;self.physics.common_step_counter+=1
         if not torch.isfinite(self.sim.data.qpos).all() or not torch.isfinite(self.sim.data.qvel).all():raise FloatingPointError('nonfinite physics state')
+        return body_hit,long_hit,actual,requested
+
+    @torch.no_grad()
+    def step(self,actions):
+        from src.tasks.velocity.v07.events import euler_heading
+        from src.tasks.velocity.v07.contacts import support_from_top_forces
+        from .rewards import compute_reward
+        if actions.shape!=(self.num_envs,12) or not torch.isfinite(actions).all():raise FloatingPointError('invalid actions')
+        previous=self.action_manager.action.detach().clone()
+        d=self.robot.data
+        before_x=(d.root_link_pos_w-self.origins[self.tile_ids])[:,0].clone()
+        phase=[s.phase for s in self.states]
+        metadata=self.metadata()
+        command=self.command[:,0].clone()
+        level=torch.tensor([s.g_level for s in self.states],device=self.device)
+        cruise=torch.tensor([p in CRUISE for p in phase],device=self.device)
+        padding=self.terminal_done.clone()
+        actions=torch.where(padding[:,None],torch.zeros_like(actions),actions)
+        body_hit,long_hit,actual,requested=self._simulate(actions)
         d=self.robot.data;local=d.root_link_pos_w-self.origins[self.tile_ids]
         feet=d.site_pos_w[:,self.foot_ids];feet_local=feet-self.origins[self.tile_ids,None]
         roll,pitch,yaw=euler_heading(d.root_link_quat_w)

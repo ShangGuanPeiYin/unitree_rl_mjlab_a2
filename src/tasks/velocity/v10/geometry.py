@@ -1,5 +1,5 @@
 """Finite collision primitives are the sole source of map and support geometry."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import torch
 from . import spec
@@ -11,6 +11,7 @@ class Terrain:
     H: float = 0.
     W: float = 4.
     mode: str = 'G'
+    rise: float = field(default=.2, repr=False)  # P3 introductory drops only
 
     def __post_init__(self):
         if self.mode not in spec.SCENARIO_ENCODINGS:
@@ -36,11 +37,11 @@ class Primitive:
 def primitives(t):
     if t.kind=='flat': return (Primitive('ground',-2,22,-4,4,0,.1),)
     front = .2*t.N if t.kind=='stairs' else 0.
-    high = front if t.kind=='stairs' else t.H
+    high = t.rise*t.N if t.kind=='stairs' else t.H
     out=[]
     if t.kind=='stairs':
         out.append(Primitive('approach_ground',-2,front,-2,2,0,.1))
-        out += [Primitive(f'tread_{k}',(k-1)*.2,k*.2,-.4,.4,k*.2,.01) for k in range(1,t.N+1)]
+        out += [Primitive(f'tread_{k}',(k-1)*.2,k*.2,-.4,.4,k*t.rise,.01) for k in range(1,t.N+1)]
     out.append(Primitive('under_platform',front,front+14,-2,2,0,.1))
     out.append(Primitive('platform',front,front+14,-t.W/2,t.W/2,high,.01))
     return tuple(out)
@@ -98,7 +99,7 @@ def safe_top(points,height,t,inset=.042):
 def route_height(x,t):
     if t.kind=='flat':return torch.zeros_like(x)
     if t.kind=='platform':return torch.full_like(x,t.H)
-    return torch.where(x<0,torch.zeros_like(x),.2*(torch.floor(x/.2)+1).clamp(max=t.N))
+    return torch.where(x<0,torch.zeros_like(x),t.rise*(torch.floor(x/.2)+1).clamp(max=t.N))
 
 
 def corridor(points,t):
@@ -113,4 +114,4 @@ def terrain_from_case(c):
     task=c['task']
     return Terrain('flat' if task.startswith('F_') else 'platform' if task.startswith('P_') else 'stairs',
                    N=int(c.get('stairs',c.get('N',0))), H=float(c.get('height',c.get('H',0))),
-                   W=float(c.get('width',c.get('W',4))),mode=c.get('encoding',c.get('mode','G')))
+                   W=float(c.get('width',c.get('W',4))),rise=float(c.get('rise',.2)),mode=c.get('encoding',c.get('mode','G')))

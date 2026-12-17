@@ -1,0 +1,21 @@
+{
+  "flat_seconds": 5,
+  "eval_interval": 50,
+  "flat_limits": {"velocity_rmse":0.10, "yaw_rmse":0.20, "spin_drift":0.25},
+  "rewards": {
+    "velocity": 2.5, "yaw": 1.2, "velocity_variance": 0.085, "yaw_variance": 0.16,
+    "overspeed": 2.0, "overspeed_margin": 0.05, "step": 0.65, "descent_progress": 0.35,
+    "bottom": 6.0, "failure": 10.0
+  },
+  "stages": [
+    {"name":"omni",   "rounds":100, "levels":[],         "down":0.0,  "reverse":0.35, "speed":[0.25,0.50], "turn":[0.35,0.85], "delay_ms":0},
+    {"name":"curb10", "rounds":50, "levels":[1], "rise":0.10, "down":0.45, "reverse":0.15, "speed":[0.25,0.50], "turn":[0.35,0.85], "delay_ms":0},
+    {"name":"curb125","rounds":50,  "levels":[1], "rise":0.125,"down":0.50, "reverse":0.15, "speed":[0.25,0.50], "turn":[0.35,0.90], "delay_ms":0},
+    {"name":"curb15", "rounds":100, "levels":[1], "rise":0.15, "down":0.50, "reverse":0.15, "speed":[0.25,0.55], "turn":[0.35,0.95], "delay_ms":0},
+    {"name":"curb175","rounds":100, "levels":[1], "rise":0.175,"down":0.55, "reverse":0.10, "speed":[0.25,0.55], "turn":[0.35,0.95], "delay_ms":0},
+    {"name":"edge",   "rounds":200, "levels":[1,2],      "down":0.45, "reverse":0.15, "speed":[0.25,0.55], "turn":[0.35,1.00], "delay_ms":0},
+    {"name":"short",  "rounds":300, "levels":[1,2,3,5],  "down":0.60, "reverse":0.10, "speed":[0.25,0.60], "turn":[0.30,1.00], "delay_ms":0},
+    {"name":"flight", "rounds":400, "levels":[3,5,10],   "down":0.65, "reverse":0.10, "speed":[0.25,0.60], "turn":[0.30,1.00], "delay_ms":5},
+    {"name":"full",   "rounds":500, "levels":[5,10,20],  "down":0.65, "reverse":0.10, "speed":[0.25,0.60], "turn":[0.30,1.00], "delay_ms":10}
+  ]
+}

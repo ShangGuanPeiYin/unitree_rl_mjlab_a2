@@ -1,0 +1,163 @@
+"""P3 episodes on the V10 asset. No forward stair descent is sampled."""
+import torch
+
+from ..v07.events import euler_heading
+from ..v10.env import V10Env
+from ..v10.p2_delay import P2Delay
+from ..v10.spec import DT
+from .course import DESCEND, SPIN, probe_draws, sample
+from .rewards import landing, reward, step_credit
+
+
+class MobilityEnv(V10Env):
+    def __init__(self, stage, config, num_envs, seed=42, device='cuda:0'):
+        self.stage, self.config = stage, config
+        self.flat_steps = round(config['flat_seconds'] / DT)
+        self.generator = torch.Generator(device=device).manual_seed(seed)
+        self.probing = False
+        self.role = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self.age = torch.zeros_like(self.role)
+        self.levels = torch.zeros_like(self.role)
+        self.best = torch.zeros_like(self.role)
+        self.streak = torch.zeros_like(self.role)
+        self.deadline = torch.zeros_like(self.role)
+        self.errors = torch.zeros(num_envs, 2, device=device)
+        self.initial = torch.zeros(num_envs, 2, device=device)
+        self.level_table = torch.tensor([0, *stage['levels']], device=device)
+        # Reduce only the rise of the introductory single drops.
+        self.rise = stage.get('rise', .2)
+        pool = [dict(task='F_WALK')] + [
+            dict(task='S_ROUTE', stairs=k, width=1.2, rise=self.rise) for k in stage['levels']]
+        super().__init__(num_envs, 'P1', seed, device, case_pool=pool, capture_metrics=False)
+        self.body_ids = self.contacts.body_link_mask.nonzero().flatten()
+        if stage['delay_ms']:
+            self.delay = P2Delay(num_envs, device, capacity_ms=(10, 10, 10))
+            self.reset()
+
+    def _map_packet_transform(self):
+        return None
+
+    def _build_observation(self, advance):
+        super()._build_observation(advance)
+        # Flat motion has no world-fixed target line. Keep the actual corridor
+        # offset and yaw to the stairs when backing down.
+        route = self._observation['route_error']
+        route[self.role != DESCEND] = route.new_tensor([0., 0., 1.])
+
+    def _reset_ids(self, ids):
+        if not len(ids):
+            return
+        self.sim.reset(ids)
+        self.scene.reset(ids)
+        self.action_manager.reset(ids)
+        u = (probe_draws(self.stage, len(ids), self.device) if self.probing else
+             torch.rand(len(ids), 8, generator=self.generator, device=self.device))
+        role, tile, command = sample(self.stage, u)
+        self.role[ids], self.tile_ids[ids], self.command[ids] = role, tile, command
+        n = self.level_table[tile]
+        self.levels[ids] = n
+        down = role == DESCEND
+        x = torch.where(down, .2 * n + .50 + .35 * u[:, 7], 10.)
+        root = self.robot.data.default_root_state[ids].clone()
+        root[:, 3:] = 0
+        root[:, 3] = 1.
+        root[:, :3] = self.origins[tile] + torch.stack((x, torch.zeros_like(x), .4 + self.rise * n), 1)
+        self.initial[ids, 0] = x
+        self.age[ids] = self.streak[ids] = self.best[ids] = 0
+        self.errors[ids] = 0
+        seconds = (x + .65) / (-command[:, 0]).clamp_min(.25) + 5
+        self.deadline[ids] = torch.where(down, (seconds / DT).ceil().long(), self.flat_steps)
+        joints = self.robot.data.default_joint_pos[ids].clone()
+        noise = torch.rand(len(ids), 12, generator=self.generator, device=self.device)
+        joints[:, self.joint_ids] += .02 * (noise - .5)
+        self.robot.write_root_state_to_sim(root, ids)
+        self.robot.write_joint_state_to_sim(joints, torch.zeros_like(joints), env_ids=ids)
+        self.contacts.reset(ids)
+        self.filter.reset(ids)
+        for field in self.contact_state.values():
+            field[ids] = False
+        self.scene.write_data_to_sim()
+        self.sim.forward()
+        self.sim.sense()
+        data = self.robot.data
+        self.map_cache.reset(data.root_link_pos_w, euler_heading(data.root_link_quat_w)[2],
+                             self.tile_ids, ids)
+        prop = self._proprio()
+        if self.delay is not None:
+            # Half the episodes remain nominal, all three links respect 10 ms.
+            cap = self.stage['delay_ms']
+            delay = torch.randint(cap + 1, (len(ids), 3), generator=self.generator, device=self.device)
+            nominal = torch.rand(len(ids), generator=self.generator, device=self.device) < .5
+            delay[nominal] = 0
+            seeds = torch.randint(2**30, (len(ids),), generator=self.generator, device=self.device)
+            self.delay.reset(ids, prop, self.map_cache.map, delay, (cap,) * 3, (0,) * 3, seeds)
+            prop = self.delay.proprio
+        self.history_cache.reset(prop, ids)
+
+    @torch.no_grad()
+    def step(self, actions):
+        if actions.shape != (self.num_envs, 12) or not torch.isfinite(actions).all():
+            raise FloatingPointError('invalid P3 action')
+        previous = self.action_manager.action.clone()
+        data = self.robot.data
+        before = data.root_link_pos_w[:, 0].clone()
+        body, nonfoot, actual, _ = self._simulate(actions)
+        self.age += 1
+        origin = self.origins[self.tile_ids]
+        pos = data.root_link_pos_w - origin
+        feet = data.site_pos_w[:, self.foot_ids] - origin[:, None]
+        roll, pitch, yaw = euler_heading(data.root_link_quat_w)
+        down = self.role == DESCEND
+        angular = data.root_link_ang_vel_b
+        gravity = data.projected_gravity_b
+        # Project onto horizontal axes aligned with yaw. Pitch on stairs must
+        # not convert downward velocity into apparent backward progress.
+        vx, vy = data.root_link_lin_vel_w[:, :2].unbind(1)
+        velocity = torch.stack((vx*yaw.cos() + vy*yaw.sin(), vy*yaw.cos() - vx*yaw.sin()), 1)
+        x, y, z = pos.unbind(1)
+        height = self.rise * torch.minimum((x/.2).floor().add(1).clamp_min(0), self.levels)
+        width = torch.where((x >= 0) & (x < .2*self.levels), .4, .6)
+        off_route = (y.abs() > width) | (x < -1.75) | (x > .2*self.levels+1.5) | (yaw.abs() > .65)
+        bounds = torch.where(down, off_route, (y.abs() > 3.8) | (x < -1.8) | (x > 21.8))
+        fell = (roll.abs() > 1.1) | (pitch.abs() > 1.22) | (z < height - .15)
+        physical = body | nonfoot | bounds | fell
+        # Only upward forces from actual tops count. Reject the ground under
+        # the open treads and under the raised platform.
+        tops = self.contacts.top_forces.sum(-1)
+        valid = (feet[:, :, 0] < 0) | (feet[:, :, 2] > .032 + .5*self.rise) | ~down[:, None]
+        self.contact_state = self.filter.update(self.contacts.foot_force, tops, valid)
+        support = self.contact_state['safe_support']
+        self.best, gained = step_credit(feet, support, self.levels, self.best, self.rise)
+        ready = down & landing(pos, feet, support, velocity, angular, gravity, yaw)
+        self.streak = torch.where(ready, self.streak + 1, 0)
+        landed = (self.streak >= 5) & ~physical
+        expired = self.age >= self.deadline
+        timeout = expired & down & ~landed & ~physical
+        done = expired | physical | landed
+        speed2 = data.site_lin_vel_w[:, self.foot_ids, :2].square().sum(-1)
+        slip = (self.contact_state['reward_contact'] * speed2).sum(1)
+        rewards, error, yaw_error = reward(
+            self.config['rewards'], self.command, down, velocity, angular, gravity,
+            actual - previous, data.joint_vel[:, self.joint_ids], slip, y, yaw,
+            data.root_link_pos_w[:, 0] - before, gained, landed, physical | timeout)
+        if not torch.isfinite(rewards).all():
+            raise FloatingPointError('nonfinite P3 rewards')
+        self.errors += torch.stack((error, yaw_error), 1) * (self.age > 50)[:, None]
+        ids = done.nonzero().flatten()
+        rmse = (self.errors[ids] / (self.age[ids, None]-50).clamp_min(1)).sqrt()
+        drift = (pos[ids, :2] - self.initial[ids]).norm(dim=1)
+        limits = self.config['flat_limits']
+        flat_ok = ((rmse[:, 0] <= limits['velocity_rmse']) & (rmse[:, 1] <= limits['yaw_rmse'])
+                   & ((self.role[ids] != SPIN) | (drift <= limits['spin_drift'])))
+        success = torch.where(down[ids], landed[ids], flat_ok & ~physical[ids])
+        report = dict(ids=ids, role=self.role[ids], levels=self.levels[ids],
+                      success=success, timeout=timeout[ids], physical=physical[ids],
+                      steps_down=self.best[ids], rmse=rmse[:, 0], yaw_rmse=rmse[:, 1],
+                      duration=self.age[ids], drift=drift)
+        # Finish the physical observation before an asynchronous reset. Newly
+        # spawned worlds start with fresh history and an unaged first map.
+        self._build_observation(True)
+        if len(ids):
+            self._reset_ids(ids)
+            self._build_observation(False)
+        return self.observe(), rewards, done, report

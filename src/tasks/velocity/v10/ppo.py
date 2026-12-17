@@ -22,10 +22,13 @@ def epoch_batches(size,generator=None):
 def normalize_advantage(a): return (a-a.mean())/(a.std(unbiased=False)+1e-8)
 
 class PPOLearner:
-    def __init__(self, model, seed=42, *, lr=spec.LR, entropy_coef=.003, keep_coef=1., max_std=.30):
+    def __init__(self, model, seed=42, *, lr=spec.LR, entropy_coef=.003, keep_coef=1., max_std=.30, microbatch=spec.MICROBATCH):
         if (not all(math.isfinite(x) for x in (entropy_coef, keep_coef, max_std))
                 or min(entropy_coef, keep_coef) < 0 or max_std < .05):
             raise ValueError('invalid PPO coefficients or action std bound')
+        if not isinstance(microbatch, int) or microbatch < 1:
+            raise ValueError('invalid microbatch')
+        self.microbatch = microbatch
         self.model = model
         self.entropy_coef = entropy_coef
         self.keep_coef = keep_coef
@@ -58,8 +61,8 @@ class PPOLearner:
             for ids in logical_batches:
                 n=len(ids); self.optimizer.zero_grad(set_to_none=True)
                 logical=index_batch(batch,ids)
-                for start in range(0,n,spec.MICROBATCH):
-                    b=index_batch(logical,range(start,min(start+spec.MICROBATCH,n)))
+                for start in range(0,n,self.microbatch):
+                    b=index_batch(logical,range(start,min(start+self.microbatch,n)))
                     obs=observation_to(b['obs'],device); values=self.model.evaluate(obs).flatten()
                     target=b['returns'].to(device); old_value=b['values'].to(device)
                     value=torch.maximum((values-target).square(),(old_value+(values-old_value).clamp(-.2,.2)-target).square()).sum()/n
@@ -76,8 +79,8 @@ class PPOLearner:
                     loss.backward()
                 if phase=='P1':
                     old=reservoir.sample_per_task(256); count=len(old['actions'])
-                    for start in range(0,count,spec.MICROBATCH):
-                        obs=observation_to(index_batch(old,range(start,min(start+spec.MICROBATCH,count)))['obs'],device)
+                    for start in range(0,count,self.microbatch):
+                        obs=observation_to(index_batch(old,range(start,min(start+self.microbatch,count)))['obs'],device)
                         with torch.no_grad(): target=keep(obs)
                         retention=(self.model(obs)-target).square().sum()/(12*count)
                         (self.keep_coef*retention).backward(); totals['keep']+=float(retention.detach())
