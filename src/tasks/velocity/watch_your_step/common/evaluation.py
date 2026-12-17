@@ -21,6 +21,7 @@ import uuid
 import numpy as np
 
 from . import cases
+from .gait import GaitBatch, gait_case
 from .physical_utils import motion_at
 
 PROTOCOL = 'a2-watch-your-step-grader-v1'
@@ -592,7 +593,8 @@ def verify_geometry_evidence(evidence,batch):
 
 def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cuda:1',
                    code_sha256,manifest=None,batch_size=cases.EVAL_BATCH,policy=None,policy_identity=None,
-                   ledger_path=None,env_factory=None,progress=None,seed=42,budget_limit=500_000_000):
+                   ledger_path=None,env_factory=None,progress=None,seed=42,budget_limit=500_000_000,
+                   check_gait=False):
     """Run fixed groups in bounded real environments; resumable matching identity.
 
     Every actual control step, including finished-lane padding, is charged.
@@ -609,6 +611,8 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
     complete_suite=False  # The WYS canonical-suite validator owns acceptance.
     identity=evaluation_identity(checkpoint,manifest,code_sha256,device,policy_identity=policy_identity)
     identity['worker_batch_size']=batch_size
+    if check_gait:
+        identity['gait_window'] = 'flat-stop-v1'
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     identity_path=output/'identity.json'
     if identity_path.exists():
@@ -657,6 +661,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                 def persist_finished():
                     atomic_json(partial_path,dict(identity=identity,case_ids=case_ids,results=finished))
                 env=None;metrics=[EpisodeMetrics(c) for c in batch];done=np.zeros(len(batch),dtype=bool)
+                gait = GaitBatch(batch if check_gait else [])
                 try:
                     env=env_factory(num_envs=len(batch),device=device,seed=seed,cases=batch,auto_reset=False)
                     hashes=getattr(env,'terrain_hashes',None)
@@ -672,6 +677,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                             _,_,terminal,info=env.step(actions)
                             ledger.commit(uid)
                             frames=frame_rows(info['frame'],len(batch))
+                            gait.update(step, frames, info, done)
                             terminal=np.asarray(terminal.detach().cpu(),dtype=bool)
                             changed=False
                             for i,row in enumerate(frames):
@@ -680,6 +686,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                                 if terminal[i]:
                                     completed=not bool(row.get('failure',False) or row.get('timeout',False))
                                     record=metrics[i].finish(completed=completed)
+                                    gait.attach(i, record)
                                     record['compiled_heightfield_sha256']=geometry_ids.get(record['case_sha256'])
                                     finished.append(record);done[i]=True;changed=True
                             # Preserve the first observed terminal outcome even if
@@ -692,6 +699,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                         metrics[i].reasons.add('timeout')
                         metrics[i].timeout=True
                         record=metrics[i].finish(completed=False)
+                        gait.attach(i, record)
                         record['compiled_heightfield_sha256']=geometry_ids.get(record['case_sha256'])
                         finished.append(record)
                     persist_finished()
@@ -711,6 +719,10 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
         records=by_group[gid]
         atomic_json(output/(gid+'.json'),dict(identity=identity,case_ids=[c['case_sha256'] for c in rows],results=records))
         summary=summarize_group(records,suite=suite,expected_cases=rows,require_geometry=True)
+        if check_gait and gait_case(rows[0]):
+            summary['gait'] = dict(successes=sum(r['gait']['passed'] for r in records),
+                                   denominator=len(records), speed=rows[0]['command'][0],
+                                   cases={r['case_sha256']:r['gait'] for r in records})
         summaries[gid]=summary;results.extend(records)
         event=dict(completed_groups=len(summaries),total_groups=len(grouped),group_id=gid,summary=summary,
                    accounting=ledger.report(),elapsed_seconds=time.monotonic()-begin)

@@ -171,6 +171,11 @@ def reward_frame():
                  hold_phase=torch.zeros(n,dtype=torch.bool), hold_drift_m=torch.zeros(n))
     frame.update(on_rough=torch.zeros(n,dtype=torch.bool),clearance=torch.full((n,),.36),
                  roll_deg=torch.zeros(n),pitch_deg=torch.zeros(n),relative_attitude_deg=torch.zeros(n,2))
+    frame.update(cruise=torch.ones(n,dtype=torch.bool),contact_raw=frame['reward_contact'].clone(),
+                 foot_surface_valid=torch.ones(n,4,dtype=torch.bool),foot_surface_height=torch.zeros(n,4),
+                 foot_site_z=torch.full((n,4),.032),foot_velocity=torch.zeros(n,4,3),
+                 surface_normal=torch.tensor([[0.,0.,1.]]*n),root_quat=torch.tensor([[1.,0.,0.,0.]]*n),
+                 plane_offset=torch.tensor([[0.,0.,.38]]*n))
     return frame
 
 
@@ -253,8 +258,8 @@ def test_hold_anchor_tracks_each_entry_and_relies_on_physical_stability(monkeypa
     from types import SimpleNamespace
     from src.tasks.velocity.watch_your_step import environment
 
-    env = SimpleNamespace(hold_anchor=torch.zeros(2,2),was_holding=torch.zeros(2,dtype=torch.bool))
-    monkeypatch.setattr(environment,'compute_reward',lambda frame: frame['hold_drift_m'])
+    env = SimpleNamespace(hold_anchor=torch.zeros(2,2),was_holding=torch.zeros(2,dtype=torch.bool),gait=None)
+    monkeypatch.setattr(environment,'compute_reward',lambda frame,history: frame['hold_drift_m'])
     def step(phase, before, after):
         frame = dict(hold_phase=torch.tensor(phase), pre_action_xy=torch.tensor(before),
                      position=torch.tensor(after))
@@ -346,6 +351,9 @@ def test_fast_track_thresholds(level,scores,fast):
                 summaries={g['group_id']:dict(successes=n,denominator=20)
                            for g,n in zip(expected,scores)})
     c=Curriculum(level)
+    if level == 22:
+        for row,speed in zip(report['summaries'].values(),(.3,-.3)):
+            row['gait']=dict(speed=speed,denominator=20,successes=20)
     assert c.assess(report,expected) is fast
     if not fast:
         assert c.streak==1 and not c.complete and c.assess(report,expected)
@@ -360,10 +368,12 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
     ledger=tmp_path/'ledger';ledger.mkdir()
     for name in ('learning','evaluation','fpm'):
         (ledger/f'{name}_costs.jsonl').touch()
-    state=dict(phase='ppo',round=275,assessed=250,curriculum=Curriculum(2,1).state_dict(),
-               fpm_refit_at=200,num_envs=2,ledger_dir=str(ledger),
-               reward_version='wys-task-v4' if upgrade else training.REWARD_VERSION,
+    state=dict(phase='ppo',round=850 if upgrade else 925,assessed=850 if upgrade else 900,
+               curriculum=Curriculum(5,0).state_dict(),fpm_refit_at=850,num_envs=2,ledger_dir=str(ledger),
+               reward_version='wys-task-v5' if upgrade else training.REWARD_VERSION,
                source_sha256=training.SOURCE_SHA256,handoff_sha256=training.ROUND100_SHA)
+    if not upgrade:
+        state['gravel_rounds']=75
     p=Policy();f=Predictor();f.version.fill_(6);l=Learner(p)
     # Seed real Adam moments, not just a different learning rate.
     weight=next(p.parameters())
@@ -381,7 +391,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
     with pytest.raises(ValueError):load_checkpoint(path,'cpu')
     class Env:
         def __init__(self,*a,**kw):
-            assert kw['level']==2
+            assert kw['level']==5 and kw['gravel_rounds']==(0 if upgrade else 75)
             torch.testing.assert_close(kw['predictor'].state_dict(),f.state_dict(),rtol=0,atol=0)
         def close(self):pass
     def collect(self,env,cost,**kw):
@@ -421,7 +431,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
 ])
 def test_pose_scales_all_hold_shaping(reward_frame,rough,height,roll,pitch,relative,gate):
     from src.tasks.velocity.watch_your_step.rewards import compute_reward,REWARD_VERSION
-    assert REWARD_VERSION=='wys-task-v5'
+    assert REWARD_VERSION=='wys-task-v6'
     frame=reward_frame
     frame['physical_failure'].zero_()
     frame['command'].zero_()
@@ -482,7 +492,7 @@ def test_early_sampling_mixes_stop_lengths_without_changing_assessment():
     assert len(manifest(2))==660 and all('full_stop' not in c for c in manifest(2))
     n=1040
     env=SimpleNamespace(fixed_cases=None,adaptation_cases=None,sample_cursor=[0]*n,
-                        num_envs=n,current_groups=current,review_groups=review,seed=42)
+                        num_envs=n,current_groups=current,review_groups=review,seed=42,lesson=2)
     batch=[Environment._new_case(env,i) for i in range(n)]
     assert all((c['terrain']['amplitude']==.04)==(i%2==0) for i,c in enumerate(batch))
     stops=[c for c in batch if c['task']=='STOP']
@@ -570,3 +580,195 @@ def test_ppo_microbatch_split_preserves_update_and_kl():
     assert stats_a['kl']==pytest.approx(stats_b['kl'],abs=2e-5,rel=1e-3)
     with torch.no_grad():
         torch.testing.assert_close(a.policy(obs),b.policy(obs),atol=1e-4,rtol=1e-3)
+
+
+def test_gait_rewards_only_weight_ground_cruise(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward
+    f=reward_frame
+    f['physical_failure'].zero_()
+    f['body_velocity'][:,2]=.2
+    f['foot_tangent_speed'].fill_(.6)
+    f['foot_site_z'][1].fill_(.06)
+    f['clearance'][0]=.30
+    f['contact_raw'][0,0]=False
+    f['reward_contact'][0,0]=False
+    terms=compute_reward(f)[1]
+    assert terms['weighted']['progress'].tolist()==pytest.approx([.008,.008])
+    assert terms['weighted']['vertical_velocity'].tolist()==pytest.approx([-.0016]*2)
+    for key in ('walk_height','diagonal','low_swing','swing_height'):
+        assert terms['raw'][key][0]>0 and terms['raw'][key][1]==0
+    # An airborne foot is penalized even without a contact bit.
+    f['reward_contact'].zero_()
+    f['foot_site_z'][0,1:]=.06
+    assert compute_reward(f)[1]['raw']['low_swing'][0] > 0
+    f['foot_site_z'].fill_(.12)
+    f['on_rough'][1]=True
+    expected=((.12-.032-.055)/.04)**2
+    assert compute_reward(f)[1]['raw']['swing_height'].tolist()==pytest.approx([expected,0.],abs=1e-5)
+    f['reward_contact'].fill_(True)
+    f['route_enabled'][0]=True
+    f['request'][1].zero_()  # DECEL
+    w=compute_reward(f)[1]['weighted']
+    assert w['progress'].tolist()==pytest.approx([.02,.02])
+    assert w['vertical_velocity'].tolist()==pytest.approx([-.0004]*2)
+    for key in ('walk_height','diagonal','low_swing','swing_height'):
+        assert not w[key].any()
+    f['route_enabled'].zero_()
+    f['command'][:,0]=torch.tensor([.09,-.09])
+    f['request']=f['command'].clone()
+    assert not compute_reward(f)[1]['raw']['walk_height'].any()
+
+
+def test_gait_events_history_and_lane_reset(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import GaitHistory,compute_reward
+    f=reward_frame
+    f['physical_failure'].zero_()
+    h=GaitHistory(2,'cpu')
+    def tick():
+        return compute_reward(f,h)[1]['raw']
+    assert not tick()['airtime'].any()
+    f['contact_raw'][:,0]=False
+    f['foot_velocity'][:,0,2]=-1.1
+    for _ in range(8):tick()
+    h.reset(torch.tensor([0]))
+    f['contact_raw'].fill_(True)
+    f['foot_velocity'].zero_()
+    f['action'][:,0]=1.
+    raw=tick()
+    for key in ('landing_impact','airtime','action_second_difference'):
+        assert raw[key].tolist()==pytest.approx([0.,1.])
+    f['previous_action'].copy_(f['action'])
+    raw=tick()
+    assert not raw['airtime'].any() and not raw['landing_impact'].any()
+    f['contact_raw'][:,0]=False
+    for _ in range(52):raw=tick()
+    assert raw['support_balance'].tolist()==pytest.approx([.5,.5])
+    f['cruise'][0]=False
+    assert tick()['support_balance'].tolist()==pytest.approx([0.,.5])
+    f['cruise'].fill_(True)
+    f['contact_raw'].fill_(True)
+    raw=tick()
+    assert not raw['airtime'].any()  # very long flight and interrupted segment
+    assert raw['support_balance'][0]==0
+    for _ in range(49):raw=tick()
+    assert not raw['support_balance'].any()
+
+
+def test_gait_filters_normal_without_changing_pose_or_hold(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import GaitHistory,compute_reward
+    h=GaitHistory(2,'cpu')
+    f=reward_frame
+    f['on_rough'].fill_(True)
+    compute_reward(f,h)
+    f['surface_normal'][:,0]=.5
+    f['relative_attitude_deg'][:,1]=26.
+    before=f['relative_attitude_deg'].clone()
+    raw=compute_reward(f,h)[1]['raw']
+    assert (raw['ground_tilt']<.1).all()
+    torch.testing.assert_close(before,f['relative_attitude_deg'])
+    f['hold_phase'].fill_(True)
+    f['command'].zero_()
+    raw=compute_reward(f,h)[1]['raw']
+    assert (raw['ground_tilt']==2).all() and (raw['hold_pose']<1e-6).all()
+    assert not raw['walk_height'].any()
+
+
+@pytest.mark.parametrize('rounds,gravel',[(0,8),(49,8),(50,12),(99,12),(100,16)])
+def test_gravel_schedule_and_sampler_resume(rounds,gravel):
+    from src.tasks.velocity.watch_your_step.environment import Environment
+    from src.tasks.velocity.watch_your_step.curriculum import training_groups
+    from types import SimpleNamespace
+    import random
+    current,review=training_groups(5)
+    env=SimpleNamespace(num_envs=32,lesson=5,seed=42,sample_cursor=[0]*32,episode_ids=[0]*32,
+        current_groups=current,flat_groups=[g for g in review if g['terrain']['kind']=='flat'],
+        rough_groups=[g for g in review if g['terrain']['kind']=='rough'],fixed_cases=None,
+        adaptation_cases=None,gravel_rounds=rounds,rng=random.Random(42),physics_step_id=0,
+        control_steps=0,touchdowns=SimpleNamespace(),reset=lambda:None)
+    def batch():
+        return [Environment._new_case(env,i) for i in range(32)]
+    batch()
+    saved=Environment.state_dict(env)
+    rows=batch()
+    assert sum(r['terrain']['kind']=='flat' for r in rows)==8
+    assert sum(r['terrain'].get('gravel',False) for r in rows)==gravel
+    Environment.load_state_dict(env,saved)
+    assert batch()==rows
+
+
+def test_flat_gait_measurement_and_gate():
+    import numpy as np
+    from src.tasks.velocity.watch_your_step.common.gait import GaitBatch,measure_gait
+    z=np.full(400,.40)
+    feet=np.full((400,4),.052)
+    speed=np.zeros_like(feet)
+    def measure():
+        return measure_gait(z,feet,speed,np.ones_like(feet),np.ones((400,12)),dict(x=np.full(400,.02)))
+    assert measure()['passed'] and measure()['reward_per_s']['x']==pytest.approx(1.)
+    z[100:200]+=.04
+    feet[:,0]=.12
+    feet[:,3]=.033
+    speed[:120,3]=.5
+    assert measure()['reasons']==['body_bounce','uneven_swing']
+    speed[120,3]=.5
+    assert 'low_fast_swing' in measure()['reasons']
+    expected=manifest(5)
+    report=dict(manifest_sha256=cases.digest(expected),invalid_count=0,
+                summaries={r['group_id']:dict(successes=20,denominator=20) for r in expected})
+    c=Curriculum(5,1)
+    assert not c.assess(report,expected) and c.streak==0
+    checks=[r for r in expected if r['index']==0 and r['task']=='STOP'
+            and abs(r['command'][0])==.3 and r['terrain']['kind']=='flat']
+    assert len(checks)==2
+    for row in checks:
+        report['summaries'][row['group_id']]['gait']=dict(speed=row['command'][0],successes=16,denominator=20)
+    g=report['summaries'][checks[0]['group_id']]['gait']
+    g['successes']=15
+    assert not c.assess(report,expected)
+    g['successes']=16
+    assert c.assess(report,expected) and c.level==6
+    incomplete=GaitBatch(checks)
+    record={}
+    incomplete.attach(0,record)
+    assert not record['gait']['passed']
+
+
+def test_gait_batch_observes_only_approach_and_persists_results(tmp_path,monkeypatch):
+    import numpy as np
+    from src.tasks.velocity.watch_your_step.common.gait import GaitBatch
+    from src.tasks.velocity.watch_your_step import evaluation
+    rows=manifest(5)
+    check=next(r for r in rows if r['task']=='STOP' and r['command'][0]==.3 and r['terrain']['kind']=='flat')
+    batch=GaitBatch([check,rows[0]])
+    frame=dict(phase='WALK',position=np.array([0.,0.,.4]),foot_position_local=np.zeros((4,3)),
+               safe_support=np.ones(4,dtype=bool),foot_tangent_speed=np.zeros(4))
+    frame['foot_position_local'][:,2]=.052
+    info=dict(qdot=torch.ones(2,12),reward_terms=dict(weighted=dict(velocity=torch.full((2,),.02))))
+    for i in range(510):
+        frame['position'][2]=.40 if 100<=i<500 else .1
+        batch.update(i,[frame,frame],info,[False,False])
+    record={}
+    batch.attach(1,record)
+    assert not record
+    batch.attach(0,record)
+    assert record['gait']['passed'] and record['gait']['frames']==400
+    assert record['gait']['qdot_rms_rad_s']==1.
+    assert record['gait']['body_p95_p05_m']==0.
+    assert record['gait']['reward_per_s']['velocity']==pytest.approx(1.)
+    def report(*a,**kw):
+        assert kw['check_gait'] and kw['level']==5
+        summaries={}
+        for c in rows:
+            values=dict(denominator=20,successes=20)
+            if c['task']=='STOP' and c['terrain']['kind']=='flat' and abs(c['command'][0])==.3:
+                values['gait']=dict(speed=c['command'][0],denominator=20,
+                                    successes=15 if c['command'][0]<0 else 20)
+            summaries[c['group_id']]=values
+        return dict(checkpoint_sha256='a'*64,summaries=summaries,invalid_count=0,
+                    manifest_sha256=cases.digest(rows))
+    monkeypatch.setattr(evaluation,'run_evaluation',report)
+    f=Predictor();f.version.fill_(11)
+    result=evaluation.evaluate(None,tmp_path,Policy(),f,rows,device='cpu',ledger_path=tmp_path/'ledger',level=5)
+    assert result['task_passed'] and not result['gait_passed'] and not result['passed']
+    assert not Curriculum(5,1).assess(result,rows)
+    assert len(json.loads((tmp_path/'gait.json').read_text())['groups'])==2

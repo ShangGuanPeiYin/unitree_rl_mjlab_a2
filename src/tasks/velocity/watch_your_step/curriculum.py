@@ -9,6 +9,12 @@ LEVELS = ('ground_control', 'rough_02', 'rough_04', 'rough_06', 'rough_08', 'gra
           'up_10', 'up_20', 'up_40',
           *(f'forward_down_{i}' for i in range(6)),
           *(f'reverse_down_{i}' for i in range(6)), 'through_route', 'return_route')
+GRAVEL_LEVEL = LEVELS.index('gravel_08')
+
+
+def gravel_slots(completed_rounds):
+    """Number of gravel worlds per eight lanes, starting with the next round."""
+    return 2 + int(completed_rounds >= 50) + int(completed_rounds >= 100)
 
 
 def ground_groups(amplitude=0., gravel=False, stops=False):
@@ -90,6 +96,14 @@ def development_pass(summaries, current):
     return True
 
 
+def gait_pass(summaries, level):
+    if level < GRAVEL_LEVEL:
+        return True
+    checks = [row['gait'] for row in summaries.values() if 'gait' in row]
+    return (len(checks) == 2 and {row['speed'] for row in checks} == {-.3, .3}
+            and all(row['denominator'] == 20 and 16 <= row['successes'] <= 20 for row in checks))
+
+
 @dataclass
 class Curriculum:
     level: int = 0
@@ -103,7 +117,7 @@ class Curriculum:
         if set(report['summaries']) != set(kinds):
             raise ValueError('assessment groups differ')
         current = {g['group_id'] for g in lesson_groups(self.level)}
-        passed = development_pass(report['summaries'], current)
+        passed = development_pass(report['summaries'], current) and gait_pass(report['summaries'], self.level)
         self.streak = self.streak + 1 if passed else 0
         rows = report['summaries'].values()
         fast_track = (passed and self.level < len(LEVELS)-1

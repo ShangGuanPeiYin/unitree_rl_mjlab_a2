@@ -4,9 +4,9 @@ import copy
 import torch
 from .common.physics import PhysicalEnvironment
 from .common import cases
-from .curriculum import training_groups, cumulative_groups
+from .curriculum import training_groups, cumulative_groups, gravel_slots, GRAVEL_LEVEL
 from .perception import gather_scan
-from .rewards import compute_reward
+from .rewards import compute_reward, GaitHistory
 
 
 @dataclass(frozen=True)
@@ -20,10 +20,12 @@ class Domain:
 
 class Environment(PhysicalEnvironment):
     def __init__(self, num_envs, *, predictor, device='cuda:1', level=0, fixed_cases=None,
-                 adaptation_cases=None, seed=42, training=False, domain=Domain()):
+                 adaptation_cases=None, seed=42, training=False, domain=Domain(), gravel_rounds=0):
         self.domain = domain if training else None
         self.predictor = predictor
         self.lesson = level
+        self.gravel_rounds = gravel_rounds
+        self.gait = GaitHistory(num_envs, device)
         self.training = training
         self.adaptation_cases = (list({c['group_id']: c for c in adaptation_cases}.values())
                                  if adaptation_cases is not None else None)
@@ -34,6 +36,9 @@ class Environment(PhysicalEnvironment):
         self.was_holding = torch.zeros(num_envs,dtype=torch.bool,device=device)
         self.latest_scan = None
         self.current_groups, self.review_groups = training_groups(level)
+        if level == GRAVEL_LEVEL:
+            self.flat_groups = [g for g in self.review_groups if g['terrain']['kind'] == 'flat']
+            self.rough_groups = [g for g in self.review_groups if g['terrain']['kind'] == 'rough']
         templates = ([dict(c, terrain=dict(c['terrain'], terrain_seed=seed))
                       for c in self.adaptation_cases for seed in cases.training_seed_pool(c['terrain'])]
                      if adaptation_cases is not None else
@@ -74,8 +79,19 @@ class Environment(PhysicalEnvironment):
             case['terrain']['terrain_seed'] = cases.training_seed_pool(group['terrain'])[index % 8]
             case['case_sha256'] = cases.digest({k:v for k,v in case.items() if k!='case_sha256'})
             return case
-        pool = self.review_groups if self.review_groups and i%2 else self.current_groups
-        slot = i//2 if self.review_groups else i
+        if self.lesson == GRAVEL_LEVEL:
+            # Assign a fixed number of worlds, independent of episode duration.
+            slot, lane = divmod(i, 8)
+            if lane < 2:
+                pool = self.flat_groups
+            elif lane < 2 + gravel_slots(self.gravel_rounds):
+                pool = self.current_groups
+            else:
+                pool = self.rough_groups
+            slot += lane
+        else:
+            pool = self.review_groups if self.review_groups and i%2 else self.current_groups
+            slot = i//2 if self.review_groups else i
         group = pool[(index + slot) % len(pool)]
         case = cases.case_from_group(group, index*self.num_envs+i, suite='train', seed=42)
         seeds = cases.training_seed_pool(group['terrain'])
@@ -90,6 +106,7 @@ class Environment(PhysicalEnvironment):
 
     def _reset_ids(self, ids):
         super()._reset_ids(ids)
+        self.gait.reset(ids)
         self.was_holding[ids] = False
         if self.training:
             self.xy_drift[ids] = torch.empty(len(ids),2,device=self.device).uniform_(-.05,.05)
@@ -139,7 +156,7 @@ class Environment(PhysicalEnvironment):
         self.hold_anchor[entering] = frame['pre_action_xy'][entering]
         self.was_holding.copy_(holding)
         frame['hold_drift_m'] = (xy-self.hold_anchor).norm(dim=-1) * holding
-        return compute_reward(frame)
+        return compute_reward(frame, self.gait)
 
     def state_dict(self):
         # Restart from a fresh episode, retaining the next unconsumed case.

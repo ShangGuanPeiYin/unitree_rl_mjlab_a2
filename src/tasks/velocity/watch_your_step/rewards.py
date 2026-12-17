@@ -1,17 +1,32 @@
 """Shared signed tracking, physical regularization, and endpoint rewards."""
+import math
 import torch
+
+from .common.physical_utils import AirtimeTracker
+from .common.gait import FOOT_RADIUS_M
+from .perception import rotate_inverse
 
 DT = .02
 
 
-REWARD_VERSION = 'wys-task-v5'
+REWARD_VERSION = 'wys-task-v6'
 WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                vertical_velocity=-.5, roll_pitch_velocity=-.05, torque=-1e-5,
                joint_acceleration=-2.5e-8, action_rate=-.01, undesired_contact=-1.,
                joint_deviation=-1., stand=1., hold_pose=1., hold_support=.6, hold_linear=.5,
                hold_angular=.4, hold_feet=.5, hold_joints=.5, drift=-.5, progress=1., shortfall=-1., slip=-.1,
-               ground_tilt=-1.)
-CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, dt=DT, sigma_min=.05,
+               ground_tilt=-1., walk_height=-.5, swing_height=-.6, low_swing=-.4,
+               diagonal=-.15, support_balance=-.25, airtime=.2, landing_impact=-.3,
+               action_second_difference=-.01)
+WALK_WEIGHTS = dict(progress=.4, vertical_velocity=-2., roll_pitch_velocity=-.15,
+                    joint_acceleration=-1e-7, action_rate=-.03, slip=-.2)
+GAIT = dict(min_speed=.10, height=(.36,.44), rough_height=(.34,.46), height_scale=.05,
+            swing=(.015,.055), rough_swing=(.02,.10), high_scale=.04, foot_radius=FOOT_RADIUS_M,
+            tangent_start=.10, tangent_full=.45, near_ground=.01, slip_speed=.6,
+            support_steps=50, rough_coordination=.5, air_time=(.12,.32), air_ramp=.06,
+            impact_start=.35, impact_scale=.75, normal_tau=.15)
+CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, walk_weights=WALK_WEIGHTS, gait=GAIT,
+              dt=DT, sigma_min=.05,
               sigma_fraction=.25, moving_threshold=.05, min_progress=.8,
               lateral_sigma=.10, yaw_sigma=.15, drift_scale=.10, failure=-20., completion=5.,
               tilt_free_deg=2., tilt_scale_deg=8., moving_tilt_fraction=.4, brake_speed=.15)
@@ -31,7 +46,92 @@ def ground_tilt(frame, attitude, holding):
     return cost * scale * ~frame['route_enabled']
 
 
-def compute_reward(frame):
+class GaitHistory:
+    """Batched history for uninterrupted ground WALK / RESTART segments only."""
+    def __init__(self, n, device):
+        self.airtime = AirtimeTracker(n, device)
+        self.age = torch.zeros(n, dtype=torch.long, device=device)
+        self.normal = torch.zeros(n, 3, device=device)
+        self.last_delta = torch.zeros(n, 12, device=device)
+        self.last_vz = torch.zeros(n, 4, device=device)
+        self.window = torch.zeros(GAIT['support_steps'], n, 4, device=device)
+        self.contacts = torch.zeros_like(self.last_vz)
+        self.cursor = 0
+
+    def reset(self, ids):
+        self.airtime.reset(ids)
+        self.age[ids] = 0
+        self.normal[ids] = self.last_delta[ids] = self.last_vz[ids] = 0
+        self.contacts[ids] = self.window[:, ids] = 0
+
+    def update(self, frame, active):
+        # A ring slot from before the current segment must never be subtracted.
+        contact = frame['contact_raw']
+        landing_time = self.airtime.update(contact, active)
+        full = self.age >= len(self.window)
+        self.contacts -= self.window[self.cursor] * full[:, None]
+        self.contacts += contact
+        self.contacts *= active[:, None]
+        self.window[self.cursor].copy_(contact)
+        self.cursor = (self.cursor + 1) % len(self.window)
+
+        alpha = 1. - math.exp(-DT / GAIT['normal_tau'])
+        normal = frame['surface_normal']
+        self.normal = torch.where((self.age > 0)[:, None], self.normal.lerp(normal, alpha), normal)
+        unit = torch.nn.functional.normalize(self.normal, dim=-1)
+        delta = frame['action'] - frame['previous_action']
+        second = (delta - self.last_delta).clamp(-5., 5.).square().sum(-1) * (self.age >= 2)
+        self.last_delta.copy_(delta)
+        impact = ((-self.last_vz - GAIT['impact_start']) / GAIT['impact_scale']).clamp(0, 1)
+        impact = (impact.square() * (landing_time > 0)).sum(-1)
+        self.last_vz.copy_(frame['foot_velocity'][..., 2])
+        self.age = (self.age + 1) * active
+        duty = self.contacts / len(self.window)
+        balance = (duty[:, ::2] - duty[:, 1::2]).abs().mean(-1) * (self.age >= len(self.window))
+        return unit, landing_time, impact, second, balance
+
+
+def gait_terms(frame, history, active):
+    normal, air, impact, second, balance = history.update(frame, active)
+    rough = frame['on_rough']
+    gravity = rotate_inverse(-normal, frame['root_quat'])
+    attitude = torch.rad2deg(torch.atan2(
+        torch.stack((-gravity[:, 1], gravity[:, 0]), -1), -gravity[:, 2:3]))
+    height = torch.where(rough, (frame['plane_offset'] * normal).sum(-1), frame['clearance'])
+    low, high = [torch.where(rough, r, f) for f, r in zip(GAIT['height'], GAIT['rough_height'])]
+    body_cost = (torch.maximum(low-height, height-high) / GAIT['height_scale']).clamp(0, 1).square()
+
+    valid = frame['foot_surface_valid']
+    gap = torch.where(valid, frame['foot_site_z'] - GAIT['foot_radius'] - frame['foot_surface_height'], 0.)
+    speed = frame['foot_tangent_speed']
+    swing = ((speed-GAIT['tangent_start']) / (GAIT['tangent_full']-GAIT['tangent_start'])).clamp(0, 1)
+    lower, upper = [torch.where(rough[:, None], r, f) for f, r in zip(GAIT['swing'], GAIT['rough_swing'])]
+    height_error = torch.maximum((lower-gap)/lower, (gap-upper)/GAIT['high_scale'])
+    near = (1. - gap/GAIT['near_ground']).clamp(0, 1)
+    drag = near.square() * (speed/GAIT['slip_speed']).clamp_max(1.).square()
+
+    # FL, FR, RL, RR. A supported landing earns credit once, not for each frame aloft.
+    feet = frame['contact_raw'].float()
+    diagonal = (feet[:, :2] - feet[:, 2:].flip(1)).abs().mean(-1)
+    scale = torch.where(rough, GAIT['rough_coordination'], 1.)
+    t0, t1 = GAIT['air_time']
+    credit = (1. - torch.maximum(t0-air, air-t1)/GAIT['air_ramp']).clamp(0, 1)
+    other_support = ((air == 0) & frame['contact_raw']).any(-1)
+    terms = dict(walk_height=body_cost,
+                 swing_height=(height_error.clamp(0, 1).square()*swing*valid).mean(-1),
+                 low_swing=(drag*valid).mean(-1), diagonal=scale*diagonal,
+                 support_balance=scale*balance,
+                 airtime=credit.sum(-1).clamp_max(1.) * other_support * ~frame['physical_failure'],
+                 landing_impact=impact, action_second_difference=second)
+    return {k: torch.where(active, value, 0.) for k, value in terms.items()}, attitude
+
+
+def weight_terms(raw, active):
+    return {k: value * (torch.where(active, WALK_WEIGHTS[k], WEIGHTS[k]) if k in WALK_WEIGHTS
+                        else WEIGHTS[k]) * DT for k, value in raw.items()}
+
+
+def compute_reward(frame, history=None):
     command = frame['command']
     speed = command[:, 0]
     velocity = frame['v_body']  # World velocity rotated by the action-time yaw.
@@ -53,6 +153,12 @@ def compute_reward(frame):
     hold_pose = pose_gate * holding
     failure = frame['physical_failure']
     omega = frame['body_angular_velocity']
+    active = (frame['cruise'] & ~frame['route_enabled'] & ~frame['hold_phase']
+              & (speed.abs() >= GAIT['min_speed']) & (frame['request'][:, 0] != 0))
+    if history is None:
+        history = GaitHistory(len(speed), speed.device)
+    gait, filtered = gait_terms(frame, history, active)
+    tilt = torch.where((active & rough)[:, None], filtered, attitude)
     raw = dict(
         tracking_x=torch.exp(-((velocity[:, 0]-speed)/sigma).square()),
         tracking_y=torch.exp(-((velocity[:, 1]-command[:, 1])/CONFIG['lateral_sigma']).square()),
@@ -60,7 +166,7 @@ def compute_reward(frame):
         progress=ratio.clamp(-1, 1) * moving * support * ~failure,
         shortfall=(CONFIG['min_progress']-ratio).clamp(0, 1) * moving,
         stand=(holding & frame['stable']).float(),
-        ground_tilt=ground_tilt(frame, attitude, holding),
+        ground_tilt=ground_tilt(frame, tilt, holding),
         hold_pose=hold_pose,
         hold_support=frame['safe_support'].float().mean(-1) * hold_pose,
         hold_linear=torch.exp(-velocity.square().sum(-1)/.10**2) * hold_pose,
@@ -77,7 +183,8 @@ def compute_reward(frame):
         undesired_contact=frame['undesired_contact'].float(),
         joint_deviation=(frame['q'][:,::3]-frame['q0'][:,::3]).abs().sum(-1),
     )
-    weighted = {k:v*WEIGHTS[k]*DT for k,v in raw.items()}
+    raw.update(gait)
+    weighted = weight_terms(raw, active)
     weighted['failure'] = CONFIG['failure'] * failure.float()
     weighted['completion'] = CONFIG['completion'] * (frame['success'] & ~failure).float()
     return torch.stack(list(weighted.values())).sum(0), dict(raw=raw, weighted=weighted)

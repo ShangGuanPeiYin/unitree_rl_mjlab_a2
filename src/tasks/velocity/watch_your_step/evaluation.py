@@ -11,7 +11,8 @@ from .runtime import fingerprint
 
 
 def evaluate(checkpoint,output,policy,predictor,manifest,*,device,ledger_path,final=False,level=0,adaptation=False):
-    from .curriculum import manifest as canonical, adaptation_manifest, LEVELS, development_pass, lesson_groups
+    from .curriculum import (manifest as canonical, adaptation_manifest, LEVELS,
+                             development_pass, lesson_groups, gait_pass, GRAVEL_LEVEL)
     from .runtime import ROOT
     if final and (adaptation or level != len(LEVELS)-1):
         raise ValueError('formal final requires the entire last curriculum')
@@ -24,7 +25,8 @@ def evaluate(checkpoint,output,policy,predictor,manifest,*,device,ledger_path,fi
     def factory(num_envs,device,seed,cases,auto_reset):
         return Environment(num_envs,predictor=predictor,device=device,fixed_cases=cases,
                            seed=seed,training=False)
-    result=run_evaluation(checkpoint,output,policy=policy,
+    check_gait = not (adaptation or final) and level >= GRAVEL_LEVEL
+    result=run_evaluation(checkpoint,output,policy=policy,level=level,check_gait=check_gait,
         policy_identity=dict(architecture=ARCHITECTURE,fpm_version=int(predictor.version)),
         manifest=manifest,suite='dev',code_sha256=fingerprint(),device=device,
         ledger_path=ledger_path,budget_limit=EVALUATION_LIMIT,env_factory=factory)
@@ -37,7 +39,16 @@ def evaluate(checkpoint,output,policy,predictor,manifest,*,device,ledger_path,fi
     for key,row in result['summaries'].items():
         threshold=.90 if expected[key] in ('FLAT','ROUGH','STOP','STAND') else .95
         if final:passed &= row['denominator']==count and row['successes']>=math.ceil(count*threshold-1e-9)
-    report=dict(result,passed=bool(passed),watch_your_step_suite='final' if final else 'development',
+    task_passed = bool(passed)
+    if check_gait:
+        gait_ok = gait_pass(result['summaries'], level)
+        atomic_json(Path(output)/'gait.json',dict(passed=gait_ok, level=level,
+            checkpoint_sha256=result['checkpoint_sha256'], foot_order=['FL','FR','RL','RR'],
+            groups={k:r['gait'] for k,r in result['summaries'].items() if 'gait' in r}))
+        passed &= gait_ok
+    report=dict(result,passed=bool(passed),task_passed=task_passed,
+                gait_passed=gait_ok if check_gait else None,
+                watch_your_step_suite='final' if final else 'development',
                 complete_suite=True,formal_eligible=final)
     atomic_json(Path(output)/'watch_your_step_result.json',report)
     return report

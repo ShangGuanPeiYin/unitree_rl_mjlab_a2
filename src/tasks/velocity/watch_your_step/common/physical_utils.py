@@ -26,6 +26,7 @@ def contact_severity(force, duration):
     return ((force.norm(dim=-1)>10.)*(1+(duration/.1).clamp(0,1))).sum(-1).clamp(max=4)
 
 class AirtimeTracker:
+    """Completed per-foot swings in seconds. Ignore initial airborne spawns."""
     def __init__(self,num_envs,device='cpu'):
         self.air=torch.zeros(num_envs,4,device=device)
         self.established=torch.zeros_like(self.air,dtype=torch.bool)
@@ -35,7 +36,7 @@ class AirtimeTracker:
     def update(self,contact,cruise):
         moving=cruise[:,None]
         landing=contact & ~self.previous & self.established & moving
-        result=torch.where(landing,self.air-.10,0).sum(-1)
+        result=torch.where(landing,self.air,0.)
         self.air=torch.where(moving & ~contact & self.established,self.air+.02,0)
         self.established=torch.where(moving,self.established|contact,False)
         self.previous=contact & moving

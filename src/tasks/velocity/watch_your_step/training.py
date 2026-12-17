@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from .common.checkpoint import atomic_json, sha256
 from .conversion import initialize, load_teacher, SOURCE_SHA256
-from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS
+from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS, GRAVEL_LEVEL, gravel_slots
 from .environment import Environment
 from .fpm_training import Trajectories, fit
 from .learning import Learner
@@ -147,6 +147,11 @@ def train(args, monitor=None):
                    curriculum=Curriculum().state_dict(),num_envs=args.num_envs,seed=42,
                    fpm_refit_at=0,source_sha256=report['source_sha256'],reward_version=REWARD_VERSION)
     curriculum=Curriculum(**state['curriculum'])
+    def training_env():
+        return Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
+                           gravel_rounds=state.get('gravel_rounds',0),
+                           adaptation_cases=adaptation_cases if teacher is not None else None,training=True)
+
     env=None
     try:
         if state['phase'] in ('complete','adaptation_failed','budget_exhausted','final_failed'):
@@ -154,8 +159,7 @@ def train(args, monitor=None):
         if not parent and state.get('handoff_sha256') and state['round']==0:
             evaluate(path,out/'retention_000000',policy,predictor,adaptation_cases,device=device,
                      adaptation=True,ledger_path=ledger_dir/'evaluation_costs.jsonl')
-        env=Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
-                        adaptation_cases=adaptation_cases if teacher is not None else None,training=True)
+        env=training_env()
         if sampler is not None:env.load_state_dict(sampler)
         if not int(predictor.version):
             report=refit(env,policy,predictor,fpm_ledger,42,teacher=teacher)
@@ -205,9 +209,9 @@ def train(args, monitor=None):
                     if promoted:state['fpm_refit_at']=-1
                     if curriculum.complete:state['phase']='final_pending'
                 path=save_checkpoint(out,policy,predictor,learner,state)
-                env=Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
-                    adaptation_cases=adaptation_cases if teacher is not None else None,training=True)
-                emit(event='assessment',passed=report['passed'],state=state)
+                env=training_env()
+                emit(event='assessment',passed=report['passed'],task_passed=report.get('task_passed'),
+                     gait_passed=report.get('gait_passed'),state=state)
                 continue
             interval=25 if adapting else 250
             due=state['fpm_refit_at']==-1 or number-state['fpm_refit_at']>=interval
@@ -237,6 +241,10 @@ def train(args, monitor=None):
             metrics.update(batch.get('rollout_metrics',{}))
             del batch
             state['round']=number
+            if not adapting and curriculum.level == GRAVEL_LEVEL:
+                metrics['gravel_world_fraction'] = gravel_slots(env.gravel_rounds)/8
+                env.gravel_rounds += 1
+                state['gravel_rounds'] = env.gravel_rounds
             path=save_checkpoint(out,policy,predictor,learner,state,env)
             if verify_first:
                 restored, restored_fpm, snapshot = load_checkpoint(path,'cpu')

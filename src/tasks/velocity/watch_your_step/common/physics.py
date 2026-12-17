@@ -16,7 +16,7 @@ from .contacts import ActualContacts, FOOT_ORDER, TouchdownEvents
 
 DT, PHYSICS_DT = .02, .005
 from .tasks import TaskState, MOVING_PHASES, PHASES
-from .physical_utils import AirtimeTracker, contact_severity, world_to_yaw, yaw_to_world
+from .physical_utils import contact_severity, world_to_yaw, yaw_to_world
 from .contact_filter import ContactFilter
 from .map import HeightMap, CONTROL_DT, HEIGHT_SCALE, MAP_REFRESH_STEPS
 
@@ -151,7 +151,6 @@ class PhysicalEnvironment:
         self._initial_seeds = torch.zeros_like(self.episode_tensor)
         self._terrain_seeds = torch.zeros_like(self.episode_tensor)
         self._terrain_pool_indices = torch.full_like(self.episode_tensor, -1)
-        self.airtime = AirtimeTracker(self.num_envs, self.device)
         self.widths = torch.full((self.num_envs,), .8, device=self.device)
         self.tile_ids = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.command = torch.zeros(self.num_envs, 3, device=self.device)
@@ -290,7 +289,7 @@ class PhysicalEnvironment:
                 geometry.update_platform_width(self.sim.model, chosen, gid, self.widths[chosen])
         self.robot.write_root_state_to_sim(root, ids)
         self.robot.write_joint_state_to_sim(joint, torch.zeros_like(joint), env_ids=ids)
-        self.contacts.reset(ids); self.filter.reset(ids); self.airtime.reset(ids)
+        self.contacts.reset(ids); self.filter.reset(ids)
         self.touchdowns.reset(ids)
         for value in self.contact_state.values():
             value[ids] = 0
@@ -633,7 +632,8 @@ class PhysicalEnvironment:
             q_applied=self.action_term._processed_actions.clone(), hard_limits=hard,
             contact_raw=self.contact_state['contact_raw'], reward_contact=self.contact_state['reward_contact'],
             foot_velocity=fv, foot_site_z=feet[..., 2], foot_surface_height=foot_h, foot_surface_valid=foot_valid,
-            foot_is_stairs=foot_stairs, airtime_reward=self.airtime.update(self.contact_state['reward_contact'], cruise),
+            foot_is_stairs=foot_stairs, surface_normal=normal, root_quat=d.root_link_quat_w,
+            plane_offset=d.root_link_pos_w-anchor,
             local_y=local[:, 1], heading_speed=d.root_link_lin_vel_w[:, 0]*yaw.cos()+d.root_link_lin_vel_w[:, 1]*yaw.sin(),
             cruise=cruise, failure=failure, success=success, top=top & ~failure, bottom=bottom & ~failure, stop_event=stop & ~failure,
             delta_x=local[:, 0]-before_position[:, 0], delta_world=local-before_position,
@@ -658,7 +658,8 @@ class PhysicalEnvironment:
         info = dict(frame=frame, episodes=episodes, terminal_observation=terminal, metadata=metadata,
                     stand=stand, late_hold=late_hold,
                     success=success, failure=failure, timeout=tensor(timeouts), physical_samples=self.num_envs,
-                    reward_terms=terms, hold_drift_m=reward_frame['hold_drift_m'])
+                    reward_terms=terms, hold_drift_m=reward_frame['hold_drift_m'],
+                    qdot=reward_frame['qdot'])
         info['touchdown_events'] = {key: torch.cat([event[key] for event in touchdown_events])
                                     for key in touchdown_events[0]}
         info['fpm_done'] = done.clone()
