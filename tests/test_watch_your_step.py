@@ -190,7 +190,8 @@ def test_success_reward_cannot_mask_physical_failure(reward_frame):
     frame['v_body']=frame['v_body']*(2/3)
     frame['delta_world']*=2/3
     slow=compute_reward(frame)[1]['raw']
-    torch.testing.assert_close(slow['tracking_x'],torch.full_like(slow['tracking_x'],0.1690133),atol=1e-5,rtol=0)
+    expected=.65*math.exp(-(.1/.07)**2)+.35*math.exp(-(.1/.15)**2)
+    torch.testing.assert_close(slow['tracking_x'],torch.full_like(slow['tracking_x'],expected),atol=1e-5,rtol=0)
     assert (slow['shortfall']>0).all()
     frame['delta_world']*=-1
     assert (compute_reward(frame)[1]['raw']['progress']<0).all()
@@ -365,7 +366,7 @@ def test_fast_track_thresholds(level,scores,fast):
     c=Curriculum(level)
     if level == 22:
         for row,speed in zip(report['summaries'].values(),(.3,-.3)):
-            row['gait']=dict(speed=speed,denominator=20,successes=20)
+            row['gait']=dict(speed=speed,denominator=20,successes=20,quality_sum=20.)
     assert c.assess(report,expected) is fast
     if not fast:
         assert c.streak==1 and not c.complete and c.assess(report,expected)
@@ -444,7 +445,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
 ])
 def test_pose_scales_all_hold_shaping(reward_frame,rough,height,roll,pitch,relative,gate):
     from src.tasks.velocity.watch_your_step.rewards import compute_reward,REWARD_VERSION
-    assert REWARD_VERSION=='wys-task-v6'
+    assert REWARD_VERSION=='wys-task-v7'
     frame=reward_frame
     frame['physical_failure'].zero_()
     frame['command'].zero_()
@@ -696,7 +697,7 @@ def test_gravel_schedule_and_sampler_resume(rounds,gravel):
     env=SimpleNamespace(num_envs=32,lesson=5,seed=42,sample_cursor=[0]*32,episode_ids=[0]*32,
         current_groups=current,flat_groups=[g for g in review if g['terrain']['kind']=='flat'],
         rough_groups=[g for g in review if g['terrain']['kind']=='rough'],fixed_cases=None,
-        adaptation_cases=None,gravel_rounds=rounds,rng=random.Random(42),physics_step_id=0,
+        adaptation_cases=None,gravel_rounds=rounds,gravel_tiers=[0]*32,rng=random.Random(42),physics_step_id=0,
         control_steps=0,touchdowns=SimpleNamespace(),reset=lambda:None)
     def batch():
         return [Environment._new_case(env,i) for i in range(32)]
@@ -734,7 +735,7 @@ def test_flat_gait_measurement_and_gate():
             and abs(r['command'][0])==.3 and r['terrain']['kind']=='flat']
     assert len(checks)==2
     for row in checks:
-        report['summaries'][row['group_id']]['gait']=dict(speed=row['command'][0],successes=16,denominator=20)
+        report['summaries'][row['group_id']]['gait']=dict(speed=row['command'][0],successes=16,denominator=20,quality_sum=16.)
     g=report['summaries'][checks[0]['group_id']]['gait']
     g['successes']=15
     assert not c.assess(report,expected)
@@ -785,3 +786,136 @@ def test_gait_batch_observes_only_approach_and_persists_results(tmp_path,monkeyp
     assert result['task_passed'] and not result['gait_passed'] and not result['passed']
     assert not Curriculum(5,1).assess(result,rows)
     assert len(json.loads((tmp_path/'gait.json').read_text())['groups'])==2
+
+
+def test_reflection_swaps_feet_and_patch_columns():
+    from src.tasks.velocity.watch_your_step.symmetry import mirror_actor, mirror_joints
+    obs=observation(2)
+    reflected=mirror_actor(obs)
+    for key,value in mirror_actor(reflected).items():
+        torch.testing.assert_close(value,obs[key])
+    assert mirror_joints(torch.arange(12)).tolist()==[-3,4,5,0,1,2,-9,10,11,-6,7,8]
+    assert reflected['foothold_scan'][0,0]==obs['foothold_scan'][0,51]
+    assert reflected['foothold_scan'][0,1]==-obs['foothold_scan'][0,52]
+    assert reflected['foothold_scan'][0,2]==obs['foothold_scan'][0,59]
+    assert reflected['proprio'][0,0]==-obs['proprio'][0,0]
+    assert reflected['route_error'][0,2]==obs['route_error'][0,2]
+
+
+def test_trace_covers_restart_without_leaking_across_resets():
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step.fpm_training import RolloutTrace
+    from src.tasks.velocity.watch_your_step.common.tasks import PHASES
+    n=32
+    trace=RolloutTrace(n,42,capacity=84)
+    env=SimpleNamespace(states=[SimpleNamespace(phase='HOLD') for _ in range(n)],
+                        current_cases=[dict(terrain=dict(kind='rough',gravel=True))]*n)
+    obs=dict(system_state=torch.zeros(n,36),root_position=torch.zeros(n,3),
+             root_quaternion=torch.tensor([[1.,0.,0.,0.]]).expand(n,4),
+             feet=torch.zeros(n,4,3),contact=torch.ones(n,4,dtype=torch.bool),
+             episode=torch.zeros(n,dtype=torch.long))
+    for t in range(84):
+        if t==80:
+            for state in env.states:state.phase='RESTART'
+            obs['contact'].fill_(False)
+        if t==83:
+            obs['episode'][0]=1
+            obs['feet'][:,:,0]=.3
+            obs['contact'].fill_(True)
+        trace.record(env,obs)
+    data=trace.dataset()
+    mask=data['mask'].view(84,n,4)
+    assert not mask[:,0].any() and not mask[:8].any()
+    assert mask[8:83,1:].all() and not mask[83].any()
+    assert (data['target'][data['mask']][:,0]==.3).all()
+    assert set(data['phase'].tolist())=={PHASES.index('HOLD'),PHASES.index('RESTART')}
+    assert (data['terrain']==2).all()
+    assert data['validation'].any() and not data['validation'].all()
+
+
+def test_rough_motion_weights_and_sustained_error(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import GaitHistory,compute_reward
+    f=reward_frame
+    f['physical_failure'].zero_()
+    f['on_rough'][1]=True
+    f['body_velocity'][:,2]=.2
+    f['v_body'][:,0]=0.
+    h=GaitHistory(2,'cpu')
+    a=compute_reward(f,h)[1]['weighted']
+    assert a['vertical_velocity'].tolist()==pytest.approx([-.0016,-.00064])
+    b=compute_reward(f,h)[1]['weighted']
+    assert (b['sustained_error']<a['sustained_error']).all()
+    f['request'].zero_()
+    assert not compute_reward(f,h)[1]['raw']['sustained_error'].any()
+    assert not h.error2.any()
+
+
+def test_gravel_promotion_demotion_and_target_reserve(monkeypatch):
+    from src.tasks.velocity.watch_your_step.environment import Environment,PhysicalEnvironment
+    from src.tasks.velocity.watch_your_step.curriculum import GRAVEL_TIERS,gravel_terrain
+    env=object.__new__(Environment)
+    env.gravel_tiers=[0]*16
+    env.training=True;env.fixed_cases=None;env.lesson=5
+    env.current_cases=[dict(terrain=dict(gravel=True))]*16
+    monkeypatch.setattr(PhysicalEnvironment,'_advance_task',lambda self,i,row:({},row))
+    for _ in range(6):
+        env._advance_task(10,dict(success=True))
+    assert env.gravel_tiers[10]==4
+    env._advance_task(10,dict(success=False))
+    assert env.gravel_tiers[10]==3
+    env._advance_task(2,dict(success=True))
+    assert env.gravel_tiers[2]==0
+    target=lesson_groups(5)[0]['terrain']
+    assert len(cases.training_seed_pool(target))==32
+    assert len({s for tier in range(len(GRAVEL_TIERS))
+                for s in cases.training_seed_pool(gravel_terrain(target,tier))})==48
+    assert 'gravel_density' not in target
+
+
+def test_height_quality_transition():
+    import numpy as np
+    from src.tasks.velocity.watch_your_step.common.gait import measure_gait
+    feet=np.full((400,4),.06)
+    for span,expected in [(.029,1.),(.030186,.9814),(.035,.5),(.041,0.)]:
+        z=np.full(400,.4)
+        z[:100]+=span
+        result=measure_gait(z,feet,np.zeros_like(feet),np.ones_like(feet),np.ones((400,12)),{})
+        assert result['quality']==pytest.approx(expected)
+        assert result['passed']==(span<.04)
+
+
+def test_ppo_assessment_keeps_worlds_and_trace(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step import training,budget
+    p=Policy()
+    f=Predictor();f.version.fill_(12)
+    state=dict(phase='ppo',round=1150,assessed=1100,gravel_rounds=300,
+               curriculum=Curriculum(5,0).state_dict(),num_envs=32,fpm_refit_at=1100,
+               reward_version=training.REWARD_VERSION)
+    save_checkpoint(tmp_path,p,f,Learner(p),state)
+    seen=[]
+    class Env:
+        def __init__(self,*a,**kw):
+            seen.append(self)
+            self.closed=False
+        def state_dict(self):
+            return dict(saved=True)
+        def close(self):
+            self.closed=True
+    def grade(*a,**kw):
+        assert len(seen)==1 and not seen[0].closed
+        seen[0].fpm_trace.phases.append([1])
+        rows=a[4]
+        return dict(passed=False,invalid_count=0,manifest_sha256=cases.digest(rows),
+                    summaries={r['group_id']:dict(denominator=20,successes=3) for r in rows})
+    def collect(self,env,*a,**kw):
+        assert len(seen)==1 and seen[0] is env and not env.closed
+        assert len(env.fpm_trace.phases)==1
+        raise StopIteration
+    monkeypatch.setattr(budget,'plan',lambda *a:{})
+    monkeypatch.setattr(training,'Environment',Env)
+    monkeypatch.setattr(training,'evaluate',grade)
+    monkeypatch.setattr(Learner,'collect',collect)
+    with pytest.raises(StopIteration):
+        training.train(SimpleNamespace(output=tmp_path,device='cpu',num_envs=32,stop_after=None))
+    assert json.loads((tmp_path/'latest.json').read_text())['state']['assessed']==1150

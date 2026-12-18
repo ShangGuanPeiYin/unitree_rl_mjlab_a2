@@ -1,6 +1,9 @@
 """Local observation distillation and on-policy PPO with bounded GPU batches."""
 import torch
 from .model import ACTOR_KEYS, CRITIC_KEYS
+from .symmetry import mirror_actor, mirror_joints
+
+MIRROR_WEIGHT = .05
 
 
 def select(obs, ids, device, keys):
@@ -42,6 +45,8 @@ class Learner:
         targets=[]; features=[]
         for step in range(horizon):
             obs=env.observe()
+            if not adapting and getattr(env,'fpm_trace',None) is not None:
+                env.fpm_trace.record(env,obs)
             for k in keys:
                 if step==0:store[k]=torch.empty((horizon*n,*obs[k].shape[1:]),dtype=obs[k].dtype)
                 store[k][step*n:(step+1)*n].copy_(obs[k])
@@ -127,7 +132,7 @@ class Learner:
         if adapting:self.policy.adaptation_parameters(adaptation_round)
         else:self.policy.enable_ppo()
         count=batch['samples']
-        losses=[];kls=[]
+        losses=[];kls=[];mirror_errors=[]
         for epoch in range(5):
             order=torch.randperm(count,generator=self.rng)
             for mini in order.tensor_split(4):
@@ -156,6 +161,12 @@ class Learner:
                         clipped=old+(value-old).clamp(-.2,.2)
                         value_loss=torch.maximum((value-target).square(),(clipped-target).square()).mean()
                         loss=policy_loss+value_loss-.005*dist.entropy().sum(-1).mean()
+                        # Reflected actions were not sampled by the old policy.
+                        # Apply symmetry to means only, outside the PPO ratio.
+                        mirrored=self.policy(mirror_actor(obs))
+                        symmetry=(mirrored-mirror_joints(dist.mean.detach())).square().mean()
+                        loss=loss+MIRROR_WEIGHT*symmetry
+                        mirror_errors.append(symmetry.detach()*len(ids)/len(mini))
                         total_kl+=float(((ratio-1)-log_ratio).mean().detach())*len(ids)/len(mini)
                     if not torch.isfinite(loss):raise FloatingPointError('nonfinite learning loss')
                     (loss*len(ids)/len(mini)).backward()
@@ -171,4 +182,5 @@ class Learner:
                 if kl>.02:group['lr']=max(1e-5,group['lr']/1.5)
                 elif 0<kl<.005:group['lr']=min(1e-3,group['lr']*1.5)
         return dict(loss=sum(losses)/len(losses),kl=sum(kls)/len(kls),updates=self.updates,
+                    mirror_mse=float(torch.stack(mirror_errors).sum()/len(losses)) if mirror_errors else None,
                     learning_rate=self.optimizer.param_groups[0]['lr'])

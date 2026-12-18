@@ -5773,3 +5773,13 @@ v5 在前进时对异常步态给出更高分。按要求等 R1270 写完，核�
 src/tasks/velocity/watch_your_step/budget.py、training.py 和 common/evaluation.py 共用 PPO 8000 轮、FPM 1 亿样本和评估 40 亿样本上限，均为原来的两倍。同步更新训练退出条件、预算计划和评估上限检查。8096 环境下 PPO 总额度为 3108864000 个样本，全课程评估最坏估算为 2270953400 个样本。保留原奖励、晋级条件、每 50 轮评估频率和预算耗尽即停规则。
 
 tests/test_watch_your_step.py 增加实际 PPO 账本限额、评估边界和预算计划断言。a2 下 pytest -q tests 全部 106 项通过，仅 torch.jit 弃用告警。使用 --continue-from 启动 GPU 1 的 8096 环境正式续训，输出至 logs/watch_your_step/ppo_reward_v6_extended，未等待下次开发评估或最终验收。
+
+## 2026-12-18 10:53 CST · Watch Your Step v7 预期感知与碎石课程
+
+停机前后核验 v6 进程 4024567 及 logs/watch_your_step/ppo_reward_v6_extended/ppo_001141_fpm0012_9549d0a8c944.pt，SHA-256 9941e6d58fe6a37555923c74c44dd6c2e4e820d35e95e8ad68d9f7980d8ce87c。R1141、已评 R1100、Level 5、FPM 12、碎石累计 291 轮。SIGINT 后确认退出再修改代码。计划用 --continue-from 在 ppo_reward_v7_anticipated 目录沿用原账本、策略、FPM、课程和采样进度，按跨奖励版本规则重置 Adam，从新物理回合开始。
+
+- src/tasks/velocity/watch_your_step/training.py、learning.py、fpm_training.py、perception.py 将 FPM 监督接入真实 PPO 轨迹。保持按预测未来落脚点裁剪 4 个 7×7 高程块，以及整图仅给 critic 的结构。固定 64 个采样环境，最长 12000 步，不跨重置或监督超过 1.5 秒的目标。按运动阶段平衡拟合，分阶段、速度、地形和足别报告误差。未晋级时保留原物理世界，评估使用独立环境并还原随机状态。重启时重新收集内存轨迹。
+- rewards.py、symmetry.py 与 learning.py 引入双尺度跟踪、持续速度误差代价、粗糙地正则权重、停车角速度和脚速塑造以及四足左右镜像辅助损失。镜像不改变 PPO 的采样概率比。
+- curriculum.py、environment.py、common/cases.py、common/geometry.py 按回合结果调节五档碎石难度，四分之一碎石环境固定最高难度，目标碎石使用 32 个训练种子，增加高速倒退训练。common/gait.py、common/evaluation.py 和 curriculum.py 对 3 至 4 cm 起伏连续扣分。R1100 倒退原始轨迹复算质量 19.944/20，未修改正式任务验收。
+- 更新 docs/watch_your_step.md 与 tests/test_watch_your_step.py。修正 4 cm 边界的浮点容差，a2 全量 pytest -q tests 通过 112 项，仅 torch.jit 弃用告警。GPU 1 的 32 环境临时副本训练和独立评估共 3096 样本，20 次 Adam 更新，KL 0.01417，loss 0.03593。验证评估前后训练 qpos 和回合号一致、继续采样及保存重载。96 步短轨迹 FPM 试拟合候选误差 7.10 cm，原模型 5.49 cm，正确拒绝发布。
+- 另在 GPU 1 用 R1141 跑 32 环境短停车 620 步，19840 样本。FPM 获得 WALK 19200、DECEL 9612、HOLD 7728、RESTART 7168 个有效逐足目标。5 个抽样时刻保持本体和报告给策略的 XY 不变，仅把高程读取中心换成当前足位，平地动作平均绝对差为 0，碎石地约 0.00375，确认预期感知输入影响动作。两项测试均记入工程账本。本地结果见 logs/watch_your_step/smoke_v7，尚未验证 v7 完整开发集、长楼梯或最终验收。

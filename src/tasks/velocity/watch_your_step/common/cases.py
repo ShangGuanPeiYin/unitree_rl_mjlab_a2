@@ -51,10 +51,14 @@ def terrain_seed(suite, group_id, index, seed=42):
 
 
 def training_seed_pool(t):
-    """Eight compiled training geometries per template; width is reset-local."""
+    """Use more seeds on target gravel and small pools for its warm-up tiers."""
     template = {k:t[k] for k in ('kind','N','rise','run','amplitude','slope_deg')}
+    count=8
+    if t.get('gravel'):
+        template.update(gravel=True,density=t.get('gravel_density',.28))
+        count=32 if template['density']==.28 else 4
     key = digest(template)
-    return tuple(terrain_seed('train',key,i,42) for i in range(8))
+    return tuple(terrain_seed('train',key,i,42) for i in range(count))
 
 
 def short_training_stop(case):

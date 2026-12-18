@@ -7,20 +7,33 @@ import numpy as np
 import torch
 from .common.checkpoint import atomic_json, sha256
 from .conversion import initialize, load_teacher, SOURCE_SHA256
-from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS, GRAVEL_LEVEL, gravel_slots
+from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS, GRAVEL_LEVEL
 from .environment import Environment
-from .fpm_training import Trajectories, fit
+from .fpm_training import Trajectories, RolloutTrace, fit
 from .learning import Learner
 from .perception import Predictor
 from .evaluation import evaluate
 from .handoff import import_round100, ROUND100_SHA
 from .rewards import CONFIG, REWARD_VERSION
 from .common.evaluation import EvaluationCosts
-from .runtime import ROOT, Ledger, save_checkpoint, load_checkpoint, restore_random
+from .runtime import ROOT, Ledger, save_checkpoint, load_checkpoint, restore_random, random_state
 
 
 def emit(**event):
     print(json.dumps(event,ensure_ascii=False,allow_nan=False),flush=True)
+
+
+def refit_rollout(env,predictor,seed):
+    """Use already charged PPO samples only. Do not step the paused simulator."""
+    trace=env.fpm_trace
+    data=trace.dataset()
+    report=fit(data,predictor,seed=seed,device=env.device)
+    report.update(source='ppo',worlds=len(trace.ids),steps=len(trace.phases),
+                  extra_physical_samples=0)
+    env.fpm_trace=RolloutTrace(env.num_envs,seed)
+    if report['accepted']:
+        env.refresh_predictor()
+    return report
 
 
 def refit(env,policy,predictor,ledger,seed,teacher=None,samples=500_000):
@@ -148,9 +161,12 @@ def train(args, monitor=None):
                    fpm_refit_at=0,source_sha256=report['source_sha256'],reward_version=REWARD_VERSION)
     curriculum=Curriculum(**state['curriculum'])
     def training_env():
-        return Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
+        instance=Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
                            gravel_rounds=state.get('gravel_rounds',0),
                            adaptation_cases=adaptation_cases if teacher is not None else None,training=True)
+        if teacher is None:
+            instance.fpm_trace=RolloutTrace(args.num_envs,42+state['round'])
+        return instance
 
     env=None
     try:
@@ -184,7 +200,9 @@ def train(args, monitor=None):
                 save_checkpoint(out,policy,predictor,learner,state)
                 emit(event='final',passed=final['passed']);break
             if number and number%(25 if adapting else PPO_INTERVAL)==0 and state['assessed']<number:
-                env.close();env=None
+                # The grader owns separate, uncorrupted worlds. Its construction
+                # may reseed global RNGs; restore them before continuing PPO.
+                before_eval=random_state(device)
                 if state.get('handoff_sha256') and number==PPO_INTERVAL:
                     evaluate(path,out/f'retention_{number:06d}',policy,predictor,adaptation_cases,device=device,
                              adaptation=True,ledger_path=ledger_dir/'evaluation_costs.jsonl')
@@ -197,7 +215,9 @@ def train(args, monitor=None):
                         rows=[row for row in report['summaries'].values() if row['task']==task]
                         emit(event='course_0_quality',task=task,successes=sum(r['successes'] for r in rows),
                              cases=sum(r['denominator'] for r in rows))
+                restore_random(before_eval,device)
                 state['assessed']=number
+                promoted=False
                 if adapting:
                     state['adaptation_streak']=state['adaptation_streak']+1 if report['passed'] else 0
                     if state['adaptation_streak']>=2:
@@ -206,17 +226,30 @@ def train(args, monitor=None):
                 else:
                     promoted=curriculum.assess(report,expected)
                     state['curriculum']=curriculum.state_dict()
-                    if promoted:state['fpm_refit_at']=-1
+                    if promoted and not curriculum.complete:
+                        if len(env.fpm_trace.phases)>=48*40:
+                            result=refit_rollout(env,predictor,42+number)
+                            state['fpm_refit_at']=number
+                            atomic_json(out/f'fpm_ppo_{number:06d}.json',result)
+                            emit(event='fpm_refit',report=result)
+                        else:
+                            state['fpm_refit_at']=-1
                     if curriculum.complete:state['phase']='final_pending'
-                path=save_checkpoint(out,policy,predictor,learner,state)
-                env=training_env()
+                if adapting or promoted:
+                    env.close()
+                    env=None
+                    path=save_checkpoint(out,policy,predictor,learner,state)
+                    env=training_env()
+                else:
+                    path=save_checkpoint(out,policy,predictor,learner,state,env)
                 emit(event='assessment',passed=report['passed'],task_passed=report.get('task_passed'),
                      gait_passed=report.get('gait_passed'),state=state)
                 continue
             interval=25 if adapting else 250
             due=state['fpm_refit_at']==-1 or number-state['fpm_refit_at']>=interval
-            if due:
-                result=refit(env,policy,predictor,fpm_ledger,42+number)
+            if due and (adapting or len(env.fpm_trace.phases)>=48*50):
+                result=(refit(env,policy,predictor,fpm_ledger,42+number)
+                        if adapting else refit_rollout(env,predictor,42+number))
                 state['fpm_refit_at']=number
                 atomic_json(out/f"fpm_{state['phase']}_{number:06d}.json",result)
                 path=save_checkpoint(out,policy,predictor,learner,state,env)
@@ -242,7 +275,11 @@ def train(args, monitor=None):
             del batch
             state['round']=number
             if not adapting and curriculum.level == GRAVEL_LEVEL:
-                metrics['gravel_world_fraction'] = gravel_slots(env.gravel_rounds)/8
+                gravel=[c['terrain']['gravel_density'] for c in env.current_cases
+                        if c['terrain'].get('gravel')]
+                metrics['gravel_world_fraction'] = len(gravel)/args.num_envs
+                metrics['target_gravel_worlds'] = gravel.count(.28)
+                metrics['gravel_density_mean'] = sum(gravel)/len(gravel) if gravel else None
                 env.gravel_rounds += 1
                 state['gravel_rounds'] = env.gravel_rounds
             path=save_checkpoint(out,policy,predictor,learner,state,env)

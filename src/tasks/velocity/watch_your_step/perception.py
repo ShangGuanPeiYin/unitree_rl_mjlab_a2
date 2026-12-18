@@ -71,7 +71,7 @@ def gather_scan(heightmap, sample_position, sample_yaw, base_position, base_quat
     return torch.cat((predicted_xy, heights), -1).flatten(1), index, valid
 
 
-def future_labels(contact, position, quaternion, feet, episode):
+def future_labels(contact, position, quaternion, feet, episode, *, max_lead=None):
     """Strictly future landing per foot; absent future events remain masked.
 
     Arrays are [time,world,...]. A touchdown requires a preceding airborne
@@ -85,12 +85,17 @@ def future_labels(contact, position, quaternion, feet, episode):
     mask = torch.zeros(tmax, n, 4, dtype=torch.bool, device=position.device)
     next_position = torch.zeros(n, 4, 3, device=position.device)
     known = torch.zeros(n, 4, dtype=torch.bool, device=position.device)
+    landing_step = torch.full((n, 4), tmax, device=position.device, dtype=torch.long)
     for t in range(tmax - 2, -1, -1):
         same = episode[t] == episode[t + 1]
         known &= same[:, None]
         touchdown = ~contact[t] & contact[t + 1] & same[:, None]
         next_position = torch.where(touchdown[..., None], feet[t + 1], next_position)
         known |= touchdown
+        if max_lead is not None:
+            # A stationary robot cannot foresee a restart command many seconds later.
+            landing_step = torch.where(touchdown, t + 1, landing_step)
+            known &= landing_step - t <= max_lead
         relative = rotate_inverse(next_position - position[t, :, None], quaternion[t, :, None])
         labels[t] = torch.where(known[..., None], relative[..., :2], 0.)
         mask[t] = known

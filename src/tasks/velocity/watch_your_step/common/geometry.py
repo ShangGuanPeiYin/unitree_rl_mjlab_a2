@@ -31,6 +31,7 @@ class Terrain:
     terrain_seed: int = 0
 
     gravel: bool = False
+    gravel_density: float = .28
     landing_length: float = 0.
 
     first_steps: int = 0
@@ -49,6 +50,8 @@ class Terrain:
         return torch.minimum(x, self.exit_x-x) if self.through else x
 
     def __post_init__(self):
+        if not 0. < self.gravel_density <= 1.:
+            raise ValueError('invalid gravel density')
         if self.first_steps and not (self.landing_length and 0 < self.first_steps < self.N):
             raise ValueError('invalid intermediate landing index')
         if self.kind not in ('flat', 'rough', 'slope', 'stairs', 'platform', 'chain'):
@@ -186,7 +189,7 @@ def heightfield(t):
         # Angular exposed stones on a fixed bed. MuJoCo and the observation
         # query use the same triangulated facets, including their edges.
         heights = rng.uniform(0., .12 * amplitude, (ny, nx))
-        peaks = rng.random((ny, nx)) < .28
+        peaks = rng.random((ny, nx)) < t.gravel_density
         heights[peaks] = rng.uniform(.35 * amplitude, amplitude, peaks.sum())
         return HeightField(heights.astype(np.float32), x0, x1, y0, y1)
     for _ in range(32):

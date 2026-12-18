@@ -10,6 +10,12 @@ LEVELS = ('ground_control', 'rough_02', 'rough_04', 'rough_06', 'rough_08', 'gra
           *(f'forward_down_{i}' for i in range(6)),
           *(f'reverse_down_{i}' for i in range(6)), 'through_route', 'return_route')
 GRAVEL_LEVEL = LEVELS.index('gravel_08')
+GRAVEL_TIERS = ((.02,.10), (.04,.15), (.06,.20), (.08,.24), (.08,.28))
+
+
+def gravel_terrain(terrain, tier):
+    amplitude,density=GRAVEL_TIERS[tier]
+    return dict(terrain,amplitude=amplitude,gravel_density=density)
 
 
 def gravel_slots(completed_rounds):
@@ -71,6 +77,9 @@ def training_groups(level):
         for pool in (current, review):
             # Two extra slots per 11 ground groups, including on the older terrains.
             pool.extend([g for g in pool if g['task']=='STOP' and g['command'][0]>0])
+    if level == GRAVEL_LEVEL:
+        # Balance the extra forward stops and revisit the hardest reverse speed.
+        current.extend([g for g in current if g['command'][0]==-.5])
     return current, review
 
 
@@ -101,7 +110,8 @@ def gait_pass(summaries, level):
         return True
     checks = [row['gait'] for row in summaries.values() if 'gait' in row]
     return (len(checks) == 2 and {row['speed'] for row in checks} == {-.3, .3}
-            and all(row['denominator'] == 20 and 16 <= row['successes'] <= 20 for row in checks))
+            and all(row['denominator'] == 20 and 16 <= row['successes'] <= 20
+                    and row.get('quality_sum',0.) >= 16.-1e-9 for row in checks))
 
 
 @dataclass

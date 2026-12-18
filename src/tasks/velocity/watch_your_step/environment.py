@@ -5,6 +5,7 @@ import torch
 from .common.physics import PhysicalEnvironment
 from .common import cases
 from .curriculum import training_groups, cumulative_groups, gravel_slots, GRAVEL_LEVEL
+from .curriculum import GRAVEL_TIERS, gravel_terrain
 from .perception import gather_scan
 from .rewards import compute_reward, GaitHistory
 
@@ -25,6 +26,7 @@ class Environment(PhysicalEnvironment):
         self.predictor = predictor
         self.lesson = level
         self.gravel_rounds = gravel_rounds
+        self.gravel_tiers = [(i//32)%4 for i in range(num_envs)]
         self.gait = GaitHistory(num_envs, device)
         self.training = training
         self.adaptation_cases = (list({c['group_id']: c for c in adaptation_cases}.values())
@@ -45,6 +47,11 @@ class Environment(PhysicalEnvironment):
                      [dict(g, terrain=dict(g['terrain'], terrain_seed=s))
                       for g in cumulative_groups(level)
                       for s in cases.training_seed_pool(g['terrain'])])
+        if training and level == GRAVEL_LEVEL and fixed_cases is None and adaptation_cases is None:
+            for tier in range(len(GRAVEL_TIERS)-1):
+                terrain=gravel_terrain(self.current_groups[0]['terrain'],tier)
+                templates.extend(dict(terrain=dict(terrain,terrain_seed=s))
+                                 for s in cases.training_seed_pool(terrain))
         super().__init__(num_envs, device=device, seed=seed, cases=fixed_cases,
                          auto_reset=training,
                          terrain_templates=None if fixed_cases else templates)
@@ -76,7 +83,8 @@ class Environment(PhysicalEnvironment):
         if self.adaptation_cases is not None:
             group = self.adaptation_cases[(index*self.num_envs+i) % len(self.adaptation_cases)]
             case = cases.case_from_group(group, index*self.num_envs+i, suite='train', seed=self.seed)
-            case['terrain']['terrain_seed'] = cases.training_seed_pool(group['terrain'])[index % 8]
+            seeds = cases.training_seed_pool(group['terrain'])
+            case['terrain']['terrain_seed'] = seeds[index % len(seeds)]
             case['case_sha256'] = cases.digest({k:v for k,v in case.items() if k!='case_sha256'})
             return case
         if self.lesson == GRAVEL_LEVEL:
@@ -94,7 +102,11 @@ class Environment(PhysicalEnvironment):
             slot = i//2 if self.review_groups else i
         group = pool[(index + slot) % len(pool)]
         case = cases.case_from_group(group, index*self.num_envs+i, suite='train', seed=42)
-        seeds = cases.training_seed_pool(group['terrain'])
+        if self.lesson == GRAVEL_LEVEL and case['terrain'].get('gravel'):
+            # One block in four stays at target difficulty even during warmup.
+            tier=len(GRAVEL_TIERS)-1 if i//8%4==0 else self.gravel_tiers[i]
+            case['terrain']=gravel_terrain(case['terrain'],tier)
+        seeds = cases.training_seed_pool(case['terrain'])
         # Avoid synchronizing thousands of worlds on a single heightfield.
         case['terrain']['terrain_seed'] = seeds[(case['seed'] >> 1) % len(seeds)]
         if group['task'] == 'STOP':
@@ -103,6 +115,15 @@ class Environment(PhysicalEnvironment):
             case['full_stop'] = bool(case['seed'] & 1)
         case['case_sha256'] = cases.digest({k:v for k,v in case.items() if k!='case_sha256'})
         return case
+
+    def _advance_task(self, i, row):
+        out,record=super()._advance_task(i,row)
+        if (record is not None and self.training and self.fixed_cases is None
+                and self.lesson==GRAVEL_LEVEL and i//8%4!=0
+                and self.current_cases[i]['terrain'].get('gravel')):
+            step=1 if record['success'] else -1
+            self.gravel_tiers[i]=min(len(GRAVEL_TIERS)-1,max(0,self.gravel_tiers[i]+step))
+        return out,record
 
     def _reset_ids(self, ids):
         super()._reset_ids(ids)
@@ -162,6 +183,7 @@ class Environment(PhysicalEnvironment):
         # Restart from a fresh episode, retaining the next unconsumed case.
         # Physics is not serialized: this is an explicit rollout-boundary resume.
         return dict(schema='wys-fresh-episode-resume-v1', wys_cursor=list(self.sample_cursor),
+                    gravel_tiers=list(self.gravel_tiers),
                     episode_ids=list(self.episode_ids), lesson=self.lesson,
                     rng=self.rng.getstate(), control_steps=self.control_steps,
                     physics_step_id=self.physics_step_id)
@@ -172,6 +194,10 @@ class Environment(PhysicalEnvironment):
         if len(state['wys_cursor']) != self.num_envs:
             raise ValueError('saved sampler count mismatch')
         self.sample_cursor = list(state['wys_cursor'])
+        tiers=state.get('gravel_tiers',self.gravel_tiers)
+        if len(tiers)!=self.num_envs or any(not 0<=i<len(GRAVEL_TIERS) for i in tiers):
+            raise ValueError('invalid gravel tiers')
+        self.gravel_tiers=list(tiers)
         self.episode_ids = list(state['episode_ids'])
         self.rng.setstate(state['rng'])
         self.control_steps = state['control_steps']

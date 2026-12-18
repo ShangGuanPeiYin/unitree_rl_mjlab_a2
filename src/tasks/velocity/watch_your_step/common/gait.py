@@ -23,13 +23,16 @@ def measure_gait(z, feet_z, tangent, support, qdot, rewards):
     peaks = gap.max(axis=0)
     low_fast = ((gap < .005) & (tangent > .4)).mean(axis=0)
     reasons = []
-    if span > .03:
+    # Full credit through 3 cm. Charge only the fraction of the 1 cm
+    # transition band used, so sub-millimetre jitter cannot flip a whole group.
+    quality = float(np.clip((.04-span)/.01,0.,1.))
+    if span >= .04-1e-7:
         reasons.append('body_bounce')
     if peaks.min() < .01 and peaks.max() > .06:
         reasons.append('uneven_swing')
     if low_fast.max() > .30:
         reasons.append('low_fast_swing')
-    return dict(passed=not reasons, frames=len(z), reasons=reasons,
+    return dict(passed=not reasons, quality=0. if reasons else quality, frames=len(z), reasons=reasons,
                 body_p95_p05_m=span, foot_peak_m=peaks.tolist(),
                 low_fast_fraction=low_fast.tolist(), support_fraction=support.mean(axis=0).tolist(),
                 qdot_rms_rad_s=float(np.sqrt(np.mean(qdot**2))),
