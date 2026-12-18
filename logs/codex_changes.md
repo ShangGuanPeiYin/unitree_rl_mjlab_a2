@@ -5714,3 +5714,9 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - 检查 logs/user_videos/P3_dec18/stairs.mp4 的二级、五级慢放，按控制帧位姿回算 MuJoCo 接触。前脚滞留顶面，后脚再次下降，机身仰角分别达到约 43°、35°，右前大腿与台阶接触。回算只用于定位，非足终止由原记录确认。同权重两级无延迟高度对照见 logs/a2_v10/p3_descent_checks/probe.log。15 cm 旧进度均值 1.0，实际通过仅 4/128。旧 edge R200 则全部 682 例超时。
 - src/tasks/velocity/p3 的 rewards.py 和 env.py 在专项配置下逐脚核实承重，增加前脚跟随奖励、过伸和碰撞惩罚，扣除静止跟踪收益，检测停滞并记录前大腿接触。course.py、descent.json、train.py 实现 P3 权重继承与冻结参考、两级渐增高度和逐级数晋级门槛。未达标不再按预算自动升级。原配置保持可用。doc/p3_mobility.md 记录重现方式。
 - 新增 tests/test_p3_descent.py。最终 python -m pytest -q tests/test_p3*.py 共 18 项通过。384 环境短训完成一次更新和前后两次评估。延迟阶段平地门槛随后从 40% 调到 70%，未影响无延迟首档。GPU 1 启动 4096 环境，PID 4071362，输出 logs/a2_v10/p3_reverse_transfer_B41，从 p3_omni_reverse_B41/latest.pt 加载。未跑仓库全套测试、完整课程、实机或新权重长楼梯验收。
+
+### 2026-12-18 16:13 — 分离 P3 晋级和正式验收阈值并续训
+
+- 按用户最新指令，在 src/tasks/velocity/p3/descent.json、course.py、env.py、train.py 中将专项中间阶段平地速度 RMSE 晋级阈值设为 0.15 m/s。保留原 success 和 flat_min 的 0.10 m/s 统计，最后一阶段只用严格阈值。平地偏航、原地转向漂移、物理失败、楼梯达标条件及奖励均未改动。doc/p3_mobility.md 补充字段和恢复方式。
+- tests/test_p3_descent.py 增加边界值、双重统计、最终阶段和不可豁免条件测试。python -m pytest -q tests/test_p3*.py 共 20 项通过。未跑仓库全量测试或完整最终验收。
+- 原进程 4071362 停止，保留 p3_reverse_transfer_B41。校验旧源码指纹、父权重和配置后迁移累计 619 轮 short160 R119 断点至 logs/a2_v10/p3_reverse_transfer_B41_gate015，迁移前后 model、learner、episodes、rng 逐项一致。保留累计轮数和回退次数，清空当前阶段旧评分基准并重新评估。GPU 1，4096 环境，续训 PID 167004。复评倒退晋级 683/683，严格 389/683，16 cm 五级 160/227，passed 为真，strict_passed 为假。

@@ -23,6 +23,7 @@
   },
   "transfer": {
     "stall_seconds": 1.6,
+    "promotion_velocity_rmse": 0.15,
     "min_descent": 0.7,
     "min_flat": 0.85,
     "min_delayed_flat": 0.70

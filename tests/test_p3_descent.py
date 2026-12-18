@@ -74,3 +74,34 @@ def test_hard_group_failure_blocks_promotion_even_with_good_average():
     assert gate()['passed']
     tasks['reverse']['success'] = 0
     assert not gate()['passed']
+
+
+def test_promotion_only_relaxes_speed_and_final_stays_strict():
+    from src.tasks.velocity.p3.env import flat_outcomes
+    err = torch.tensor([[.10,0],[.15,0],[.151,0],[.11,.21],[.11,0],[.11,0]])
+    spin = torch.tensor([False]*4+[True,False])
+    physical = torch.tensor([False]*5+[True])
+    strict, promotion = flat_outcomes(err, spin, torch.ones(6), physical,
+                                       CFG['flat_limits'], CFG['transfer'])
+    assert strict.tolist() == [True,False,False,False,False,False]
+    assert promotion.tolist() == [True,True,False,False,False,False]
+    tasks = {k:dict(episodes=100, success=100, promotion_success=100) for k in ROLES}
+    tasks['reverse']['success'] = 51
+    tasks['descend'].update(progress=1., stalled=0, by_level={'5':dict(episodes=100, success=75)})
+    args = (dict(tasks=tasks), CFG['transfer'], dict(levels=[5], delay_ms=0))
+    row = descent_gate(*args)
+    assert row['passed'] and not row['strict_passed']
+    assert row['flat_min'] == .51 and row['promotion_flat_min'] == 1.
+    assert not descent_gate(*args, final=True)['passed']
+    tasks['descend']['by_level']['5']['success'] = 69
+    assert not descent_gate(*args)['passed']
+
+
+def test_summary_retains_both_flat_counts():
+    from src.tasks.velocity.p3.train import summarize
+    report = {k: torch.zeros(2) for k in ('role', 'timeout', 'physical', 'rmse',
+                                          'yaw_rmse', 'duration', 'drift')}
+    report.update(success=torch.tensor([True, False]),
+                  promotion_success=torch.tensor([True, True]))
+    row = summarize([report])['reverse']
+    assert row['success'] == 1 and row['promotion_success'] == 2

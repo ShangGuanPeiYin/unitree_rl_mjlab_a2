@@ -9,6 +9,14 @@ from .course import DESCEND, SPIN, probe_draws, sample
 from .rewards import landing, reward, step_credit, descent_credit, descent_rate, motion_window
 
 
+def flat_outcomes(rmse, spin, drift, physical, limits, transfer):
+    eligible = (~physical & (rmse[:, 1] <= limits['yaw_rmse'])
+                & (~spin | (drift <= limits['spin_drift'])))
+    strict = limits['velocity_rmse']
+    promotion = (transfer or {}).get('promotion_velocity_rmse', strict)
+    return eligible & (rmse[:, 0] <= strict), eligible & (rmse[:, 0] <= promotion)
+
+
 class MobilityEnv(V10Env):
     def __init__(self, stage, config, num_envs, seed=42, device='cuda:0'):
         self.stage, self.config = stage, config
@@ -172,10 +180,11 @@ class MobilityEnv(V10Env):
         rmse = (self.errors[ids] / (self.age[ids, None]-50).clamp_min(1)).sqrt()
         drift = (pos[ids, :2] - self.initial[ids]).norm(dim=1)
         limits = self.config['flat_limits']
-        flat_ok = ((rmse[:, 0] <= limits['velocity_rmse']) & (rmse[:, 1] <= limits['yaw_rmse'])
-                   & ((self.role[ids] != SPIN) | (drift <= limits['spin_drift'])))
-        success = torch.where(down[ids], landed[ids], flat_ok & ~physical[ids])
+        flat_ok, promotion_ok = flat_outcomes(
+            rmse, self.role[ids] == SPIN, drift, physical[ids], limits, self.transfer)
+        success = torch.where(down[ids], landed[ids], flat_ok)
         report = dict(ids=ids, role=self.role[ids], levels=self.levels[ids],
+                      promotion_success=torch.where(down[ids], landed[ids], promotion_ok),
                       success=success, timeout=timeout[ids], physical=physical[ids],
                       front_contact=self.front_contact[ids], stalled=stalled[ids] & timeout[ids],
                       steps_down=self.best[ids], rmse=rmse[:, 0], yaw_rmse=rmse[:, 1],

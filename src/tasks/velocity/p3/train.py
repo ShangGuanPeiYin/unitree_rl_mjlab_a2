@@ -52,6 +52,8 @@ def summarize(reports):
             row[field] = int(table[field][mask].sum())
         for field in ('rmse', 'yaw_rmse', 'duration', 'drift'):
             row[field] = float(table[field][mask].float().mean())
+        if idx != DESCEND and 'promotion_success' in table:
+            row['promotion_success'] = int(table['promotion_success'][mask].sum())
         if idx == DESCEND:
             for key in ('front_contact', 'stalled'):
                 if key in table:
@@ -81,11 +83,14 @@ def score(report):
     return result
 
 
-def descent_gate(report, transfer, stage):
+def descent_gate(report, transfer, stage, *, final=False):
     """Require every stair length, including the hardest, to pass independently."""
     tasks = report['tasks']
     flight = tasks['descend']
-    flat = min(tasks[k]['success'] / tasks[k]['episodes'] for k in ROLES[:-1])
+    rows = [tasks[k] for k in ROLES[:-1]]
+    strict = min(r['success'] / r['episodes'] for r in rows)
+    promotion = min(r.get('promotion_success', r['success']) / r['episodes'] for r in rows)
+    flat = strict if final else promotion
     groups = flight['by_level']
     worst = min(groups[str(n)]['success'] / groups[str(n)]['episodes'] for n in stage['levels'])
     floor = transfer['min_delayed_flat' if stage['delay_ms'] else 'min_flat']
@@ -94,7 +99,9 @@ def descent_gate(report, transfer, stage):
     score = (.60 * worst + .20 * flight['success']/flight['episodes']
              + .10 * flight['progress'] + .10 * flat
              - .15 * flight['stalled']/flight['episodes'])
-    return dict(score=score, flat_min=flat, descent_min=worst,
+    return dict(score=score, flat_min=strict, promotion_flat_min=promotion, descent_min=worst,
+                gate='final' if final else 'promotion',
+                strict_passed=strict >= floor and worst >= transfer['min_descent'],
                 passed=flat >= floor and worst >= transfer['min_descent'])
 
 
@@ -238,7 +245,8 @@ def train(args):
                 print(f'P3 {name} R{number} probe', flush=True)
                 report = evaluate(env, model)
                 if transfer:
-                    report.update(descent_gate(report, transfer, stage))
+                    report.update(descent_gate(report, transfer, stage,
+                                               final=idx == len(cfg['stages']) - 1))
                 metric = report['score']
                 best_so_far = progress['best']
                 passed = report.get('passed', False)

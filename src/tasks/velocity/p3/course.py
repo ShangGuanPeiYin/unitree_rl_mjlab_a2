@@ -20,6 +20,10 @@ def load_course(path=DEFAULT):
     transfer = cfg.get('transfer')
     extra = set()
     if transfer is not None:
+        strict = cfg['flat_limits']['velocity_rmse']
+        promotion = transfer.get('promotion_velocity_rmse', strict)
+        if not math.isfinite(promotion) or not 0 < strict <= promotion:
+            raise ValueError('invalid promotion velocity RMSE')
         extra = {'motion', 'reach', 'impact'}
         if (not 1 <= transfer['stall_seconds'] <= 3 or
                 not 0 < transfer['min_descent'] <= 1 or
