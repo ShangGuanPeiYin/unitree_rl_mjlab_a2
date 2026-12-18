@@ -24,7 +24,7 @@ def evaluate(checkpoint,output,policy,predictor,manifest,*,device,ledger_path,fi
         raise ValueError('evaluation requires a trained FPM')
     def factory(num_envs,device,seed,cases,auto_reset):
         return Environment(num_envs,predictor=predictor,device=device,fixed_cases=cases,
-                           seed=seed,training=False)
+                           seed=seed,training=False,grading=True,check_gait=check_gait)
     check_gait = not (adaptation or final) and level >= GRAVEL_LEVEL
     result=run_evaluation(checkpoint,output,policy=policy,level=level,check_gait=check_gait,
         policy_identity=dict(architecture=ARCHITECTURE,fpm_version=int(predictor.version)),

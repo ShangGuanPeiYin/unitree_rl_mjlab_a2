@@ -788,6 +788,75 @@ def test_gait_batch_observes_only_approach_and_persists_results(tmp_path,monkeyp
     assert len(json.loads((tmp_path/'gait.json').read_text())['groups'])==2
 
 
+def test_grading_pools_preserve_manifest_and_physics_budget():
+    rows=manifest(5)
+    pools=cases.evaluation_pools(rows)
+    assert sum(math.ceil(len(p)/cases.EVAL_BATCH) for p in pools)==12
+    assert sum(math.ceil(len(p)/80) for p in pools)==23
+    assert sorted(c['case_sha256'] for p in pools for c in p)==sorted(c['case_sha256'] for c in rows)
+    assert all(len({(c['max_steps'],c['terrain']['kind']) for c in p})==1 for p in pools)
+    assert cases.manifest_summary(rows)['max_physical_samples']==sum(c['max_steps'] for c in rows)
+
+
+def test_grading_packed_rows_keep_exact_types_and_values():
+    import numpy as np
+    from src.tasks.velocity.watch_your_step.common.evaluation import frame_rows
+    frame=dict(phase=['HOLD','WALK'],yaw=torch.tensor([1.,-2.]),support=torch.eye(2,dtype=torch.bool),
+               points=torch.arange(24,dtype=torch.float32).reshape(2,3,4).transpose(1,2),
+               index=torch.tensor([2**48+1,-1]),padding=torch.tensor([True,False]))
+    for a,b in zip(frame_rows(frame,2),frame_rows(frame,2,pack=True),strict=True):
+        assert a.keys()==b.keys()
+        for key,value in a.items():
+            np.testing.assert_array_equal(value,b[key],strict=True)
+
+
+def test_intermediate_collision_forces_match_full_reduction():
+    from src.tasks.velocity.watch_your_step.common.contacts import reduce_contacts
+    # Both contact orientations, multiple contacts on one link, a foot, a
+    # different scene, and a robot/robot collision in the second world.
+    args=(torch.tensor([[0,2],[2,0],[1,2],[0,3],[3,0],[0,1]]),
+          torch.tensor([0,0,0,0,1,1]),torch.zeros(6,3),torch.zeros(6,3),
+          torch.tensor([[0.,0.,-75],[0.,0.,35],[0.,0.,-50],[0.,0.,-99],[1.,2.,3.],[0.,0.,120]]),
+          torch.tensor([-1,0,-1,-1]),torch.tensor([0,-1,-1,-1]),torch.tensor([-1,-1,0,1]),
+          torch.zeros(4),torch.zeros(4,dtype=torch.bool),torch.zeros(4,dtype=torch.long),
+          torch.zeros(4),torch.tensor([0,1]),1)
+    reduced=reduce_contacts(*args,links_only=True)['link_force']
+    torch.testing.assert_close(reduced,reduce_contacts(*args)['link_force'])
+    assert reduced[:,0,2].tolist()==[110.,3.]
+
+
+def test_grading_reuses_rows_and_charges_padding(tmp_path):
+    from src.tasks.velocity.watch_your_step.common.evaluation import run_evaluation
+    from src.tasks.velocity.watch_your_step.environment import Environment
+    rows=manifest(0)[:2]
+    with pytest.raises(ValueError,match='grading requires'):
+        Environment(2,predictor=None,training=True,grading=True,fixed_cases=rows)
+
+    class Worker:
+        step_no=0
+        def observe(self):return {}
+        def step(self,action):
+            self.step_no+=1
+            terminal=torch.tensor([True,self.step_no==2])
+            frames=[dict(phase='WALK',position=[0,0,.4],command=c['command'],v_world=[0]*3,
+                         angular_velocity=[0]*3,action_yaw=0,roll_deg=0,pitch_deg=0,
+                         safe_support=[True]*4,foot_tangent_speed=[0.]*4,clearance=.4,
+                         physical_failure=bool(stop),failure=bool(stop),task_completed=False)
+                    for c,stop in zip(rows,terminal)]
+            return {},None,terminal,dict(grading_rows=frames)
+        def close(self):pass
+
+    result=run_evaluation(None,tmp_path/'grade',manifest=rows,code_sha256='a'*64,device='cpu',
+                          policy=lambda obs:torch.zeros(2,12),policy_identity='test',
+                          env_factory=lambda **kwargs:Worker())
+    assert result['denominator']==2 and result['successes']==result['invalid_count']==0
+    assert result['accounting']['executed_samples']==4
+    records=json.loads((tmp_path/'grade/pool_0.json').read_text())['results']
+    assert [r['steps'] for r in records]==[1,2] and all(r['physical_failure'] for r in records)
+    timing=json.loads((tmp_path/'grade/pool_0.0.timing.json').read_text())
+    assert timing['samples']==4 and timing['completed_cases']==2
+
+
 def test_reflection_swaps_feet_and_patch_columns():
     from src.tasks.velocity.watch_your_step.symmetry import mirror_actor, mirror_joints
     obs=observation(2)

@@ -102,14 +102,23 @@ class TouchdownEvents:
 
 def reduce_contacts(geom, world, point, normal, force, foot_lookup, nonfoot_lookup,
                     geom_scene, geom_top, geom_hfield, geom_tread, geom_platform,
-                    assigned_scenes, num_links):
+                    assigned_scenes, num_links, *, links_only=False):
     b, device = len(assigned_scenes), force.device
+    links = torch.zeros(b*num_links, 3, device=device)
+    if links_only:
+        for side in (0, 1):
+            rg, tg = geom[:, side], geom[:, 1-side]
+            link = nonfoot_lookup[rg]
+            valid = (geom_scene[tg] >= 0) & (geom_scene[tg] == assigned_scenes[world]) & (link >= 0)
+            # Zero invalid contributions without dynamic GPU mask compaction.
+            links.index_add_(0, world*num_links+link.clamp_min(0),
+                             torch.where(valid[:, None], force if side else -force, 0.))
+        return dict(link_force=links.reshape(b, num_links, 3))
     f = torch.zeros(b*4, 3, device=device)
     up = torch.zeros(b*4, device=device)
     platform = torch.zeros_like(up)
     bottom = torch.zeros_like(up)
     point_sum, normal_sum = torch.zeros_like(f), torch.zeros_like(f)
-    links = torch.zeros(b*num_links, 3, device=device)
     found = torch.zeros(b*4, device=device, dtype=torch.bool)
     representative = torch.full((b*4,), -1, device=device, dtype=torch.long)
     largest = torch.zeros(b*4, device=device)
@@ -204,7 +213,7 @@ class ActualContacts:
         self.support_geom[ids] = -1
         self.tread[ids] = -1
 
-    def sample(self, assigned_scenes, physics_dt=None):
+    def sample(self, assigned_scenes, physics_dt=None, *, links_only=False, track_touchdown=True):
         import warp as wp
         import mujoco_warp as mjw
         data = self.sim.wp_data
@@ -215,17 +224,21 @@ class ActualContacts:
         mjw.contact_force(self.sim.wp_model, data, self.ids, True, self.forces)
         valid = ((torch.arange(self.ids.size, device=self.device) < count) &
                  ((wp.to_torch(data.contact.type) & 1) != 0))
+        if not track_touchdown:
+            valid = valid.nonzero().flatten()
         raw = (wp.to_torch(data.contact.geom)[valid].long(),
                wp.to_torch(data.contact.worldid)[valid].long(), wp.to_torch(data.contact.pos)[valid],
                wp.to_torch(data.contact.frame)[valid, 0], wp.to_torch(self.forces)[valid, :3])
         result = reduce_contacts(*raw,
             self.foot_lookup, self.nonfoot_lookup, self.geom_scene, self.geom_top,
-            self.geom_hfield, self.geom_tread, self.geom_platform, assigned_scenes, len(self.link_names))
+            self.geom_hfield, self.geom_tread, self.geom_platform, assigned_scenes, len(self.link_names),
+            links_only=links_only)
         for key, value in result.items():
             setattr(self, key, value)
         if physics_dt is not None:
-            self.touchdown_sample = touchdown_contacts(*raw, self.foot_lookup,
-                                                       self.geom_scene, assigned_scenes)
+            if track_touchdown:
+                self.touchdown_sample = touchdown_contacts(*raw, self.foot_lookup,
+                                                           self.geom_scene, assigned_scenes)
             hit = self.link_force.norm(dim=-1) > 10.
             self.nonfoot_duration = torch.where(hit, self.nonfoot_duration+physics_dt, 0.)
         return self

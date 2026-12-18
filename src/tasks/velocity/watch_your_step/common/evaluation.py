@@ -476,14 +476,27 @@ def summarize_group(results, *, suite='final', task=None, expected_cases=None,re
                 distinct_compiled_heightfields=geometry_count,geometry_reasons=sorted(set(geometry_reasons)))
 
 
-def frame_rows(frame,n):
-    """A single packed CPU conversion per field; no tensor aliases survive."""
+def frame_rows(frame,n,*,pack=False):
+    """Transfer grading tensors once per dtype, preserving integer and bool fields."""
     values={}
+    groups=defaultdict(list)
     for key,value in frame.items():
         if hasattr(value,'detach'):
+            if pack and value.ndim and len(value)==n:
+                groups[value.dtype].append((key,value.detach()))
+                continue
             value=value.detach().cpu().numpy()
         if isinstance(value,(np.ndarray,list,tuple)) and np.ndim(value)>0 and len(value)==n:
             values[key]=value
+    if groups:
+        import torch
+        for fields in groups.values():
+            host=torch.cat([v.reshape(-1) for _,v in fields]).cpu().numpy()
+            start=0
+            for key,v in fields:
+                end=start+v.numel()
+                values[key]=host[start:end].reshape(v.shape)
+                start=end
     return [{key:value[i] for key,value in values.items()} for i in range(n)]
 
 
@@ -661,6 +674,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                     continue
                 def persist_finished():
                     atomic_json(partial_path,dict(identity=identity,case_ids=case_ids,results=finished))
+                batch_start=time.monotonic()
                 env=None;metrics=[EpisodeMetrics(c) for c in batch];done=np.zeros(len(batch),dtype=bool)
                 gait = GaitBatch(batch if check_gait else [])
                 try:
@@ -669,6 +683,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                     geometry_ids=verify_geometry_evidence(hashes,batch)
                     if hashes is not None:
                         atomic_json(output/(gid+f'.{offset}.{uuid.uuid4().hex}.geometry.json'),hashes)
+                    sampling_start=time.monotonic()
                     with torch.no_grad():
                         for step in range(max(c['max_steps'] for c in batch)):
                             obs=env.observe();actions=model(obs)
@@ -677,7 +692,9 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                             uid=ledger.reserve(len(batch),dict(group=gid,offset=offset,step=step))
                             _,_,terminal,info=env.step(actions)
                             ledger.commit(uid)
-                            frames=frame_rows(info['frame'],len(batch))
+                            frames=info.get('grading_rows')
+                            if frames is None:
+                                frames=frame_rows(info['frame'],len(batch))
                             gait.update(step, frames, info, done)
                             terminal=np.asarray(terminal.detach().cpu(),dtype=bool)
                             changed=False
@@ -687,6 +704,8 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                                 if terminal[i]:
                                     completed=not bool(row.get('failure',False) or row.get('timeout',False))
                                     record=metrics[i].finish(completed=completed)
+                                    if 'grading_rows' in info and not record['valid']:
+                                        raise RuntimeError(f"invalid physical trace env={i} case={record['case_sha256']}: {record['invalid_reasons']}")
                                     gait.attach(i, record)
                                     record['compiled_heightfield_sha256']=geometry_ids.get(record['case_sha256'])
                                     finished.append(record);done[i]=True;changed=True
@@ -705,6 +724,13 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
                         finished.append(record)
                     persist_finished()
                     records.extend(finished)
+                    elapsed=time.monotonic()-sampling_start
+                    atomic_json(output/(gid+f'.{offset}.timing.json'),dict(
+                        batch_size=len(batch), steps=step+1, samples=len(batch)*(step+1),
+                        setup_seconds=sampling_start-batch_start, sampling_seconds=elapsed,
+                        samples_per_second=len(batch)*(step+1)/elapsed,
+                        completed_cases=sum(map(len,by_group.values()))+len(records),
+                        total_cases=len(manifest), elapsed_seconds=time.monotonic()-begin))
                 except BaseException as error:
                     atomic_json(output/(gid+f'.{offset}.error.json'),dict(error=repr(error),identity=identity,
                                 accounting=ledger.report(),case_ids=[c['case_sha256'] for c in batch]))

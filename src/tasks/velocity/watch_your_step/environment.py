@@ -4,6 +4,7 @@ import copy
 import torch
 from .common.physics import PhysicalEnvironment
 from .common import cases
+from .common.gait import gait_case, WINDOW
 from .curriculum import training_groups, cumulative_groups, gravel_slots, GRAVEL_LEVEL
 from .curriculum import GRAVEL_TIERS, gravel_terrain
 from .perception import gather_scan
@@ -21,7 +22,14 @@ class Domain:
 
 class Environment(PhysicalEnvironment):
     def __init__(self, num_envs, *, predictor, device='cuda:1', level=0, fixed_cases=None,
-                 adaptation_cases=None, seed=42, training=False, domain=Domain(), gravel_rounds=0):
+                 adaptation_cases=None, seed=42, training=False, domain=Domain(), gravel_rounds=0,
+                 grading=False, check_gait=False):
+        if grading and (training or not fixed_cases):
+            raise ValueError('grading requires fixed evaluation cases')
+        self.grading = grading
+        # Include the warmup so the audited rewards see the same gait history.
+        self.reward_steps = (WINDOW.stop if grading and check_gait and
+                             any(map(gait_case, fixed_cases)) else 0)
         self.domain = domain if training else None
         self.predictor = predictor
         self.lesson = level
@@ -156,6 +164,10 @@ class Environment(PhysicalEnvironment):
             noise = torch.empty_like(scan).uniform_(-.1,.1)
             scan = scan + noise
         scan = scan.clamp(-1,1)
+        if self.grading:
+            self._observation = {k:native[k] for k in ('proprio','history','route_error')}
+            self._observation['foothold_scan'] = scan
+            return
         self.latest_scan = dict(predicted_xy=predicted.clone(), cells=cells, valid=valid,
                                 observation=scan.clone())
         self._observation = {k:native[k] for k in ('proprio','history','route_error','privileged')}

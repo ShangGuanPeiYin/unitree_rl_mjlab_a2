@@ -142,7 +142,7 @@ def case_from_group(group, index=0, *, suite='dev', seed=42):
     return row
 
 
-EVAL_BATCH = 80
+EVAL_BATCH = 200
 
 
 def evaluation_pools(manifest):

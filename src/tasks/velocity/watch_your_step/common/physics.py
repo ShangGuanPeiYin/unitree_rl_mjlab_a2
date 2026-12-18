@@ -108,6 +108,9 @@ def _generator(terrains, origins, seed):
 
 
 class PhysicalEnvironment:
+    grading = False
+    reward_steps = 0
+
     def __init__(self, num_envs, device='cuda:1', seed=42, cases=None, auto_reset=True, terrain_templates=None):
         from mjlab.envs import ManagerBasedRlEnv
         from .scene import env_cfg
@@ -263,7 +266,8 @@ class PhysicalEnvironment:
             offsets.append(case.get('initial_joint_offsets', [0.]*12))
             self.states[i] = TaskState(case)
             commands.append(self.states[i].command); requests.append(self.states[i].request)
-            self.metrics[i] = EpisodeMetrics(case)
+            if not self.grading:
+                self.metrics[i] = EpisodeMetrics(case)
             self.terminal_records.pop(i, None)
         tids = torch.tensor(tids, dtype=torch.long, device=self.device)
         self.tile_ids[ids] = tids
@@ -351,23 +355,27 @@ class PhysicalEnvironment:
         if advance:
             self.history_cache.update(prop)
             self.map_cache.update(d.root_link_pos_w, yaw, self.tile_ids)
-        feet = d.site_pos_w[:, self.foot_ids]
-        h, valid = self.query_surface(feet[..., :2], self.tile_ids)
-        clearance = torch.where(valid, feet[..., 2]-.032-h, 1.5).clamp(-.05, 1.5)
-        force = quat_apply_inverse(d.root_link_quat_w[:, None].expand(-1, 4, -1).reshape(-1, 4),
-                                   self.contacts.foot_force.reshape(-1, 3)).reshape(self.num_envs, 12)
-        torque = self.sim.data.qfrc_actuator[:, self.robot.indexing.joint_v_adr][:, self.joint_ids]
-        privileged = torch.cat((d.root_link_lin_vel_b, self.contact_state['contact_raw'].float(), force, clearance, torque), -1)
         local = d.root_link_pos_w-self.origins[self.tile_ids]
         route = torch.stack(((local[:, 1]/.2).clamp(-4, 4), yaw.sin(), yaw.cos()), -1)
         neutral = torch.zeros_like(route); neutral[:, 2] = 1.
         route = torch.where(self._route_enabled()[:, None], route, neutral)
         self._observation = dict(proprio=prop, history=self.history_cache.history,
-                                heightmap=self.map_cache.map, route_error=route, privileged=privileged)
+                                heightmap=self.map_cache.map, route_error=route)
+        if not self.grading:
+            feet = d.site_pos_w[:, self.foot_ids]
+            h, valid = self.query_surface(feet[..., :2], self.tile_ids)
+            clearance = torch.where(valid, feet[..., 2]-.032-h, 1.5).clamp(-.05, 1.5)
+            force = quat_apply_inverse(d.root_link_quat_w[:, None].expand(-1, 4, -1).reshape(-1, 4),
+                                       self.contacts.foot_force.reshape(-1, 3)).reshape(self.num_envs, 12)
+            torque = self.sim.data.qfrc_actuator[:, self.robot.indexing.joint_v_adr][:, self.joint_ids]
+            self._observation['privileged'] = torch.cat((
+                d.root_link_lin_vel_b, self.contact_state['contact_raw'].float(), force, clearance, torque), -1)
         if not all(torch.isfinite(x).all() for x in self._observation.values()):
             raise FloatingPointError('nonfinite observation')
 
     def observe(self):
+        if self.grading:  # Frozen actor consumes these views before the next step.
+            return self._observation
         return {k: v.detach().clone() for k, v in self._observation.items()}
 
 
@@ -424,6 +432,8 @@ class PhysicalEnvironment:
         out['task_completed'] = out['success']
         row.update({key: out[key] for key in ('physical_failure', 'task_completed', 'top_event',
                                               'bottom_event', 'failure', 'timeout', 'support_band_index')})
+        if self.grading:  # The independent evaluator owns the only EpisodeMetrics.
+            return out, None
         self.metrics[i].update(row)
         if not out['done']:
             return out, None
@@ -454,7 +464,8 @@ class PhysicalEnvironment:
         previous = self.action_manager.action.clone()
         command, request = self.command.clone(), self.request.clone()
         phase = [s.phase for s in self.states]
-        metadata = self.metadata()
+        metadata = None if self.grading else self.metadata()
+        need_reward = not self.grading or self.control_steps < self.reward_steps
         padding = self.terminal_done.clone()
         up_task = torch.tensor([c['task'] == 'UP' for c in self.current_cases], device=self.device)
         chain_task = torch.tensor([c['task'] == 'CHAIN' for c in self.current_cases], device=self.device)
@@ -474,18 +485,27 @@ class PhysicalEnvironment:
         undesired = torch.zeros_like(body_hit)
         density = torch.zeros(self.num_envs, device=self.device)
         touchdown_events = []
-        for _ in range(4):
+        for substep in range(4):
             self.physics._sim_step_counter += 1
             self.action_manager.apply_action(); self.scene.write_data_to_sim()
             self.sim.step(); self.sim.forward(); self.scene.update(dt=PHYSICS_DT)
-            self.contacts.sample(self.tile_ids, physics_dt=PHYSICS_DT)
+            if self.grading:
+                # Every substep can terminate on base impact. Only the last one
+                # supplies foot forces to the control-rate support filter.
+                self.contacts.sample(self.tile_ids, links_only=substep < 3,
+                                     physics_dt=PHYSICS_DT if need_reward else None, track_touchdown=False)
+            else:
+                self.contacts.sample(self.tile_ids, physics_dt=PHYSICS_DT)
             self.physics_step_id += 1
-            touchdown_events.append(self.touchdowns.update(self.contacts.touchdown_sample,
-                                                           self.physics_step_id, self.episode_tensor))
+            if not self.grading:
+                touchdown_events.append(self.touchdowns.update(self.contacts.touchdown_sample,
+                                                               self.physics_step_id, self.episode_tensor))
             body_hit |= (self.contacts.link_force[:, self.contacts.body_link_mask].norm(dim=-1) > 100.).any(-1)
-            undesired |= (self.contacts.link_force.norm(dim=-1) > 1.).any(-1)
-            density += contact_severity(self.contacts.link_force, self.contacts.nonfoot_duration)/4
-        self.contacts.sample(self.tile_ids)
+            if need_reward:
+                undesired |= (self.contacts.link_force.norm(dim=-1) > 1.).any(-1)
+                density += contact_severity(self.contacts.link_force, self.contacts.nonfoot_duration)/4
+        if not self.grading:
+            self.contacts.sample(self.tile_ids)
         self.sim.sense()
         self.control_steps += 1
         self.physics.common_step_counter += 1
@@ -589,7 +609,7 @@ class PhysicalEnvironment:
             planar=approach_level, failure=physical_failure.clone(), timeout=torch.zeros_like(physical_failure),
             top_event=torch.zeros_like(physical_failure), bottom_event=torch.zeros_like(physical_failure),
             padding=padding, platform_width=self.widths.clone())
-        rows = frame_rows(frame, self.num_envs)
+        rows = frame_rows(frame, self.num_envs, pack=self.grading)
         episodes, tops, bottoms, stops, dones, failures, timeouts, successes = [], [], [], [], [], [], [], []
         commands, requests, task_completions = [], [], []
         band_rewards = None
@@ -614,13 +634,16 @@ class PhysicalEnvironment:
             commands.append([0., 0., 0.] if out['done'] and not self.auto_reset else state.command)
             requests.append([0., 0., 0.] if out['done'] and not self.auto_reset else state.request)
         tensor = lambda x: torch.tensor(x, dtype=torch.bool, device=self.device)
-        done, failure, success = tensor(dones), tensor(failures), tensor(successes)
-        task_completed = tensor(task_completions)
-        top, bottom, stop = tensor(tops), tensor(bottoms), tensor(stops)
+        done = tensor(dones)
         self.command.copy_(torch.tensor(commands, device=self.device))
         self.request.copy_(torch.tensor(requests, device=self.device))
         self.terminal_done |= done
         self.g_level = approach_level.float()
+        if not need_reward:
+            self._build_observation(True)
+            return self.observe(), None, self.terminal_done, dict(grading_rows=rows)
+        failure, success = tensor(failures), tensor(successes)
+        top, bottom, stop = tensor(tops), tensor(bottoms), tensor(stops)
         hard = torch.as_tensor(self.sim.mj_model.jnt_range[self.robot.indexing.joint_ids.cpu().numpy()],
                                dtype=torch.float32, device=self.device)[self.joint_ids]
         reward_frame = dict(frame, body_velocity=d.root_link_lin_vel_b.clone(), world_velocity=d.root_link_lin_vel_w.clone(),
@@ -649,11 +672,14 @@ class PhysicalEnvironment:
                          torch.sign(command[:, :1]))
         reward, terms = self.compute_reward(reward_frame)
         reward = torch.where(padding, 0., reward)
-        frame.update(top_event=top, bottom_event=bottom, failure=failure, timeout=tensor(timeouts),
-                     physical_failure=physical_failure & ~padding, task_completed=task_completed,
-                     support_band_index=torch.tensor([s.band_next-1 for s in self.states], device=self.device))
         self.previous_qdot = d.joint_vel[:, self.joint_ids].clone()
         self._build_observation(True)
+        if self.grading:
+            return self.observe(), reward, self.terminal_done, dict(
+                grading_rows=rows, reward_terms=terms, qdot=reward_frame['qdot'])
+        frame.update(top_event=top, bottom_event=bottom, failure=failure, timeout=tensor(timeouts),
+                     physical_failure=physical_failure & ~padding, task_completed=tensor(task_completions),
+                     support_band_index=torch.tensor([s.band_next-1 for s in self.states], device=self.device))
         terminal = self.observe()
         info = dict(frame=frame, episodes=episodes, terminal_observation=terminal, metadata=metadata,
                     stand=stand, late_hold=late_hold,
