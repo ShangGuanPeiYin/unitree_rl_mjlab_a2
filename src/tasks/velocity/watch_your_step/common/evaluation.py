@@ -20,6 +20,7 @@ import uuid
 
 import numpy as np
 
+from ..budget import EVALUATION_LIMIT
 from . import cases
 from .gait import GaitBatch, gait_case
 from .physical_utils import motion_at
@@ -493,8 +494,8 @@ class EvaluationCosts:
     of control steps.  A file lock serializes reservations across GPU workers.
     """
     def __init__(self,path,limit=500_000_000):
-        if type(limit) is not int or not 0<limit<=2_000_000_000:
-            raise ValueError('evaluation ceiling must be 1..2000000000')
+        if type(limit) is not int or not 0<limit<=EVALUATION_LIMIT:
+            raise ValueError(f'evaluation ceiling must be 1..{EVALUATION_LIMIT}')
         self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
         self.limit=limit;self.pending={};self.charged=0;self.executed=0;self.offset=0;self.sequence=0
         self.engineering_charged=0;self.engineering_executed=0

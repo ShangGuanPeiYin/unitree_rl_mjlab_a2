@@ -330,11 +330,23 @@ def test_low_memory_is_warning(monkeypatch,caplog):
     with pytest.raises(RuntimeError):monitor.check()
 
 
-def test_schedule_and_batching():
+def test_schedule_and_batching(tmp_path):
+    from src.tasks.velocity.watch_your_step.common.evaluation import EvaluationCosts
     from src.tasks.velocity.watch_your_step.budget import plan
     from src.tasks.velocity.watch_your_step.runtime import ROOT
     budget=plan(ROOT/'weights/watch_your_step/source_evidence')
     assert budget['full_schedule_fits_worst_case']
+    assert budget['ppo_round_limit']==8000
+    assert budget['ppo_physical_limit']==8000*8096*48
+    assert budget['fpm_physical_limit']==100_000_000
+    limit=budget['evaluation_physical_limit']
+    assert limit==4_000_000_000
+    costs=EvaluationCosts(tmp_path/'costs.jsonl',limit=limit)
+    costs.reserve(limit,{})
+    with pytest.raises(RuntimeError,match='budget exhausted'):
+        costs.reserve(1,{})
+    with pytest.raises(ValueError):
+        EvaluationCosts(tmp_path/'costs.jsonl',limit=limit+1)
     pools=cases.evaluation_pools(manifest(0))
     assert sum(len(p) for p in pools)==440
     assert sum(math.ceil(len(p)/cases.EVAL_BATCH) for p in pools)<22
@@ -401,6 +413,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
         assert self.updates==expected.updates
         assert torch.equal(self.rng.get_state(),expected.rng.get_state())
         torch.testing.assert_close(self.optimizer.state_dict(),expected.optimizer.state_dict(),rtol=0,atol=0)
+        assert cost.limit==8000*2*48
         uid=cost.reserve(2,{});cost.commit(uid)
         raise StopIteration
     monkeypatch.setattr(budget,'plan',lambda *a:{})

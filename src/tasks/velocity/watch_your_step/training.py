@@ -59,12 +59,12 @@ def train(args, monitor=None):
     source=ROOT/'weights/watch_your_step/full175.pt'
     evidence=source.parent/'source_evidence'
     adaptation_cases=adaptation_manifest(evidence)
-    from .budget import plan, EVALUATION_LIMIT, PPO_INTERVAL
+    from .budget import plan, EVALUATION_LIMIT, PPO_INTERVAL, PPO_ROUNDS, FPM_LIMIT
 
     random.seed(42);np.random.seed(42);torch.manual_seed(42)
     device=args.device
     adaptation_budget=200*args.num_envs*48
-    ppo_budget=4000*args.num_envs*48
+    ppo_budget=PPO_ROUNDS*args.num_envs*48
     ppo_from = getattr(args,'ppo_from',None)
     latest = out/'latest.json'
     prior = json.loads(latest.read_text())['state'] if latest.exists() else {}
@@ -89,7 +89,7 @@ def train(args, monitor=None):
     atomic_json(out/'budget_plan.json',plan(evidence,args.num_envs))
     adapt_ledger=Ledger(ledger_dir/'learning_costs.jsonl','adaptation',adaptation_budget)
     ppo_ledger=Ledger(ledger_dir/'learning_costs.jsonl','ppo',ppo_budget)
-    fpm_ledger=Ledger(ledger_dir/'fpm_costs.jsonl','fpm',50_000_000)
+    fpm_ledger=Ledger(ledger_dir/'fpm_costs.jsonl','fpm',FPM_LIMIT)
     sampler=None
     saved_rng=None
     if parent or latest.exists():
@@ -222,7 +222,7 @@ def train(args, monitor=None):
                 path=save_checkpoint(out,policy,predictor,learner,state,env)
                 emit(event='fpm_refit',report=result)
             if args.stop_after is not None and number>=args.stop_after:break
-            if number >= (200 if adapting else 4000):
+            if number >= (200 if adapting else PPO_ROUNDS):
                 state['phase']='adaptation_failed' if adapting else 'budget_exhausted'
                 save_checkpoint(out,policy,predictor,learner,state,env);break
             number+=1
