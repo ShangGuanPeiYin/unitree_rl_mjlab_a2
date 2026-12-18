@@ -6,7 +6,7 @@ from ..v10.env import V10Env
 from ..v10.p2_delay import P2Delay
 from ..v10.spec import DT
 from .course import DESCEND, SPIN, probe_draws, sample
-from .rewards import landing, reward, step_credit
+from .rewards import landing, reward, step_credit, descent_credit, descent_rate, motion_window
 
 
 class MobilityEnv(V10Env):
@@ -21,6 +21,11 @@ class MobilityEnv(V10Env):
         self.best = torch.zeros_like(self.role)
         self.streak = torch.zeros_like(self.role)
         self.deadline = torch.zeros_like(self.role)
+        self.transfer = config.get('transfer')
+        self.marker = torch.zeros(num_envs, device=device)
+        self.idle = torch.zeros_like(self.role)
+        self.depth = torch.zeros(num_envs, 4, device=device, dtype=torch.long)
+        self.front_contact = torch.zeros_like(self.role, dtype=torch.bool)
         self.errors = torch.zeros(num_envs, 2, device=device)
         self.initial = torch.zeros(num_envs, 2, device=device)
         self.level_table = torch.tensor([0, *stage['levels']], device=device)
@@ -30,6 +35,8 @@ class MobilityEnv(V10Env):
             dict(task='S_ROUTE', stairs=k, width=1.2, rise=self.rise) for k in stage['levels']]
         super().__init__(num_envs, 'P1', seed, device, case_pool=pool, capture_metrics=False)
         self.body_ids = self.contacts.body_link_mask.nonzero().flatten()
+        self.front_ids = [i for i, name in enumerate(self.contacts.link_names)
+                          if name.endswith(('FL_thigh', 'FR_thigh'))]
         if stage['delay_ms']:
             self.delay = P2Delay(num_envs, device, capacity_ms=(10, 10, 10))
             self.reset()
@@ -63,6 +70,9 @@ class MobilityEnv(V10Env):
         root[:, 3] = 1.
         root[:, :3] = self.origins[tile] + torch.stack((x, torch.zeros_like(x), .4 + self.rise * n), 1)
         self.initial[ids, 0] = x
+        self.marker[ids] = x
+        self.depth[ids] = self.idle[ids] = 0
+        self.front_contact[ids] = False
         self.age[ids] = self.streak[ids] = self.best[ids] = 0
         self.errors[ids] = 0
         seconds = (x + .65) / (-command[:, 0]).clamp_min(.25) + 5
@@ -127,11 +137,22 @@ class MobilityEnv(V10Env):
         valid = (feet[:, :, 0] < 0) | (feet[:, :, 2] > .032 + .5*self.rise) | ~down[:, None]
         self.contact_state = self.filter.update(self.contacts.foot_force, tops, valid)
         support = self.contact_state['safe_support']
-        self.best, gained = step_credit(feet, support, self.levels, self.best, self.rise)
+        stalled = torch.zeros_like(down)
+        contact = self.contacts.nonfoot_duration > 0
+        if self.transfer:
+            self.front_contact |= contact[:, self.front_ids].any(1)
+            surface = self.contacts.geom_top[self.contacts.support_geom.clamp_min(0)]
+            self.depth, gained = descent_credit(feet, support & self.contacts.support,
+                                                 surface, self.levels, self.rise, self.depth)
+            self.best = self.depth.amin(1)
+            self.marker, self.idle, stalled = motion_window(
+                x, self.marker, self.idle, down, round(self.transfer['stall_seconds'] / DT))
+        else:
+            self.best, gained = step_credit(feet, support, self.levels, self.best, self.rise)
         ready = down & landing(pos, feet, support, velocity, angular, gravity, yaw)
         self.streak = torch.where(ready, self.streak + 1, 0)
         landed = (self.streak >= 5) & ~physical
-        expired = self.age >= self.deadline
+        expired = (self.age >= self.deadline) | stalled
         timeout = expired & down & ~landed & ~physical
         done = expired | physical | landed
         speed2 = data.site_lin_vel_w[:, self.foot_ids, :2].square().sum(-1)
@@ -140,6 +161,10 @@ class MobilityEnv(V10Env):
             self.config['rewards'], self.command, down, velocity, angular, gravity,
             actual - previous, data.joint_vel[:, self.joint_ids], slip, y, yaw,
             data.root_link_pos_w[:, 0] - before, gained, landed, physical | timeout)
+        if self.transfer:
+            extra = descent_rate(self.config['rewards'], self.command, x - (before - origin[:, 0]),
+                                 angular, data.root_link_lin_vel_w[:, 2], feet, pos, contact.any(1))
+            rewards += DT * down * extra
         if not torch.isfinite(rewards).all():
             raise FloatingPointError('nonfinite P3 rewards')
         self.errors += torch.stack((error, yaw_error), 1) * (self.age > 50)[:, None]
@@ -152,6 +177,7 @@ class MobilityEnv(V10Env):
         success = torch.where(down[ids], landed[ids], flat_ok & ~physical[ids])
         report = dict(ids=ids, role=self.role[ids], levels=self.levels[ids],
                       success=success, timeout=timeout[ids], physical=physical[ids],
+                      front_contact=self.front_contact[ids], stalled=stalled[ids] & timeout[ids],
                       steps_down=self.best[ids], rmse=rmse[:, 0], yaw_rmse=rmse[:, 1],
                       duration=self.age[ids], drift=drift)
         # Finish the physical observation before an asynchronous reset. Newly

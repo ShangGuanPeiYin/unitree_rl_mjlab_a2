@@ -41,3 +41,21 @@ CUDA_VISIBLE_DEVICES=1 MUJOCO_GL=egl OMP_NUM_THREADS=4 PYTHONPATH=. python -u -m
 ## 指标
 
 每轮的 `updates/*.json` 统计随机采样中的已结束回合。固定评估在各阶段的 `eval_*.json` 中，每个槽只计算首次回合，使用动作均值。平地 5 秒，跳过首秒，水平速度向量 RMSE ≤ 0.10 m/s，偏航角速度 RMSE ≤ 0.20 rad/s，原地旋转漂移 ≤ 0.25 m。楼梯检查物理失败、越界、朝向和超时，四脚离开最后一级且连续 5 帧在底部保持支撑、稳定姿态和倒退速度才计成功。下阶进度单独报告，不能替代完整通过率。阶段分数用于选择权重，阶段切换不代表已通过实机或正式验收。
+
+## 连续倒退下楼专项微调
+
+在仓库根目录执行以下命令。复现实验时请换用空输出目录。断点恢复沿用原参数并加 `--resume`，保留原始 P3 输入文件。
+
+```bash
+CUDA_VISIBLE_DEVICES=1 MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONPATH=. python -Bu -m src.tasks.velocity.p3.train \
+  --checkpoint logs/a2_v10/p3_omni_reverse_B41/latest.pt \
+  --config src/tasks/velocity/p3/descent.json --num-envs 4096 \
+  --lr 7.5e-6 --keep-coef 4 --max-std 0.12 \
+  --output-dir logs/a2_v10/p3_reverse_transfer_B41
+```
+
+旧 P3 在两级和五级录像中出现后脚再次下探、前脚滞留顶面、右前大腿触阶。固定两级、无延迟、相同种子的旧模型对照中，单级高度 10、12.5、15、20 cm 分别通过 128、121、4、0 例，各 128 例。15 cm 的旧进度均值已达 1，后脚承重就能拿到整级奖励。
+
+专项配置保留原 P3 模型作冻结参考。按脚记录承重过的最大深度，前脚每只占 35%，后脚每只占 15%。进度取四脚最小深度。楼梯任务扣除静止跟踪收益，惩罚前腿过度伸展、非足碰撞、过快俯仰和下坠。1.6 秒内未将倒退距离纪录推进 5 cm 记停滞。评估中的 stalled 是超时的子集，front_contact 是出现过前大腿接触的回合数，包含轻微碰触后仍成功的情况。
+
+从两级 13 cm 起，每档升高 5 mm 到 20 cm，再引入 3、5、10、20 级，最后加入每条链路上限为 5、10 ms 的延迟。每 25 轮评估，每档至少训练 25 轮。只有本阶段存在各级数分别通过 ≥70%、平地各项通过 ≥85%（带延迟阶段 ≥70%）的评估记录，才会用最佳达标权重进入下一档，包括第 0 轮已达标的情况。若耗尽预算仍未达标，恢复本档最佳模型，在 latest.pt 的 progress.blocked 记录阶段名并停训。

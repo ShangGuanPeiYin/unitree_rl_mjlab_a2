@@ -1,0 +1,58 @@
+{
+  "flat_seconds": 5,
+  "eval_interval": 25,
+  "flat_limits": {
+    "velocity_rmse": 0.1,
+    "yaw_rmse": 0.2,
+    "spin_drift": 0.25
+  },
+  "rewards": {
+    "velocity": 2.5,
+    "yaw": 1.2,
+    "velocity_variance": 0.085,
+    "yaw_variance": 0.16,
+    "overspeed": 2.0,
+    "overspeed_margin": 0.05,
+    "step": 1.0,
+    "descent_progress": 0.5,
+    "bottom": 6.0,
+    "failure": 10.0,
+    "motion": 4.0,
+    "reach": 10.0,
+    "impact": 5.0
+  },
+  "transfer": {
+    "stall_seconds": 1.6,
+    "min_descent": 0.7,
+    "min_flat": 0.85,
+    "min_delayed_flat": 0.70
+  },
+  "stages": [
+    {"name": "pair130", "minimum": 25, "rounds": 200, "levels": [2], "rise": 0.13, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair135", "minimum": 25, "rounds": 200, "levels": [2], "rise": 0.135, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair140", "minimum": 25, "rounds": 200, "levels": [2], "rise": 0.14, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair145", "minimum": 25, "rounds": 200, "levels": [2], "rise": 0.145, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair150", "minimum": 25, "rounds": 200, "levels": [2], "rise": 0.15, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair155", "minimum": 25, "rounds": 200, "levels": [2], "rise": 0.155, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair160", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.16, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair165", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.165, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair170", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.17, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair175", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.175, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair180", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.18, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair185", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.185, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair190", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.19, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair195", "minimum": 25, "rounds": 300, "levels": [2], "rise": 0.195, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "pair200", "minimum": 25, "rounds": 300, "levels": [1, 2], "rise": 0.2, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "short140", "minimum": 25, "rounds": 300, "levels": [2, 3, 5], "rise": 0.14, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "short150", "minimum": 25, "rounds": 300, "levels": [2, 3, 5], "rise": 0.15, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "short160", "minimum": 25, "rounds": 300, "levels": [2, 3, 5], "rise": 0.16, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "short170", "minimum": 25, "rounds": 300, "levels": [2, 3, 5], "rise": 0.17, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "short180", "minimum": 25, "rounds": 300, "levels": [2, 3, 5], "rise": 0.18, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "short190", "minimum": 25, "rounds": 300, "levels": [2, 3, 5], "rise": 0.19, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "short200", "minimum": 25, "rounds": 300, "levels": [2, 3, 5], "rise": 0.2, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "flight", "minimum": 25, "rounds": 400, "levels": [5, 10], "rise": 0.2, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "long", "minimum": 25, "rounds": 500, "levels": [5, 10, 20], "rise": 0.2, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 0},
+    {"name": "delay5", "minimum": 25, "rounds": 400, "levels": [5, 10, 20], "rise": 0.2, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 5},
+    {"name": "delay10", "minimum": 25, "rounds": 500, "levels": [5, 10, 20], "rise": 0.2, "down": 0.62, "reverse": 0.12, "speed": [0.25, 0.5], "turn": [0.35, 0.85], "delay_ms": 10}
+  ]
+}

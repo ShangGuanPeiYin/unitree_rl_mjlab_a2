@@ -45,3 +45,40 @@ def step_credit(feet, support, levels, best, rise=.2):
     current = (lower * support).topk(2, dim=1).values[:, 1]
     new = torch.maximum(best, current)
     return new, new - best
+
+
+def descent_credit(feet, support, surface_z, levels, rise, previous):
+    """Track confirmed landings by foot, including the trailing (front) pair."""
+    depth = (levels[:, None] - (surface_z / rise).round().long()).clamp_min(0)
+    depth = torch.minimum(depth, levels[:, None])
+    supported = support & ((feet[:, :, 2] - .032 - surface_z).abs() < .03)
+    best = torch.maximum(previous, torch.where(supported, depth, 0))
+    # A skipped tread cannot collect several bonuses in a single landing.
+    advanced = (best > previous).float()
+    credit = .35 * advanced[:, :2].sum(1) + .15 * advanced[:, 2:].sum(1)
+    return best, credit
+
+
+def motion_window(x, marker, ticks, down, limit):
+    """A new 5 cm high-water mark resets the timer. Rocking cannot reset it."""
+    advanced = (marker - x) >= .05
+    marker = torch.where(advanced, x, marker)
+    ticks = torch.where(down & ~advanced, ticks + 1, 0)
+    return marker, ticks, down & (ticks >= limit)
+
+
+def descent_rate(cfg, command, dx, angular, vertical_speed, feet, position, touching):
+    # Subtract the yaw/velocity reward attainable at rest. Use signed motion
+    # up to target speed, so simply standing at the lip loses reward.
+    rest = cfg['velocity'] * torch.exp(-command[:, 0].square() / cfg['velocity_variance'])
+    fraction = (-dx / DT / command[:, 0].abs().clamp_min(.1)).clamp(-1., 1.)
+    rate = -cfg['yaw'] - rest + cfg['motion'] * (fraction - .65)
+    # Penalize sustained overreach before a thigh hits the upper edge. Do not
+    # impose a level body or demand that front and rear feet share a tread.
+    reach = feet[:, :2, 0].mean(1) - position[:, 0]
+    split = feet[:, :2, 2].mean(1) - feet[:, 2:, 2].mean(1)
+    rate -= cfg['reach'] * (reach - .34).relu().clamp_max(.25) * (split > .07)
+    rate -= cfg['impact'] * touching.float()
+    rate -= .35 * (angular[:, 1].abs() - 1.).relu().square().clamp_max(9)
+    rate -= 2. * (-vertical_speed - .65).relu().square().clamp_max(4)
+    return rate

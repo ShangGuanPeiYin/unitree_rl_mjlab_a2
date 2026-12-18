@@ -17,7 +17,16 @@ def load_course(path=DEFAULT):
     if set(cfg['flat_limits']) != {'velocity_rmse', 'yaw_rmse', 'spin_drift'}:
         raise ValueError('invalid P3 flat limits')
     rewards = cfg['rewards']
-    if set(rewards) != {'velocity', 'yaw', 'velocity_variance', 'yaw_variance', 'overspeed',
+    transfer = cfg.get('transfer')
+    extra = set()
+    if transfer is not None:
+        extra = {'motion', 'reach', 'impact'}
+        if (not 1 <= transfer['stall_seconds'] <= 3 or
+                not 0 < transfer['min_descent'] <= 1 or
+                not 0 < transfer['min_flat'] <= 1 or
+                not 0 < transfer['min_delayed_flat'] <= 1):
+            raise ValueError('invalid descent thresholds')
+    if set(rewards) != extra | {'velocity', 'yaw', 'velocity_variance', 'yaw_variance', 'overspeed',
                         'overspeed_margin', 'step', 'descent_progress', 'bottom', 'failure'}:
         raise ValueError('invalid P3 reward keys')
     if any(not math.isfinite(v) or v <= 0 for v in (*rewards.values(), *cfg['flat_limits'].values())):
@@ -27,6 +36,9 @@ def load_course(path=DEFAULT):
     for s in cfg['stages']:
         if not s['name'].isidentifier() or len(set(s['levels'])) != len(s['levels']):
             raise ValueError('invalid stage name or duplicate stair levels')
+        if transfer and (max(s['levels'], default=0) < 2 or
+                         not 0 < s['minimum'] <= s['rounds']):
+            raise ValueError('expected multi-step practice and positive round limits')
         lo, hi = s['speed']
         left, right = s['turn']
         if not (0 < s['reverse'] < 1 and 0 <= s['down'] < 1 - s['reverse']

@@ -1,5 +1,6 @@
 """P3 long run. Resume at episode boundaries, with a separate best per stage."""
 import argparse
+import copy
 import fcntl
 import gc
 import json
@@ -52,6 +53,9 @@ def summarize(reports):
         for field in ('rmse', 'yaw_rmse', 'duration', 'drift'):
             row[field] = float(table[field][mask].float().mean())
         if idx == DESCEND:
+            for key in ('front_contact', 'stalled'):
+                if key in table:
+                    row[key] = int(table[key][mask].sum())
             row['progress'] = float((table['steps_down'][mask] / table['levels'][mask]).mean())
             row['by_level'] = {}
             for n in table['levels'][mask].unique():
@@ -75,6 +79,23 @@ def score(report):
         descent = .8 * r['success'] / r['episodes'] + .2 * r['progress']
         result = .35 * result + .65 * descent
     return result
+
+
+def descent_gate(report, transfer, stage):
+    """Require every stair length, including the hardest, to pass independently."""
+    tasks = report['tasks']
+    flight = tasks['descend']
+    flat = min(tasks[k]['success'] / tasks[k]['episodes'] for k in ROLES[:-1])
+    groups = flight['by_level']
+    worst = min(groups[str(n)]['success'] / groups[str(n)]['episodes'] for n in stage['levels'])
+    floor = transfer['min_delayed_flat' if stage['delay_ms'] else 'min_flat']
+    # No progress credit for a rear-only landing. Stalling cannot replace
+    # a failed descent just because the physical failure counter went down.
+    score = (.60 * worst + .20 * flight['success']/flight['episodes']
+             + .10 * flight['progress'] + .10 * flat
+             - .15 * flight['stalled']/flight['episodes'])
+    return dict(score=score, flat_min=flat, descent_min=worst,
+                passed=flat >= floor and worst >= transfer['min_descent'])
 
 
 @torch.no_grad()
@@ -138,7 +159,8 @@ def collect(env, learner):
 def update(env, learner):
     start = time.monotonic()
     batch, replay, stats = collect(env, learner)
-    losses = learner.update(batch, learner.model.flat_target, replay, 'P1')
+    target = getattr(learner, 'anchor', learner.model.flat_target)
+    losses = learner.update(batch, target, replay, 'P1')
     if not all(math.isfinite(v) for v in losses.values()):
         raise FloatingPointError('nonfinite P3 update')
     std = learner.model.std.detach()
@@ -152,11 +174,17 @@ def train(args):
     out = args.output_dir
     seed_all(args.seed)
     source = _load(args.checkpoint)
-    if source['schema'] != P2_SCHEMA:
-        raise ValueError('expected a P2 training checkpoint')
+    warm = source['schema'] == SCHEMA
+    transfer = cfg.get('transfer')
+    if source['schema'] != P2_SCHEMA and not warm:
+        raise ValueError('expected a P2 or P3 training checkpoint')
+    if transfer and not warm:
+        raise ValueError('descent transfer requires an existing P3 gait')
+    parent = source.get('progress', source)
     manifest = dict(schema=SCHEMA, curriculum=cfg, source=code_fingerprint(),
                     checkpoint=str(args.checkpoint.resolve()), checkpoint_sha256=sha256(args.checkpoint),
-                    parent_stage=source['progress']['stage'], parent_round=source['progress']['round'],
+                    parent_stage=parent['stage'], parent_round=parent['round'],
+                    parent_total=parent.get('total'), parent_schema=source['schema'],
                     seed=args.seed, num_envs=args.num_envs, lr=args.lr, keep_coef=args.keep_coef,
                     max_std=args.max_std, microbatch=args.microbatch, rollout=ROLLOUT)
     latest = out/'latest.pt'
@@ -168,10 +196,14 @@ def train(args):
             raise FileExistsError('use a new directory or --resume')
         atomic_json(out/'manifest.json', manifest)
     run_id = sha256(out/'manifest.json')
-    model = P3Model(source['model']).cuda()
+    model = P3Model(None if warm else source['model']).cuda()
+    if warm:
+        model.load_state_dict(source['model'], strict=True)
     model.constrain_std(args.max_std)
     learner = PPOLearner(model, args.seed, lr=args.lr, entropy_coef=0, keep_coef=args.keep_coef,
                          max_std=args.max_std, microbatch=args.microbatch)
+    if warm:
+        learner.anchor = copy.deepcopy(model).eval().requires_grad_(False)
     progress = dict(stage=0, round=0, total=0, best=None, rollbacks=0)
     resume = None
     if args.resume:
@@ -205,12 +237,16 @@ def train(args):
                 number = progress['round']
                 print(f'P3 {name} R{number} probe', flush=True)
                 report = evaluate(env, model)
+                if transfer:
+                    report.update(descent_gate(report, transfer, stage))
                 metric = report['score']
-                if progress['best'] is None or metric > progress['best']['score']:
-                    progress['best'] = dict(round=number, score=metric)
+                best_so_far = progress['best']
+                passed = report.get('passed', False)
+                if best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score']):
+                    progress['best'] = dict(round=number, score=metric, passed=passed)
                     _save(best, dict(schema=SCHEMA, run_id=run_id, stage=name, round=number,
                                      score=metric, model=model.state_dict()))
-                elif metric < progress['best']['score'] - .08 and progress['rollbacks'] < 2:
+                elif (metric < best_so_far['score'] - .08 or (best_so_far['passed'] and not passed)) and progress['rollbacks'] < 2:
                     model.load_state_dict(_load(best)['model'])
                     learner.reset_optimizer(learner.lr * .5)
                     progress['rollbacks'] += 1
@@ -222,6 +258,8 @@ def train(args):
                 gate()
                 snapshot()
             while progress['round'] < stage['rounds']:
+                if transfer and progress['round'] >= stage['minimum'] and progress['best']['passed']:
+                    break
                 row = update(env, learner)
                 progress['round'] += 1
                 progress['total'] += 1
@@ -233,6 +271,12 @@ def train(args):
                     gate()
                 snapshot()
             model.load_state_dict(_load(best)['model'])
+            if transfer and not progress['best']['passed']:
+                progress['blocked'] = name
+                learner.reset_optimizer(learner.lr)
+                snapshot()
+                print('P3 held at', name, 'stage budget exhausted, restored best', progress, flush=True)
+                return
             learner.reset_optimizer(args.lr)
             progress.update(stage=idx+1, round=0, best=None, rollbacks=0)
             snapshot(next_stage=True)
