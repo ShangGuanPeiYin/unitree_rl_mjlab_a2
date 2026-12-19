@@ -5720,3 +5720,11 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - 按用户最新指令，在 src/tasks/velocity/p3/descent.json、course.py、env.py、train.py 中将专项中间阶段平地速度 RMSE 晋级阈值设为 0.15 m/s。保留原 success 和 flat_min 的 0.10 m/s 统计，最后一阶段只用严格阈值。平地偏航、原地转向漂移、物理失败、楼梯达标条件及奖励均未改动。doc/p3_mobility.md 补充字段和恢复方式。
 - tests/test_p3_descent.py 增加边界值、双重统计、最终阶段和不可豁免条件测试。python -m pytest -q tests/test_p3*.py 共 20 项通过。未跑仓库全量测试或完整最终验收。
 - 原进程 4071362 停止，保留 p3_reverse_transfer_B41。校验旧源码指纹、父权重和配置后迁移累计 619 轮 short160 R119 断点至 logs/a2_v10/p3_reverse_transfer_B41_gate015，迁移前后 model、learner、episodes、rng 逐项一致。保留累计轮数和回退次数，清空当前阶段旧评分基准并重新评估。GPU 1，4096 环境，续训 PID 167004。复评倒退晋级 683/683，严格 389/683，16 cm 五级 160/227，passed 为真，strict_passed 为假。
+
+### 2026-12-19 14:59 CST — P4 上楼登顶和倒退下楼步态长训
+
+- 在原仓库 main 上从 P3 的 p3_reverse_transfer_B41_gate015/flight/best.pt 第 275 轮继承策略。src/tasks/velocity/p3/env.py 抽出出生状态设置和楼梯角色边界，p3/train.py 复用采样、平地保持、评估、回退、分阶段选优与续训。原有 P3 仍使用各自的环境和门槛。
+- 新增 src/tasks/velocity/p4 下的 model.py、env.py、course.py、rewards.py、curriculum.json、train.py、references.py、__init__.py 和 README.md。正向分支独立解冻，保留倒退和全向分支、冻结的基线与平地六类动作约束。楼梯只训练正向上楼和倒退下楼。奖励跟踪 A2-mpc 参考关节、机身俯仰、相对足端和承重，鼓励对角支撑交替、逐脚逐级承重，抑制跳级、非足碰撞、支撑不足、垂向冲击和登顶超速低头。平台首米不留恢复宽限，后段登顶后继续走 10 m。按方向及级数分别检查完成率和质量，平地速度 RMSE 晋级 0.15、末阶段 0.10 m/s。16 阶段从 10 cm 单级到 20 cm 连续 20 级，后段各链路延迟上限 5、10 ms。总轮数上限由 7800 提高到 26600，每 50 轮评估，达标提前升级，阶段预算用尽仍不达标则恢复最佳并暂停。
+- 使用 A2-mpc e394509 的 V4 上楼与 trot 倒退下楼各 13 条已完成轨迹生成本地 logs/a2_v10/p4_mpc_r275/targets.npz。运行清单保存参考表哈希。参考数据、仿真产物与权重不入库。新增 tests/test_p4_trot.py 验证初始化及梯度、采样、参考表完整性、换脚、跳级、俯冲、质量门槛和最佳权重排序。
+- GPU 1 完成 128 环境单级、256 环境混合 5/10 级含延迟的各一轮短训与前后复评。混合探针 R0 上楼 32/32 走完但 0/32 达到最终质量，倒退下楼 4/32 走完，预算结束时恢复最佳。随后完善未达标时的登顶平稳度排序和换脚奖励的移动要求。pytest 覆盖 tests/test_p3*.py、test_p4*.py、test_v10_learning_core.py、test_p2_delays.py、test_p2_stability.py，59 项通过，沙箱跳过的 CUDA RNG 测试在 GPU 单独补跑通过。git diff --cached --check 通过。未运行仓库全量测试、完整课程、最终验收或真机验证。
+- 14:56 使用 nohup 和 setsid 从原始 R275 启动 logs/a2_v10/p4_trot_R275，物理 GPU 1，PID 700747，4096 环境，lr 1e-5，keep_coef 4，max_std 0.10，entropy_coef 0。源码、父权重和参考表均与 manifest.json 一致。entry R0 低台阶上楼 304/512，倒退下楼 512/512，六类平地各 512/512。R1 价值损失 0.0200，平均 std 0.05828，已写出 latest.pt 和更新记录。尚不能据此判断连续楼梯改善。

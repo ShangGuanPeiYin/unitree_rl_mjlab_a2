@@ -18,6 +18,8 @@ def flat_outcomes(rmse, spin, drift, physical, limits, transfer):
 
 
 class MobilityEnv(V10Env):
+    stair_start = DESCEND
+
     def __init__(self, stage, config, num_envs, seed=42, device='cuda:0'):
         self.stage, self.config = stage, config
         self.flat_steps = round(config['flat_seconds'] / DT)
@@ -57,14 +59,9 @@ class MobilityEnv(V10Env):
         # Flat motion has no world-fixed target line. Keep the actual corridor
         # offset and yaw to the stairs when backing down.
         route = self._observation['route_error']
-        route[self.role != DESCEND] = route.new_tensor([0., 0., 1.])
+        route[self.role < self.stair_start] = route.new_tensor([0., 0., 1.])
 
-    def _reset_ids(self, ids):
-        if not len(ids):
-            return
-        self.sim.reset(ids)
-        self.scene.reset(ids)
-        self.action_manager.reset(ids)
+    def _spawn(self, ids):
         u = (probe_draws(self.stage, len(ids), self.device) if self.probing else
              torch.rand(len(ids), 8, generator=self.generator, device=self.device))
         role, tile, command = sample(self.stage, u)
@@ -85,6 +82,15 @@ class MobilityEnv(V10Env):
         self.errors[ids] = 0
         seconds = (x + .65) / (-command[:, 0]).clamp_min(.25) + 5
         self.deadline[ids] = torch.where(down, (seconds / DT).ceil().long(), self.flat_steps)
+        return root
+
+    def _reset_ids(self, ids):
+        if not len(ids):
+            return
+        self.sim.reset(ids)
+        self.scene.reset(ids)
+        self.action_manager.reset(ids)
+        root = self._spawn(ids)
         joints = self.robot.data.default_joint_pos[ids].clone()
         noise = torch.rand(len(ids), 12, generator=self.generator, device=self.device)
         joints[:, self.joint_ids] += .02 * (noise - .5)
