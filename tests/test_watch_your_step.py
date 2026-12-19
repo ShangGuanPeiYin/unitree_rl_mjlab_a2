@@ -185,7 +185,8 @@ def test_success_reward_cannot_mask_physical_failure(reward_frame):
     reward,terms=compute_reward(frame)
     assert (reward<-19).all() and not terms['raw']['progress'].any()
     frame['physical_failure'].fill_(False);r,_=compute_reward(frame)
-    assert r[0]==r[1]
+    # Reverse cruise gets a larger speed and signed progress incentive.
+    assert float(r[1]-r[0])==pytest.approx((.35+.45)*.02,abs=1e-7)
     baseline=compute_reward(frame)[1]['raw']
     frame['v_body']=frame['v_body']*(2/3)
     frame['delta_world']*=2/3
@@ -445,7 +446,7 @@ def test_cross_code_ppo_continuation(tmp_path,monkeypatch,upgrade):
 ])
 def test_pose_scales_all_hold_shaping(reward_frame,rough,height,roll,pitch,relative,gate):
     from src.tasks.velocity.watch_your_step.rewards import compute_reward,REWARD_VERSION
-    assert REWARD_VERSION=='wys-task-v7'
+    assert REWARD_VERSION=='wys-task-v8'
     frame=reward_frame
     frame['physical_failure'].zero_()
     frame['command'].zero_()
@@ -607,7 +608,7 @@ def test_gait_rewards_only_weight_ground_cruise(reward_frame):
     f['contact_raw'][0,0]=False
     f['reward_contact'][0,0]=False
     terms=compute_reward(f)[1]
-    assert terms['weighted']['progress'].tolist()==pytest.approx([.008,.008])
+    assert terms['weighted']['progress'].tolist()==pytest.approx([.008,.017])
     assert terms['weighted']['vertical_velocity'].tolist()==pytest.approx([-.0016]*2)
     for key in ('walk_height','diagonal','low_swing','swing_height'):
         assert terms['raw'][key][0]>0 and terms['raw'][key][1]==0
@@ -917,6 +918,63 @@ def test_rough_motion_weights_and_sustained_error(reward_frame):
     f['request'].zero_()
     assert not compute_reward(f,h)[1]['raw']['sustained_error'].any()
     assert not h.error2.any()
+
+
+def test_v8_reverse_tracking_and_large_sustained_errors(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward, GaitHistory
+    f=reward_frame
+    f['physical_failure'].zero_()
+    f['command'][:,0]=-.5
+    f['request'].copy_(f['command'])
+    f['direction_xy'][:,0]=-1.
+    f['v_body'][:,0]=torch.tensor([-.24,-.14])
+    f['delta_world'][:,0]=.02*f['v_body'][:,0]
+    h=GaitHistory(2,'cpu')
+    for _ in range(60):
+        r,terms=compute_reward(f,h)
+    # Both RMS errors exceed the old 0.2 m/s saturation point.
+    assert terms['raw']['sustained_error'][1]>terms['raw']['sustained_error'][0]>0
+    assert terms['weighted']['shortfall'][1]<terms['weighted']['shortfall'][0]<0
+    assert r[0]>r[1]
+    f['request'].zero_()
+    _,braking=compute_reward(f,h)
+    assert not braking['raw']['sustained_error'].any()
+    torch.testing.assert_close(braking['weighted']['shortfall'], -braking['raw']['shortfall']*.02)
+
+
+def test_v8_penalizes_suspended_front_foot_at_apex(reward_frame):
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward, GaitHistory
+    f=reward_frame
+    f['physical_failure'].zero_()
+    f['foot_site_z'][:,0]=.132
+    f['on_rough'][1]=True
+    f['contact_raw'][0,0]=False
+    h=GaitHistory(2,'cpu')
+    for _ in range(50):
+        terms=compute_reward(f,h)[1]['weighted']
+    assert terms['uneven_support'][0]<0 and terms['uneven_support'][1]==0
+    assert terms['excess_lift'][0]<0 and abs(terms['excess_lift'][1])<1e-8
+    f['route_enabled'].fill_(True)
+    terms=compute_reward(f,h)[1]['weighted']
+    assert not terms['uneven_support'].any() and not terms['excess_lift'].any()
+
+
+def test_v8_training_rehearsal_and_exploration_limits():
+    from src.tasks.velocity.watch_your_step.curriculum import training_groups, fixed_gravel_tier
+    from src.tasks.velocity.watch_your_step.learning import PPO_STD_LIMITS, PPO_MAX_LR
+    current,review=training_groups(5)
+    for speed in (-.3,-.5):
+        assert sum(g['command'][0]==speed for g in current)==4
+        for task in ('FLAT','ROUGH'):
+            assert sum(g['task']==task and g['command'][0]==speed for g in review)==(2 if task=='FLAT' else 8)
+    assert [fixed_gravel_tier(i) for i in (2,10,18,26)]==[4,None,2,None]
+    assert len(manifest(5))==1320
+    learner=Learner(Policy())
+    with torch.no_grad():
+        learner.policy.std.fill_(.29)
+    learner.constrain_exploration()
+    assert learner.policy.std.tolist()==pytest.approx(PPO_STD_LIMITS*4)
+    assert PPO_MAX_LR==5e-5
 
 
 def test_gravel_promotion_demotion_and_target_reserve(monkeypatch):

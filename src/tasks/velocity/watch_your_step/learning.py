@@ -4,6 +4,11 @@ from .model import ACTOR_KEYS, CRITIC_KEYS
 from .symmetry import mirror_actor, mirror_joints
 
 MIRROR_WEIGHT = .05
+PPO_MAX_LR = 5e-5
+ENTROPY_WEIGHT = .001
+# Hip, thigh, calf. Leave the imported R1250 distribution intact, but prevent
+# exploration growing indefinitely on already learned commands.
+PPO_STD_LIMITS = (.15, .22, .13)
 
 
 def select(obs, ids, device, keys):
@@ -28,8 +33,14 @@ class Learner:
         self.device=next(policy.parameters()).device
         self.microbatch=microbatch
         self.optimizer=torch.optim.Adam(policy.parameters(),lr=1e-4)
+        self.std_limits=policy.std.new_tensor(PPO_STD_LIMITS * 4)
         self.rng=torch.Generator().manual_seed(seed)
         self.updates=0
+
+    @torch.no_grad()
+    def constrain_exploration(self):
+        self.policy.constrain_std()
+        self.policy.std.copy_(torch.minimum(self.policy.std, self.std_limits))
 
     @torch.no_grad()
     def collect(self, env, ledger, *, horizon=48, teacher=None, adaptation_round=0):
@@ -130,7 +141,10 @@ class Learner:
             raise ValueError('rollout FPM version mismatch')
         adapting=adaptation_round>0
         if adapting:self.policy.adaptation_parameters(adaptation_round)
-        else:self.policy.enable_ppo()
+        else:
+            self.policy.enable_ppo()
+            for group in self.optimizer.param_groups:
+                group['lr']=min(group['lr'],PPO_MAX_LR)
         count=batch['samples']
         losses=[];kls=[];mirror_errors=[]
         for epoch in range(5):
@@ -160,7 +174,7 @@ class Learner:
                         target=batch['returns'][ids].to(self.device)
                         clipped=old+(value-old).clamp(-.2,.2)
                         value_loss=torch.maximum((value-target).square(),(clipped-target).square()).mean()
-                        loss=policy_loss+value_loss-.005*dist.entropy().sum(-1).mean()
+                        loss=policy_loss+value_loss-ENTROPY_WEIGHT*dist.entropy().sum(-1).mean()
                         # Reflected actions were not sampled by the old policy.
                         # Apply symmetry to means only, outside the PPO ratio.
                         mirrored=self.policy(mirror_actor(obs))
@@ -172,7 +186,10 @@ class Learner:
                     (loss*len(ids)/len(mini)).backward()
                     total_loss+=float(loss.detach())*len(ids)/len(mini)
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(),1.,error_if_nonfinite=True)
-                self.optimizer.step();self.policy.constrain_std();self.updates+=1
+                self.optimizer.step()
+                if not adapting:
+                    self.constrain_exploration()
+                self.updates+=1
                 losses.append(total_loss);kls.append(total_kl)
             if not adapting and sum(kls[-4:])/4 > .02:
                 break
@@ -180,7 +197,8 @@ class Learner:
             kl=sum(kls)/len(kls)
             for group in self.optimizer.param_groups:
                 if kl>.02:group['lr']=max(1e-5,group['lr']/1.5)
-                elif 0<kl<.005:group['lr']=min(1e-3,group['lr']*1.5)
+                elif 0<kl<.005:group['lr']=min(PPO_MAX_LR,group['lr']*1.5)
         return dict(loss=sum(losses)/len(losses),kl=sum(kls)/len(kls),updates=self.updates,
+                    action_std_mean=float(self.policy.std.detach().mean()),
                     mirror_mse=float(torch.stack(mirror_errors).sum()/len(losses)) if mirror_errors else None,
                     learning_rate=self.optimizer.param_groups[0]['lr'])

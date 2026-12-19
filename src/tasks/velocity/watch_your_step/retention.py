@@ -1,0 +1,149 @@
+"""Protect previously learned ground commands using complete development reports."""
+import json
+from collections import Counter
+from pathlib import Path
+
+import torch
+
+from .common import cases
+from .common.checkpoint import sha256
+from .curriculum import GRAVEL_LEVEL, manifest
+from .runtime import save_checkpoint
+
+
+MAX_DROP = .15
+MAX_STRIKES = 3
+RECOVERY_LR = 2e-5
+
+
+def ground_rates(report, expected):
+    # The non-gravel ground groups are fixed from the gravel lesson onward.
+    # Keep flat and rough separate so successful rough trials cannot hide
+    # complete loss of one command on level ground.
+    groups = {c['group_id']: c for c in expected}
+    summaries = report['summaries']
+    if (report['invalid_count'] or report['manifest_sha256'] != cases.digest(expected)
+            or groups.keys() != summaries.keys()):
+        raise ValueError('incomplete retention assessment')
+    wins, counts = Counter(), Counter()
+    for gid, case in groups.items():
+        row = summaries[gid]
+        if row['denominator'] != 20 or not 0 <= row['successes'] <= 20:
+            raise ValueError('invalid retention group')
+        terrain = case['terrain']
+        if terrain['kind'] in ('flat', 'rough') and not terrain.get('gravel'):
+            key = f"{terrain['kind']}:{case['command'][0]:+.2f}"
+            wins[key] += row['successes']
+            counts[key] += row['denominator']
+    return {key: wins[key]/count for key, count in counts.items()}
+
+
+def _verify_report(report, expected, digest, level):
+    if (not report['complete_suite'] or report['watch_your_step_suite'] != 'development'
+            or report['level'] != level or report['checkpoint_sha256'] != digest
+            or report['denominator'] != len(expected)
+            or report['successes'] != sum(row['successes'] for row in report['summaries'].values())):
+        raise ValueError('retention report identity mismatch')
+
+
+def _anchor(path, report, number):
+    return dict(path=str(path.resolve()), sha256=sha256(path), round=number,
+                level=report['level'], successes=report['successes'])
+
+
+def seed_from_parent(parent, out, saved, state, policy, predictor, learner):
+    """Use an already graded import only when both networks match its evaluated file."""
+    number, level = state['round'], state['curriculum']['level']
+    if level < GRAVEL_LEVEL or number != state['assessed'] or 'retention' in state:
+        return
+    result = parent.parent/'evaluations'/f'ppo_{number:06d}'/'watch_your_step_result.json'
+    if not result.exists():
+        return  # Older exports without reports must earn protection at the next gate.
+    report = json.loads(result.read_text())
+    if report['level'] == level-1 and report['passed']:
+        return  # A promotion may have refitted the predictor after this report.
+    expected = manifest(level)
+    rates = ground_rates(report, expected)
+    # The post-assessment snapshot differs from the file that the grader hashed.
+    # A same-round filename alone is not evidence of policy identity.
+    graded = next((p for p in parent.parent.glob(f'ppo_{number:06d}_*.pt')
+                   if sha256(p) == report['checkpoint_sha256']), None)
+    if graded is None:
+        raise ValueError('missing evaluated parent checkpoint')
+    _verify_report(report, expected, sha256(graded), level)
+    source = torch.load(graded, map_location='cpu', weights_only=False)
+    if (source['code'] != saved['code'] or source['code'] != report['identity']['code_sha256']
+            or source['state']['round'] != number or
+            any(saved[key].keys() != source[key].keys() or
+                any(not torch.equal(v, source[key][k]) for k,v in saved[key].items())
+                for key in ('policy','fpm'))):
+        raise ValueError('parent networks differ from evaluated checkpoint')
+    if min(rates.values()) >= .90 and report['gait_passed']:
+        # Capture the new reward version's clean Adam state on a reward migration.
+        path = save_checkpoint(out/'protected', policy, predictor, learner, state)
+        state['retention'] = dict(best=rates, anchor=_anchor(path, report, number), strikes=0)
+
+
+def assess(state, report, expected, path):
+    """Return dropped command buckets. Never promote or replace the anchor on a drop."""
+    level = state['curriculum']['level']
+    if level < GRAVEL_LEVEL:
+        return {}
+    rates = ground_rates(report, expected)
+    guard = state.get('retention')
+    if not guard and (min(rates.values()) < .90 or not report['gait_passed']):
+        return {}
+    _verify_report(report, expected, sha256(path), level)
+    if not guard:
+        guard = state['retention'] = dict(best=rates, anchor=_anchor(path,report,state['round']), strikes=0)
+    best = guard['best']
+    if rates.keys() != best.keys():
+        raise ValueError('retention command buckets changed')
+    dropped = {k:dict(best=best[k], actual=v) for k,v in rates.items()
+               if best[k]-v >= MAX_DROP-1e-9}
+    if dropped:
+        guard['strikes'] += 1
+        return dropped
+    guard['strikes'] = 0
+    guard['best'] = {k:max(best[k],v) for k,v in rates.items()}
+    prior = guard['anchor']
+    if (report['gait_passed'] and all(v >= best[k]-.05-1e-9 for k,v in rates.items())
+            and (level, report['successes']) > (prior['level'], prior['successes'])):
+        guard['anchor'] = _anchor(path, report, state['round'])
+    return {}
+
+
+def rollback(state, policy, predictor, learner):
+    """Restore the protected pair and matching Adam moments, never clocks or costs."""
+    guard = state['retention']
+    anchor = guard['anchor']
+    path = Path(anchor['path'])
+    if sha256(path) != anchor['sha256']:
+        raise ValueError('protected checkpoint hash mismatch')
+    saved = torch.load(path, map_location='cpu', weights_only=False)
+    if (saved['state']['reward_version'] != state['reward_version']
+            or saved['state']['round'] != anchor['round']):
+        raise ValueError('incompatible protected checkpoint')
+    policy.load_state_dict(saved['policy'])
+    predictor.load_state_dict(saved['fpm'])
+    learner.optimizer.load_state_dict(saved['optimizer'])
+    for group in learner.optimizer.param_groups:
+        group['lr'] = max(1e-5, min(RECOVERY_LR, group['lr']*.5))
+    state['fpm_refit_at'] = state['round']
+    guard['low_progress_rounds'] = 0
+    if guard['strikes'] >= MAX_STRIKES:
+        state['phase'] = 'regression_stopped'
+
+
+def after_update(state, learner, metrics):
+    guard = state.get('retention')
+    if not guard:
+        return False
+    if guard['strikes']:
+        for group in learner.optimizer.param_groups:
+            group['lr'] = min(group['lr'], RECOVERY_LR)
+        metrics['learning_rate'] = learner.optimizer.param_groups[0]['lr']
+    ratio = metrics.get('backward_progress_ratio')
+    guard['low_progress_rounds'] = (guard.get('low_progress_rounds', 0)+1
+                                    if ratio is not None and ratio < .80 else 0)
+    return guard['low_progress_rounds'] == 3

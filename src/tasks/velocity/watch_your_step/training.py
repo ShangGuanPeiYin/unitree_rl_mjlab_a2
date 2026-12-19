@@ -17,6 +17,7 @@ from .handoff import import_round100, ROUND100_SHA
 from .rewards import CONFIG, REWARD_VERSION
 from .common.evaluation import EvaluationCosts
 from .runtime import ROOT, Ledger, save_checkpoint, load_checkpoint, restore_random, random_state
+from . import retention
 
 
 def emit(**event):
@@ -122,6 +123,7 @@ def train(args, monitor=None):
         if optimizer_reset:
             # Only an explicit import into a fresh run may change the value scale.
             state=dict(state, reward_version=REWARD_VERSION)
+            state.pop('retention', None)  # Old Adam state cannot protect a new reward scale.
             # The first Adam update has no second-moment history. Start at the
             # adaptive KL schedule's floor and let that schedule ramp back up.
             for group in learner.optimizer.param_groups:
@@ -133,6 +135,7 @@ def train(args, monitor=None):
         saved_rng=saved['rng']
         sampler=saved['sampler']
         if parent:
+            retention.seed_from_parent(parent,out,saved,state,policy,predictor,learner)
             atomic_json(out/'continuation.json',dict(checkpoint=str(parent),sha256=digest,
                 previous_reward_version=previous_reward_version,reward_version=REWARD_VERSION,
                 optimizer_reset=optimizer_reset,previous_updates=saved['updates'],reward=CONFIG,
@@ -170,7 +173,7 @@ def train(args, monitor=None):
 
     env=None
     try:
-        if state['phase'] in ('complete','adaptation_failed','budget_exhausted','final_failed'):
+        if state['phase'] in ('complete','adaptation_failed','budget_exhausted','final_failed','regression_stopped'):
             emit(event='finished',state=state);return
         if not parent and state.get('handoff_sha256') and state['round']==0:
             evaluate(path,out/'retention_000000',policy,predictor,adaptation_cases,device=device,
@@ -224,6 +227,21 @@ def train(args, monitor=None):
                         teacher=None;policy.enable_ppo()
                         state.update(phase='ppo',round=0,assessed=0,fpm_refit_at=-1)
                 else:
+                    dropped=retention.assess(state,report,expected,path)
+                    if dropped:
+                        curriculum.streak=0
+                        state['curriculum']=curriculum.state_dict()
+                        retention.rollback(state,policy,predictor,learner)
+                        path=save_checkpoint(out,policy,predictor,learner,state,env)
+                        emit(event='retention_rollback',dropped=dropped,state=state,
+                             learning_rate=learner.optimizer.param_groups[0]['lr'])
+                        if state['phase']=='regression_stopped':
+                            break
+                        # Fresh episodes at the current cursor. Discard all trace
+                        # labels and actor history from the rejected pair.
+                        env.fpm_trace=RolloutTrace(env.num_envs,42+number)
+                        env.load_state_dict(env.state_dict())
+                        continue
                     promoted=curriculum.assess(report,expected)
                     state['curriculum']=curriculum.state_dict()
                     if promoted and not curriculum.complete:
@@ -272,6 +290,9 @@ def train(args, monitor=None):
                     raise RuntimeError('first PPO rollout is incomplete')
             metrics=learner.update(batch,predictor,number if adapting else 0)
             metrics.update(batch.get('rollout_metrics',{}))
+            if not adapting and retention.after_update(state,learner,metrics):
+                emit(event='backward_progress_warning',round=number,
+                     ratio=metrics['backward_progress_ratio'],consecutive_rounds=3)
             del batch
             state['round']=number
             if not adapting and curriculum.level == GRAVEL_LEVEL:

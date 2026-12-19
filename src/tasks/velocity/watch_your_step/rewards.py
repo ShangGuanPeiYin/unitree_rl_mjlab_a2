@@ -9,7 +9,7 @@ from .perception import rotate_inverse
 DT = .02
 
 
-REWARD_VERSION = 'wys-task-v7'
+REWARD_VERSION = 'wys-task-v8'
 WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                vertical_velocity=-.5, roll_pitch_velocity=-.05, torque=-1e-5,
                joint_acceleration=-2.5e-8, action_rate=-.01, undesired_contact=-1.,
@@ -17,19 +17,24 @@ WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                hold_angular=.4, hold_feet=.5, hold_joints=.5, drift=-.5, progress=1., shortfall=-1., slip=-.1,
                ground_tilt=-1., walk_height=-.5, swing_height=-.6, low_swing=-.4,
                diagonal=-.15, support_balance=-.25, airtime=.2, landing_impact=-.3,
-               action_second_difference=-.01, sustained_error=-.35)
-WALK_WEIGHTS = dict(progress=.4, vertical_velocity=-2., roll_pitch_velocity=-.15,
+               action_second_difference=-.01, sustained_error=-.35,
+               uneven_support=-.30, excess_lift=-.35)
+WALK_WEIGHTS = dict(progress=.4, joint_deviation=-.55, vertical_velocity=-2., roll_pitch_velocity=-.15,
                     joint_acceleration=-1e-7, action_rate=-.03, slip=-.2)
+REVERSE_WEIGHTS = dict(tracking_x=1.35, progress=.85, shortfall=-1.35)
 ROUGH_WEIGHTS = dict(vertical_velocity=-.8,roll_pitch_velocity=-.08,action_rate=-.015,
                      joint_acceleration=-5e-8,swing_height=-.3,diagonal=-.05,
-                     support_balance=-.10,action_second_difference=-.005)
+                     support_balance=-.10,action_second_difference=-.005,
+                     uneven_support=-.12,excess_lift=-.15)
 GAIT = dict(min_speed=.10, height=(.36,.44), rough_height=(.34,.46), height_scale=.05,
             swing=(.015,.055), rough_swing=(.02,.10), high_scale=.04, foot_radius=FOOT_RADIUS_M,
             tangent_start=.10, tangent_full=.45, near_ground=.01, slip_speed=.6,
             support_steps=50, air_time=(.12,.32), air_ramp=.06,
-            impact_start=.35, impact_scale=.75, normal_tau=.15)
+            impact_start=.35, impact_scale=.75, normal_tau=.15,
+            duty_tolerance=.15, duty_scale=.35)
 CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, walk_weights=WALK_WEIGHTS, gait=GAIT,
-              rough_weights=ROUGH_WEIGHTS, tracking_scales=(.07,.15), error_tau=.4,
+              rough_weights=ROUGH_WEIGHTS, reverse_weights=REVERSE_WEIGHTS,
+              tracking_scales=(.07,.15), error_tau=.4, error_knee=.10,
               hold_omega=.25, hold_tangent=.075,
               dt=DT, sigma_min=.05,
               sigma_fraction=.25, moving_threshold=.05, min_progress=.8,
@@ -94,12 +99,19 @@ class GaitHistory:
         self.last_vz.copy_(frame['foot_velocity'][..., 2])
         self.age = (self.age + 1) * active
         duty = self.contacts / len(self.window)
-        balance = (duty[:, ::2] - duty[:, 1::2]).abs().mean(-1) * (self.age >= len(self.window))
-        return unit, landing_time, impact, second, balance
+        # A long imbalance in the front pair must not be hidden by the rear pair.
+        difference = (duty[:, ::2] - duty[:, 1::2]).abs() * (self.age >= len(self.window))[:, None]
+        return unit, landing_time, impact, second, difference
+
+
+def huber_square(x):
+    """Quadratic through one unit, then linear with matching slope."""
+    x = x.abs()
+    return torch.where(x <= 1., x.square(), 2.*x - 1.)
 
 
 def gait_terms(frame, history, active):
-    normal, air, impact, second, balance = history.update(frame, active)
+    normal, air, impact, second, difference = history.update(frame, active)
     rough = frame['on_rough']
     gravity = rotate_inverse(-normal, frame['root_quat'])
     attitude = torch.rad2deg(torch.atan2(
@@ -114,6 +126,9 @@ def gait_terms(frame, history, active):
     swing = ((speed-GAIT['tangent_start']) / (GAIT['tangent_full']-GAIT['tangent_start'])).clamp(0, 1)
     lower, upper = [torch.where(rough[:, None], r, f) for f, r in zip(GAIT['swing'], GAIT['rough_swing'])]
     height_error = torch.maximum((lower-gap)/lower, (gap-upper)/GAIT['high_scale'])
+    # Charge the highest foot even at the apex, where tangential speed can vanish.
+    excess = ((gap-upper).clamp_min(0.) * valid).amax(-1) / GAIT['high_scale']
+    skew = (difference.amax(-1) - GAIT['duty_tolerance']).clamp_min(0.) / GAIT['duty_scale']
     near = (1. - gap/GAIT['near_ground']).clamp(0, 1)
     drag = near.square() * (speed/GAIT['slip_speed']).clamp_max(1.).square()
 
@@ -125,20 +140,22 @@ def gait_terms(frame, history, active):
     error2=(frame['v_body'][:,:2]-frame['command'][:,:2]).square().sum(-1)
     alpha=1.-math.exp(-DT/CONFIG['error_tau'])
     history.error2.lerp_(error2,alpha).mul_(active)
-    sustained=(history.error2/.10**2).clamp_max(4.)
+    # Avoid the old flat penalty above 0.20 m/s RMS, notably in fast reverse.
+    sustained=huber_square(history.error2.clamp_min(0.).sqrt()/CONFIG['error_knee'])
     t0, t1 = GAIT['air_time']
     credit = (1. - torch.maximum(t0-air, air-t1)/GAIT['air_ramp']).clamp(0, 1)
     other_support = ((air == 0) & frame['contact_raw']).any(-1)
     terms = dict(walk_height=body_cost,
                  swing_height=(height_error.clamp(0, 1).square()*swing*valid).mean(-1),
                  low_swing=(drag*valid).mean(-1), diagonal=diagonal,
-                 support_balance=balance, sustained_error=sustained,
+                 support_balance=difference.mean(-1), sustained_error=sustained,
+                 uneven_support=huber_square(skew), excess_lift=huber_square(excess),
                  airtime=credit.sum(-1).clamp_max(1.) * other_support * ~frame['physical_failure'],
                  landing_impact=impact, action_second_difference=second)
     return {k: torch.where(active, value, 0.) for k, value in terms.items()}, attitude
 
 
-def weight_terms(raw, active, rough):
+def weight_terms(raw, active, rough, reverse):
     weighted={}
     for key,value in raw.items():
         weight=WEIGHTS[key]
@@ -146,6 +163,8 @@ def weight_terms(raw, active, rough):
             weight=torch.where(active,WALK_WEIGHTS[key],weight)
         if key in ROUGH_WEIGHTS:
             weight=torch.where(active & rough,ROUGH_WEIGHTS[key],weight)
+        if key in REVERSE_WEIGHTS:
+            weight=torch.where(active & reverse,REVERSE_WEIGHTS[key],weight)
         weighted[key]=value*weight*DT
     return weighted
 
@@ -206,7 +225,7 @@ def compute_reward(frame, history=None):
         joint_deviation=(frame['q'][:,::3]-frame['q0'][:,::3]).abs().sum(-1),
     )
     raw.update(gait)
-    weighted = weight_terms(raw, active, rough)
+    weighted = weight_terms(raw, active, rough, speed < 0)
     weighted['failure'] = CONFIG['failure'] * failure.float()
     weighted['completion'] = CONFIG['completion'] * (frame['success'] & ~failure).float()
     return torch.stack(list(weighted.values())).sum(0), dict(raw=raw, weighted=weighted)

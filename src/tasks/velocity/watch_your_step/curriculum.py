@@ -23,6 +23,13 @@ def gravel_slots(completed_rounds):
     return 2 + int(completed_rounds >= 50) + int(completed_rounds >= 100)
 
 
+def fixed_gravel_tier(world):
+    # One quarter at evaluation difficulty, one quarter on intermediate gravel.
+    # The other half retain their individual success-based progression.
+    block = world // 8 % 4
+    return {0: len(GRAVEL_TIERS)-1, 2: 2}.get(block)
+
+
 def ground_groups(amplitude=0., gravel=False, stops=False):
     terrain = cases.terrain('rough', amplitude=amplitude, gravel=gravel) if amplitude else cases.terrain()
     task = 'ROUGH' if amplitude else 'FLAT'
@@ -78,7 +85,11 @@ def training_groups(level):
             # Two extra slots per 11 ground groups, including on the older terrains.
             pool.extend([g for g in pool if g['task']=='STOP' and g['command'][0]>0])
     if level == GRAVEL_LEVEL:
-        # Balance the extra forward stops and revisit the hardest reverse speed.
+        # Rehearse sustained reverse on previously mastered terrain. STOP alone
+        # spends much of each episode standing or braking.
+        review.extend([g for g in review if g['task'] in ('FLAT', 'ROUGH')
+                       and g['command'][0] in (-.3, -.5)])
+        current.extend([g for g in current if g['command'][0]==-.3])
         current.extend([g for g in current if g['command'][0]==-.5])
     return current, review
 

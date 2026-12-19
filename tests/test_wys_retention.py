@@ -1,0 +1,143 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from src.tasks.velocity.watch_your_step import budget, retention, training
+from src.tasks.velocity.watch_your_step.common import cases
+from src.tasks.velocity.watch_your_step.common.checkpoint import atomic_json, sha256
+from src.tasks.velocity.watch_your_step.curriculum import Curriculum, manifest
+from src.tasks.velocity.watch_your_step.learning import Learner
+from src.tasks.velocity.watch_your_step.model import Policy
+from src.tasks.velocity.watch_your_step.perception import Predictor
+from src.tasks.velocity.watch_your_step.runtime import load_checkpoint, save_checkpoint, SESSION_CODE
+
+
+@pytest.fixture
+def source(tmp_path):
+    policy = Policy()
+    fpm = Predictor()
+    fpm.version.fill_(12)
+    learner = Learner(policy)
+    weight = next(policy.parameters())
+    weight.grad = torch.ones_like(weight)
+    learner.optimizer.step()
+    learner.updates = 40
+    state = dict(phase='ppo', round=1250, assessed=1200, num_envs=8, gravel_rounds=400,
+                 fpm_refit_at=1100, curriculum=Curriculum(5,1).state_dict(),
+                 reward_version=training.REWARD_VERSION, ledger_dir=str(tmp_path))
+    path = save_checkpoint(tmp_path, policy, fpm, learner, state)
+    return state, path, policy, fpm, learner
+
+
+def report(expected, path, backward=20):
+    summaries = {}
+    for c in expected:
+        selected = c['terrain']['kind']=='flat' and c['command'][0]==-.5
+        summaries[c['group_id']] = dict(denominator=20, successes=backward if selected else 20)
+    return dict(summaries=summaries, successes=sum(s['successes'] for s in summaries.values()),
+                manifest_sha256=cases.digest(expected), checkpoint_sha256=sha256(path),
+                denominator=len(expected), level=5, complete_suite=True, gait_passed=True,
+                passed=False, watch_your_step_suite='development', invalid_count=0,
+                identity=dict(code_sha256=SESSION_CODE))
+
+
+def test_guard_detects_one_speed_even_when_aggregate_passes(source):
+    state,path,_,_,_ = source
+    rows = manifest(5)
+    retention.assess(state,report(rows,path,19),rows,path)
+    good = report(rows,path)
+    assert not retention.assess(state,good,rows,path)
+    assert state['retention']['best']['flat:-0.50']==1.
+    assert not retention.assess(state,report(rows,path,18),rows,path)
+    lost = report(rows,path,17)
+    assert lost['successes']/lost['denominator'] > .99
+    assert retention.assess(state,lost,rows,path)=={'flat:-0.50':dict(best=1.,actual=.85)}
+    assert state['retention']['strikes']==1
+    assert not retention.assess(state,good,rows,path)
+    assert state['retention']['strikes']==0
+    for key,value in [('complete_suite',False),('invalid_count',1),('manifest_sha256','wrong'),
+                      ('checkpoint_sha256','wrong'),('denominator',0),('level',6)]:
+        with pytest.raises(ValueError):
+            retention.assess(state,dict(good,**{key:value}),rows,path)
+    with pytest.raises(ValueError):
+        retention.assess(state,dict(good,summaries={}),rows,path)
+
+
+def test_verified_seed_and_clean_reward_upgrade(source,tmp_path):
+    state,graded,policy,fpm,learner = source
+    result = report(manifest(5),graded)
+    atomic_json(tmp_path/'evaluations/ppo_001250/watch_your_step_result.json',result)
+    state['assessed']=1250
+    parent=save_checkpoint(tmp_path,policy,fpm,learner,state)
+    _,_,saved=load_checkpoint(parent,'cpu')
+    clean=Learner(policy)
+    retention.seed_from_parent(parent,tmp_path/'child',saved,state,policy,fpm,clean)
+    guard=state.pop('retention')
+    assert guard['anchor']['round']==1250
+    snap=load_checkpoint(guard['anchor']['path'],'cpu')[2]
+    assert not snap['optimizer']['state']
+    saved['fpm']['version'].fill_(13)
+    with pytest.raises(ValueError,match='parent networks'):
+        retention.seed_from_parent(parent,tmp_path/'child',saved,state,policy,fpm,clean)
+
+
+def test_rollback_resume_stops_after_three_collapses(source,tmp_path,monkeypatch):
+    state,path,policy,fpm,learner = source
+    rows=manifest(5)
+    retention.assess(state,report(rows,path),rows,path)
+    protected_weight=next(policy.parameters()).clone()
+    resets=[]
+    class Env:
+        num_envs=8
+        def __init__(self,*args,**kwargs):pass
+        def state_dict(self):return dict(cursor=4321)
+        def load_state_dict(self,s):
+            assert not self.fpm_trace.phases
+            resets.append(s['cursor'])
+        def close(self):pass
+
+    monkeypatch.setattr(training,'Environment',Env)
+    monkeypatch.setattr(budget,'plan',lambda *args:{})
+    monkeypatch.setattr(training,'evaluate',lambda path,*a,**kw:report(rows,path,0))
+    monkeypatch.setattr(Curriculum,'assess',lambda *a:pytest.fail('must reject before promotion'))
+    for strikes in range(1,4):
+        state.update(round=1250+50*strikes, assessed=1200+50*strikes)
+        with torch.no_grad():
+            next(policy.parameters()).fill_(.2)
+            fpm.version.fill_(15)
+        learner.updates=55
+        learner.optimizer.state.clear()
+        save_checkpoint(tmp_path,policy,fpm,learner,state)
+        training.train(SimpleNamespace(output=tmp_path,device='cpu',num_envs=8,stop_after=state['round']))
+        receipt=json.loads((tmp_path/'latest.json').read_text())
+        _,_,payload=load_checkpoint(tmp_path/receipt['path'],'cpu')
+        state=payload['state']
+        assert state['retention']['strikes']==strikes
+        assert state['curriculum']==Curriculum(5,0).state_dict()
+        assert state['assessed']==state['round']==1250+50*strikes
+        assert state['ledger_dir']==str(tmp_path) and state['gravel_rounds']==400
+        assert payload['sampler']==dict(cursor=4321)
+        assert payload['fpm']['version']==12 and payload['updates']==55
+        torch.testing.assert_close(payload['policy']['std'],protected_weight)
+        assert payload['optimizer']['state']
+        assert payload['optimizer']['param_groups'][0]['lr']==retention.RECOVERY_LR
+    assert resets==[4321,4321]
+    assert state['phase']=='regression_stopped'
+    Path(state['retention']['anchor']['path']).write_bytes(b'corrupt')
+    with pytest.raises(ValueError,match='hash mismatch'):
+        retention.rollback(state,policy,fpm,learner)
+
+
+def test_partial_progress_warning_and_recovery_limit(source):
+    state,path,_,_,learner=source
+    rows=manifest(5)
+    retention.assess(state,report(rows,path),rows,path)
+    state['retention']['strikes']=1
+    low=dict(backward_progress_ratio=.79)
+    assert [retention.after_update(state,learner,low) for _ in range(4)]==[False,False,True,False]
+    assert low['learning_rate']==retention.RECOVERY_LR
+    assert not retention.after_update(state,learner,dict(backward_progress_ratio=.8))
+    assert not state['retention']['low_progress_rounds']

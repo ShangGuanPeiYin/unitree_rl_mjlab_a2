@@ -6,7 +6,7 @@ from .common.physics import PhysicalEnvironment
 from .common import cases
 from .common.gait import gait_case, WINDOW
 from .curriculum import training_groups, cumulative_groups, gravel_slots, GRAVEL_LEVEL
-from .curriculum import GRAVEL_TIERS, gravel_terrain
+from .curriculum import GRAVEL_TIERS, fixed_gravel_tier, gravel_terrain
 from .perception import gather_scan
 from .rewards import compute_reward, GaitHistory
 
@@ -111,8 +111,9 @@ class Environment(PhysicalEnvironment):
         group = pool[(index + slot) % len(pool)]
         case = cases.case_from_group(group, index*self.num_envs+i, suite='train', seed=42)
         if self.lesson == GRAVEL_LEVEL and case['terrain'].get('gravel'):
-            # One block in four stays at target difficulty even during warmup.
-            tier=len(GRAVEL_TIERS)-1 if i//8%4==0 else self.gravel_tiers[i]
+            tier=fixed_gravel_tier(i)
+            if tier is None:
+                tier=self.gravel_tiers[i]
             case['terrain']=gravel_terrain(case['terrain'],tier)
         seeds = cases.training_seed_pool(case['terrain'])
         # Avoid synchronizing thousands of worlds on a single heightfield.
@@ -127,7 +128,7 @@ class Environment(PhysicalEnvironment):
     def _advance_task(self, i, row):
         out,record=super()._advance_task(i,row)
         if (record is not None and self.training and self.fixed_cases is None
-                and self.lesson==GRAVEL_LEVEL and i//8%4!=0
+                and self.lesson==GRAVEL_LEVEL and fixed_gravel_tier(i) is None
                 and self.current_cases[i]['terrain'].get('gravel')):
             step=1 if record['success'] else -1
             self.gravel_tiers[i]=min(len(GRAVEL_TIERS)-1,max(0,self.gravel_tiers[i]+step))
