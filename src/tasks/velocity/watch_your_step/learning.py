@@ -1,4 +1,5 @@
 """Local observation distillation and on-policy PPO with bounded GPU batches."""
+from collections import Counter
 import torch
 from .model import ACTOR_KEYS, CRITIC_KEYS
 from .symmetry import mirror_actor, mirror_joints
@@ -9,6 +10,13 @@ ENTROPY_WEIGHT = .001
 # Hip, thigh, calf. Leave the imported R1250 distribution intact, but prevent
 # exploration growing indefinitely on already learned commands.
 PPO_STD_LIMITS = (.15, .22, .13)
+
+
+def behavior_distribution(policy, obs):
+    """Use the same state-dependent exploration in rollout and PPO ratios."""
+    dist = policy.distribution(obs)
+    stopped = (obs['proprio'][:, 6:9] == 0).all(-1, keepdim=True)
+    return torch.distributions.Normal(dist.mean, dist.stddev * torch.where(stopped, .5, 1.))
 
 
 def select(obs, ids, device, keys):
@@ -53,6 +61,7 @@ class Learner:
         store={}
         actions=[]; logs=[]; values=[]; rewards=[]; dones=[]
         totals = {}
+        episodes = {}
         targets=[]; features=[]
         for step in range(horizon):
             obs=env.observe()
@@ -70,7 +79,7 @@ class Learner:
                     feat.append(teacher.actor.map_encoder(source['heightmap']).cpu())
                     a.append(target[-1].to(self.device) if adaptation_round <= 50 else self.policy(local))
                 else:
-                    distribution=self.policy.distribution(local)
+                    distribution=behavior_distribution(self.policy,local)
                     sample=distribution.sample()
                     a.append(sample)
                     lp.append(distribution.log_prob(sample).sum(-1).cpu())
@@ -83,6 +92,13 @@ class Learner:
             if not adapting:
                 frame = info['frame']
                 cmd = frame['command'][:, 0]
+                for record in info['episodes']:
+                    if 'training_bucket' in record:
+                        summary = episodes.setdefault(record['training_bucket'], Counter())
+                        summary['completed'] += 1
+                        summary['successes'] += int(record['success'])
+                        summary['quality_sum'] += record['stage_quality']
+                        summary.update(record['reasons'])
                 weighted = info['reward_terms']['weighted']
                 stats = {'reward_'+name:value.sum() for name,value in weighted.items()}
                 for name,mask in [('forward', cmd >= .05), ('backward', cmd <= -.05)]:
@@ -92,6 +108,17 @@ class Learner:
                 stats.update(hold_steps=hold.sum(), hold_drift_m=info['hold_drift_m'].sum(),
                              stable_steps=(frame['stable'] & hold).sum(),
                              supported_steps=(frame['safe_support'].all(-1) & hold).sum())
+                target = frame['target_gravel']
+                standing = target & hold
+                moving = target & torch.tensor([phase in ('WALK','RESTART')
+                                                for phase in frame['phase']],device=cmd.device)
+                raw = info['contact_diagnostics']['raw_upward'] > 5.
+                stats.update(target_frames=target.sum(), target_hold_frames=standing.sum(),
+                             target_hold_raw=(standing & raw.all(-1)).sum(),
+                             target_hold_safe=(standing & frame['safe_support'].all(-1)).sum(),
+                             target_motion_frames=moving.sum(),
+                             target_motion_x=((frame['v_body'][:,0]-cmd).square()*moving).sum(),
+                             target_motion_y=(frame['v_body'][:,1].square()*moving).sum())
                 pitch = frame['pitch_deg'].abs()
                 roll = frame['roll_deg'].abs()
                 for name, mask in (('forward',cmd >= .05), ('backward',cmd <= -.05),
@@ -133,6 +160,13 @@ class Learner:
                 for axis in ('pitch','roll'):
                     key = name+'_abs_'+axis+'_deg'
                     metrics[key] = stats[key]/count if count else None
+            metrics['gravel_episodes'] = {k:dict(v) for k,v in episodes.items()}
+            metrics['target_gravel_frame_fraction'] = stats['target_frames'] / (n*horizon)
+            for key in ('target_hold_raw','target_hold_safe'):
+                metrics[key] = stats[key]/stats['target_hold_frames'] if stats['target_hold_frames'] else None
+            for key in ('target_motion_x','target_motion_y'):
+                metrics[key+'_all_frames_rmse'] = ((stats[key]/stats['target_motion_frames'])**.5
+                                        if stats['target_motion_frames'] else None)
             batch['rollout_metrics'] = metrics
         return batch
 
@@ -162,7 +196,7 @@ class Learner:
                         feature_loss=(self.policy.actor.features(obs)-batch['features'][ids].to(self.device)).square().mean()
                         loss=action_loss+.1*feature_loss
                     else:
-                        dist=self.policy.distribution(obs)
+                        dist=behavior_distribution(self.policy,obs)
                         log=dist.log_prob(batch['actions'][ids].to(self.device)).sum(-1)
                         log_ratio=log-batch['log_prob'][ids].to(self.device)
                         ratio=log_ratio.exp()

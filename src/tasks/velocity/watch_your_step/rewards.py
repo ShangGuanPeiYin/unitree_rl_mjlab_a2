@@ -9,7 +9,7 @@ from .perception import rotate_inverse
 DT = .02
 
 
-REWARD_VERSION = 'wys-task-v8'
+REWARD_VERSION = 'wys-task-v9'
 WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                vertical_velocity=-.5, roll_pitch_velocity=-.05, torque=-1e-5,
                joint_acceleration=-2.5e-8, action_rate=-.01, undesired_contact=-1.,
@@ -18,14 +18,15 @@ WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                ground_tilt=-1., walk_height=-.5, swing_height=-.6, low_swing=-.4,
                diagonal=-.15, support_balance=-.25, airtime=.2, landing_impact=-.3,
                action_second_difference=-.01, sustained_error=-.35,
-               uneven_support=-.30, excess_lift=-.35)
+               uneven_support=-.30, excess_lift=-.35, brake_tracking=.30,
+               hold_continuity=.25, restart_tracking=.35, route_alignment=-.25)
 WALK_WEIGHTS = dict(progress=.4, joint_deviation=-.55, vertical_velocity=-2., roll_pitch_velocity=-.15,
                     joint_acceleration=-1e-7, action_rate=-.03, slip=-.2)
 REVERSE_WEIGHTS = dict(tracking_x=1.35, progress=.85, shortfall=-1.35)
 ROUGH_WEIGHTS = dict(vertical_velocity=-.8,roll_pitch_velocity=-.08,action_rate=-.015,
                      joint_acceleration=-5e-8,swing_height=-.3,diagonal=-.05,
                      support_balance=-.10,action_second_difference=-.005,
-                     uneven_support=-.12,excess_lift=-.15)
+                     uneven_support=-.12,excess_lift=-.15,sustained_error=-.50)
 GAIT = dict(min_speed=.10, height=(.36,.44), rough_height=(.34,.46), height_scale=.05,
             swing=(.015,.055), rough_swing=(.02,.10), high_scale=.04, foot_radius=FOOT_RADIUS_M,
             tangent_start=.10, tangent_full=.45, near_ground=.01, slip_speed=.6,
@@ -36,6 +37,10 @@ CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, walk_weights=WALK_WEIGHTS
               rough_weights=ROUGH_WEIGHTS, reverse_weights=REVERSE_WEIGHTS,
               tracking_scales=(.07,.15), error_tau=.4, error_knee=.10,
               hold_omega=.25, hold_tangent=.075,
+              rough_support_floor=.35, rough_still_floor=.15,
+              stage_tracking_sigma=.10, restart_steps=50,
+              establish=.35, descent_band=1.5,
+              route_lateral_scale=.10, route_yaw_scale=math.radians(10.),
               dt=DT, sigma_min=.05,
               sigma_fraction=.25, moving_threshold=.05, min_progress=.8,
               lateral_sigma=.10, yaw_sigma=.15, drift_scale=.10, failure=-20., completion=5.,
@@ -57,10 +62,11 @@ def ground_tilt(frame, attitude, holding):
 
 
 class GaitHistory:
-    """Batched history for uninterrupted ground WALK / RESTART segments only."""
+    """Ground gait history and a separate restart clock for all routes."""
     def __init__(self, n, device):
         self.airtime = AirtimeTracker(n, device)
         self.age = torch.zeros(n, dtype=torch.long, device=device)
+        self.restart_age = torch.zeros_like(self.age)
         self.normal = torch.zeros(n, 3, device=device)
         self.last_delta = torch.zeros(n, 12, device=device)
         self.last_vz = torch.zeros(n, 4, device=device)
@@ -72,6 +78,7 @@ class GaitHistory:
     def reset(self, ids):
         self.airtime.reset(ids)
         self.age[ids] = 0
+        self.restart_age[ids] = 0
         self.normal[ids] = self.last_delta[ids] = self.last_vz[ids] = 0
         self.contacts[ids] = self.window[:, ids] = 0
         self.error2[ids] = 0.
@@ -169,6 +176,31 @@ def weight_terms(raw, active, rough, reverse):
     return weighted
 
 
+def stage_terms(frame, history, holding, ratio, supported):
+    """Rate rewards for segments, with a finite acceleration window on restart."""
+    valid = ~frame['physical_failure']
+    restarting = valid & frame.get('restart_phase', False)
+    history.restart_age = (history.restart_age + 1) * restarting
+    launch = restarting & (history.restart_age <= CONFIG['restart_steps'])
+    # Follow the commanded ramp, so prematurely stopping during DECEL cannot
+    # earn full credit. Likewise, restarting needs actual signed displacement.
+    error = frame['v_body'][:, :2] - frame['command'][:, :2]
+    tracking = torch.exp(-error.square().sum(-1) / CONFIG['stage_tracking_sigma']**2)
+    tracking = tracking * supported * valid
+    established = holding & frame.get('hold_established', False)
+    continuity = established & frame['stable'] & valid
+    drift = frame['hold_drift_m'] / CONFIG['drift_scale']
+    # Route coordinates are absolute. Unguided ground travel may freely turn.
+    zero = torch.zeros_like(ratio)
+    lateral = frame.get('local_y', zero) / CONFIG['route_lateral_scale']
+    heading = frame.get('yaw', zero) / CONFIG['route_yaw_scale']
+    alignment = (huber_square(lateral) + huber_square(heading)).clamp_max(4.)
+    return dict(brake_tracking=tracking * frame.get('decel_phase', False),
+                restart_tracking=tracking * launch * ratio.clamp(0., 1.),
+                hold_continuity=continuity * torch.exp(-drift.square()),
+                route_alignment=alignment * frame['route_enabled'])
+
+
 def compute_reward(frame, history=None):
     command = frame['command']
     speed = command[:, 0]
@@ -176,6 +208,8 @@ def compute_reward(frame, history=None):
     sigma = (CONFIG['sigma_fraction'] * speed.abs()).clamp_min(CONFIG['sigma_min'])
     moving = speed.abs() >= CONFIG['moving_threshold']
     displacement = (frame['delta_world'][:, :2] * frame['direction_xy']).sum(-1)
+    displacement = torch.where(frame['route_enabled'],
+                               frame['delta_world'][:, 0] * speed.sign(), displacement)
     ratio = displacement / (DT * speed.abs().clamp_min(CONFIG['moving_threshold']))
     support = frame['reward_contact'].any(-1)
     holding = frame['hold_phase'] & (command == 0).all(-1)
@@ -189,6 +223,11 @@ def compute_reward(frame, history=None):
     att_gate = torch.exp(-(att_err / 6.).square())
     pose_gate = height_gate * att_gate
     hold_pose = pose_gate * holding
+    # On rough ground keep an incentive to plant the missing foot even when
+    # the changing support plane temporarily reduces the posture reward.
+    recovery = (1. - pose_gate) * (rough & holding)
+    support_gate = hold_pose + CONFIG['rough_support_floor'] * recovery
+    still_gate = hold_pose + CONFIG['rough_still_floor'] * recovery
     failure = frame['physical_failure']
     omega = frame['body_angular_velocity']
     active = (frame['cruise'] & ~frame['route_enabled'] & ~frame['hold_phase']
@@ -209,11 +248,11 @@ def compute_reward(frame, history=None):
         stand=(holding & frame['stable']).float(),
         ground_tilt=ground_tilt(frame, tilt, holding),
         hold_pose=hold_pose,
-        hold_support=frame['safe_support'].float().mean(-1) * hold_pose,
-        hold_linear=torch.exp(-velocity.square().sum(-1)/.10**2) * hold_pose,
-        hold_angular=torch.exp(-omega.square().sum(-1)/CONFIG['hold_omega']**2) * hold_pose,
-        hold_feet=torch.exp(-(frame['foot_tangent_speed']/CONFIG['hold_tangent']).square()).mean(-1) * hold_pose,
-        hold_joints=torch.exp(-(frame['qdot']/1.5).square()).mean(-1) * hold_pose,
+        hold_support=frame['safe_support'].float().mean(-1) * support_gate,
+        hold_linear=torch.exp(-velocity.square().sum(-1)/.10**2) * still_gate,
+        hold_angular=torch.exp(-omega.square().sum(-1)/CONFIG['hold_omega']**2) * still_gate,
+        hold_feet=torch.exp(-(frame['foot_tangent_speed']/CONFIG['hold_tangent']).square()).mean(-1) * still_gate,
+        hold_joints=torch.exp(-(frame['qdot']/1.5).square()).mean(-1) * still_gate,
         drift=torch.log1p(frame['hold_drift_m']/CONFIG['drift_scale']) * holding,
         slip=(frame['foot_tangent_speed'].square()*frame['reward_contact']).sum(-1),
         vertical_velocity=frame['body_velocity'][:,2].square(),
@@ -225,7 +264,14 @@ def compute_reward(frame, history=None):
         joint_deviation=(frame['q'][:,::3]-frame['q0'][:,::3]).abs().sum(-1),
     )
     raw.update(gait)
+    raw.update(stage_terms(frame, history, holding, ratio, support))
     weighted = weight_terms(raw, active, rough, speed < 0)
+    # One-shot events use absolute amounts. TaskState only emits newly
+    # crossed descent bands, normalized to at most one per flight.
+    first = holding & frame.get('hold_established_now', False) & ~failure
+    weighted['establish'] = CONFIG['establish'] * first.float()
+    band = frame.get('descent_band_reward', 0.) * (frame['route_enabled'] & ~failure)
+    weighted['descent_band'] = CONFIG['descent_band'] * band
     weighted['failure'] = CONFIG['failure'] * failure.float()
     weighted['completion'] = CONFIG['completion'] * (frame['success'] & ~failure).float()
     return torch.stack(list(weighted.values())).sum(0), dict(raw=raw, weighted=weighted)

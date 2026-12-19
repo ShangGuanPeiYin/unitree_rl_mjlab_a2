@@ -626,7 +626,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
     identity=evaluation_identity(checkpoint,manifest,code_sha256,device,policy_identity=policy_identity)
     identity['worker_batch_size']=batch_size
     if check_gait:
-        identity['gait_window'] = 'flat-stop-v2'
+        identity['gait_window'] = 'flat-stop-v3'
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     identity_path=output/'identity.json'
     if identity_path.exists():

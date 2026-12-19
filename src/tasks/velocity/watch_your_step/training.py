@@ -244,6 +244,8 @@ def train(args, monitor=None):
                         continue
                     promoted=curriculum.assess(report,expected)
                     state['curriculum']=curriculum.state_dict()
+                    if promoted:
+                        retention.protect_promotion(state, report, path)
                     if promoted and not curriculum.complete:
                         if len(env.fpm_trace.phases)>=48*40:
                             result=refit_rollout(env,predictor,42+number)

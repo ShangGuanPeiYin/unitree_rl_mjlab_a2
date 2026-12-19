@@ -24,10 +24,52 @@ def gravel_slots(completed_rounds):
 
 
 def fixed_gravel_tier(world):
-    # One quarter at evaluation difficulty, one quarter on intermediate gravel.
-    # The other half retain their individual success-based progression.
-    block = world // 8 % 4
-    return {0: len(GRAVEL_TIERS)-1, 2: 2}.get(block)
+    # At steady state: 4/8 gravel lanes; half of them always see the test
+    # distribution. Keep one intermediate block and three adaptive blocks.
+    block = world // 8 % 8
+    if block % 2 == 0:
+        return len(GRAVEL_TIERS) - 1
+    return 2 if block == 5 else None
+
+
+def stage_quality(record):
+    """Training only. Score the weakest required phase, including noisy holds."""
+    if not record['task_completed'] or record['physical_failure'] or record['timeout']:
+        return 0.
+    scores = []
+    for segment in record['segments']:
+        phase = segment['phase']
+        if phase in ('WALK', 'RESTART'):
+            if f'missing_directional_motion:{phase}' in record['reasons']:
+                return 0.
+            scores.append(min(1., .10 / max(segment.get('rmse_xy', 1.), 1e-6),
+                              .15 / max(segment.get('rmse_yaw', 1.), 1e-6))**2)
+        elif phase in ('HOLD', 'STAND'):
+            n = segment['hold_scored']
+            if not n:
+                return 0.
+            support = min(1., segment['four_support'] / (.90*n))
+            quiet = min(1., .05*n / max(segment['mean_speed_sum'], 1e-6),
+                        .05*n / max(segment['tangent_sum'], 1e-6))
+            established = segment['established_at'] is not None and segment['established_at'] <= 150
+            continuous = established and segment['continuity_failed_at'] is None
+            scores.append(.35*support + .30*quiet + .20*established + .15*continuous)
+    # A nearly successful chain can retain its tier. A whole window of
+    # failures must never promote, even if each misses only one tolerance.
+    return min(min(scores, default=0.), 1. if record['passed'] else .8)
+
+
+def record_gravel_progress(skills, group_id, tier, quality):
+    """One window per (task, command). Ignore in-flight episodes of old tiers."""
+    skill = skills.setdefault(group_id, dict(tier=2, count=0, total=0.))
+    if skill['tier'] != tier:
+        return
+    skill['count'] += 1
+    skill['total'] += quality
+    if skill['count'] >= 64:
+        mean = skill['total'] / skill['count']
+        step = 1 if mean >= .85 else -1 if mean < .65 else 0
+        skill.update(tier=max(0, min(len(GRAVEL_TIERS)-1, tier+step)), count=0, total=0.)
 
 
 def ground_groups(amplitude=0., gravel=False, stops=False):
@@ -91,6 +133,8 @@ def training_groups(level):
                        and g['command'][0] in (-.3, -.5)])
         current.extend([g for g in current if g['command'][0]==-.3])
         current.extend([g for g in current if g['command'][0]==-.5])
+        # A stand episode has no approach, so reserve a second independent slot.
+        current.extend([g for g in current if g['task']=='STAND'])
     return current, review
 
 
@@ -119,7 +163,9 @@ def development_pass(summaries, current):
 def gait_pass(summaries, level):
     if level < GRAVEL_LEVEL:
         return True
-    checks = [row['gait'] for row in summaries.values() if 'gait' in row]
+    # High speeds are retained as regression probes; preserve the original gate.
+    checks = [row['gait'] for row in summaries.values()
+              if 'gait' in row and abs(row['gait']['speed']) == .3]
     return (len(checks) == 2 and {row['speed'] for row in checks} == {-.3, .3}
             and all(row['denominator'] == 20 and 16 <= row['successes'] <= 20
                     and row.get('quality_sum',0.) >= 16.-1e-9 for row in checks))

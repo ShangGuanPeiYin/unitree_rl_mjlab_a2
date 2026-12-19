@@ -39,13 +39,32 @@ class LocalActor(nn.Module):
         return self.mlp[2:](self.mlp[1](hidden))
 
 
+class VelocityAwareCriticNormalizer(CriticNormalizer):
+    """Keep imported moments and resolve different reverse commands in the clipped tail."""
+
+    def forward(self, value):
+        # Current observations contain 45 proprioceptive and 35 privileged
+        # features. Each history frame carries only the proprioceptive prefix.
+        width = value.shape[-1]
+        z = (value - self.mean[:width]) / self.var[:width].sqrt().clamp_min(1e-5)
+        normalized = z.clamp(-5., 5.)
+        # Only command vx (6) and observed vx (45) need more dynamic range.
+        # Keep all |z| <= 5 unchanged, with a bounded extension to +/-6 so
+        # the first PPO rollout can reuse the existing value function.
+        for i in (6, 45):
+            if i < width:
+                x = z[..., i]
+                normalized[..., i] += x.sign() * torch.tanh((x.abs() - 5.).clamp_min(0.) / 4.)
+        return torch.where(self.continuous[:width], normalized, value)
+
+
 class Policy(nn.Module):
     architecture_version = ARCHITECTURE
 
     def __init__(self):
         super().__init__()
         self.actor = LocalActor()
-        self.critic_normalizer = CriticNormalizer()
+        self.critic_normalizer = VelocityAwareCriticNormalizer()
         self.critic_map_encoder = native_map_encoder()
         self.critic_history_encoder = history_encoder()
         self.critic = mlp([211, 512, 256, 128, 1])
@@ -58,8 +77,7 @@ class Policy(nn.Module):
 
     def evaluate(self, obs):
         raw = self.critic_normalizer(torch.cat((obs['proprio'], obs['privileged']), -1))
-        history = ((obs['history'] - self.critic_normalizer.mean[:45]) /
-                   self.critic_normalizer.var[:45].sqrt().clamp_min(1e-5)).clamp(-5, 5)
+        history = self.critic_normalizer(obs['history'])
         z = torch.cat((raw, self.critic_map_encoder(obs['critic_heightmap']),
                        self.critic_history_encoder(history), obs['route_error']), -1)
         hidden = self.critic[0](z) + self.critic_local(obs['foothold_scan'])

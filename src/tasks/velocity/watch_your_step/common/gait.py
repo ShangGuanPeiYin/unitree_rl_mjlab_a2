@@ -9,7 +9,7 @@ WINDOW = range(100, 500)  # 2 s warmup, then 8 s before braking
 
 def gait_case(case):
     return (case['task'] == 'STOP' and case['terrain']['kind'] == 'flat'
-            and abs(case['command'][0]) == .30)
+            and case['command'][0] in (-.5, -.3, .3, .6))
 
 
 def measure_gait(z, feet_z, tangent, support, qdot, rewards):
@@ -40,7 +40,7 @@ def measure_gait(z, feet_z, tangent, support, qdot, rewards):
 
 
 class GaitBatch:
-    """Only the two audited groups retain a window. Store summaries in the case cache."""
+    """Only the audited flat approaches retain a window. Store summaries in the case cache."""
     def __init__(self, cases):
         self.samples = {i: [] for i, case in enumerate(cases) if gait_case(case)}
 

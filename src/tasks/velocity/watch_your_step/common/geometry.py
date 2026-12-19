@@ -274,6 +274,51 @@ class GroundHeights:
     def query(self, local_xy, tiles):
         return _interpolate(local_xy, self.grid, self.heights, tiles)
 
+    def sphere_lift(self, centers, tiles, radius, margin=.001):
+        """Minimum upward translation of all four balls at gravel reset.
+
+        For each terrain triangle maximize h(p) + sqrt(r² - |p - xy|²).
+        The maximizer lies on the face, an edge, or a vertex. The foot radius
+        is less than half a grid spacing, so the four squares incident to
+        the nearest grid vertex cover the entire circular footprint.
+        """
+        d = HF_RESOLUTION
+        if not 0. < radius < d / 2 or margin < 0.:
+            raise ValueError('unsupported foot radius or margin')
+        x, y, z = centers.unbind(-1)
+        x = (x - self.grid.x0) / d
+        y = (y - self.grid.y0) / d
+        col, row = x.round().long(), y.round().long()
+        col = torch.stack((col-1, col-1, col, col), -1).clamp(0, self.heights.shape[-1]-2)
+        row = torch.stack((row-1, row, row-1, row), -1).clamp(0, self.heights.shape[-2]-2)
+        x, y = (x[..., None]-col)*d, (y[..., None]-row)*d
+        ids = tiles[:, None, None]
+        h = self.heights
+        a, b = h[ids, row, col], h[ids, row, col+1]
+        c, e = h[ids, row+1, col], h[ids, row+1, col+1]
+
+        def face(x, y, mid):
+            gx, gy = (mid-a)/d, (e-mid)/d
+            scale = (1+gx.square()+gy.square()).sqrt()
+            u, v = x+radius*gx/scale, y+radius*gy/scale
+            return torch.where((v >= 0) & (u >= v) & (u <= d),
+                               a+gx*x+gy*y+radius*scale, -torch.inf)
+
+        def edge(along, across, start, end, length=d):
+            # In the vertical plane containing the edge, the sphere section
+            # is a circle. Clamping its tangent point also tests the vertices.
+            r2 = radius**2 - across.square()
+            slope = (end-start)/length
+            u = (along+slope*r2.clamp_min(0).sqrt()/(1+slope.square()).sqrt()).clamp(0, length)
+            dz2 = r2-(u-along).square()
+            return torch.where(dz2 >= 0, start+slope*u+dz2.clamp_min(0).sqrt(), -torch.inf)
+
+        diag = math.sqrt(2.)
+        top = torch.stack((face(x,y,b), face(y,x,c),
+                           edge(x,y,a,b), edge(y,x,a,c), edge(y,x-d,b,e), edge(x,y-d,c,e),
+                           edge((x+y)/diag,(y-x)/diag,a,e,d*diag))).amax((0,-1))
+        return (top+margin-z).amax(-1).clamp_min(0.)
+
 
 def query_map(points, t, width=None):
     """Original S1 ideal upper-envelope map, now with true heightfields."""

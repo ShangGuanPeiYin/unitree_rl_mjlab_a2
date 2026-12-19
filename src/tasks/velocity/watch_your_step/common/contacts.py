@@ -102,7 +102,7 @@ class TouchdownEvents:
 
 def reduce_contacts(geom, world, point, normal, force, foot_lookup, nonfoot_lookup,
                     geom_scene, geom_top, geom_hfield, geom_tread, geom_platform,
-                    assigned_scenes, num_links, *, links_only=False):
+                    assigned_scenes, num_links, *, links_only=False, geom_gravel=None):
     b, device = len(assigned_scenes), force.device
     links = torch.zeros(b*num_links, 3, device=device)
     if links_only:
@@ -133,9 +133,13 @@ def reduce_contacts(geom, world, point, normal, force, foot_lookup, nonfoot_look
         idx = world[use]*4+foot[use]
         f.index_add_(0, idx, ff[use])
         found[idx] = True
-        # A hfield has no constant geom_top.  Its actual contact normal rules
-        # out its side/bottom faces.  Boxes keep the original S1 top test.
-        top = use & (nn[:, 2] >= math.cos(math.pi/6)) & (
+        # Gravel facets can reach atan(sqrt(2)*.08/.10) = 48.53 degrees.
+        # Require an upward-facing facet and real upward force. Box rims,
+        # vertical sides and non-gravel scenes retain the original test.
+        facing = nn[:, 2] >= math.cos(math.pi/6)
+        if geom_gravel is not None:
+            facing |= geom_hfield[tg] & geom_gravel[tg] & (nn[:, 2] >= math.cos(math.radians(50)))
+        top = use & facing & (
             geom_hfield[tg] | ((point[:, 2]-geom_top[tg]).abs() <= .005))
         top &= ff[:, 2] > 0
         ti = world[top]*4+foot[top]
@@ -166,17 +170,20 @@ def reduce_contacts(geom, world, point, normal, force, foot_lookup, nonfoot_look
 
 
 class ActualContacts:
-    def __init__(self, sim, geom_scene, geom_top, geom_hfield, geom_tread, geom_platform, device):
+    def __init__(self, sim, geom_scene, geom_top, geom_hfield, geom_tread, geom_platform, device,
+                 geom_gravel=None):
         import warp as wp
         self.sim, self.device = sim, torch.device(device)
         model, data = sim.mj_model, sim.wp_data
         names = [model.geom(i).name or '' for i in range(model.ngeom)]
         self.foot_lookup = torch.full((model.ngeom,), -1, dtype=torch.long, device=device)
+        self.foot_geoms = []
         for k, leg in enumerate(FOOT_ORDER):
             matches = [i for i, name in enumerate(names) if name.endswith(leg+'_foot_collision')]
             if len(matches) != 1:
                 raise ValueError(f'expected exactly one {leg} foot collision')
             self.foot_lookup[matches[0]] = k
+            self.foot_geoms.append(matches[0])
         nonfoot = [i for i, name in enumerate(names) if 'collision' in name and int(self.foot_lookup[i]) < 0]
         bodies = sorted({int(model.geom_bodyid[i]) for i in nonfoot})
         self.link_names = [model.body(i).name for i in bodies]
@@ -189,6 +196,8 @@ class ActualContacts:
         self.geom_scene = torch.as_tensor(geom_scene, dtype=torch.long, device=device)
         self.geom_top = torch.as_tensor(geom_top, dtype=torch.float32, device=device)
         self.geom_hfield = torch.as_tensor(geom_hfield, dtype=torch.bool, device=device)
+        self.geom_gravel = (torch.as_tensor(geom_gravel, dtype=torch.bool, device=device)
+                            if geom_gravel is not None else None)
         self.geom_tread = torch.as_tensor(geom_tread, dtype=torch.long, device=device)
         self.geom_platform = torch.as_tensor(geom_platform, dtype=torch.float32, device=device)
         with wp.ScopedDevice(str(device)):
@@ -232,7 +241,7 @@ class ActualContacts:
         result = reduce_contacts(*raw,
             self.foot_lookup, self.nonfoot_lookup, self.geom_scene, self.geom_top,
             self.geom_hfield, self.geom_tread, self.geom_platform, assigned_scenes, len(self.link_names),
-            links_only=links_only)
+            links_only=links_only, geom_gravel=self.geom_gravel)
         for key, value in result.items():
             setattr(self, key, value)
         if physics_dt is not None:

@@ -25,6 +25,32 @@ def world_to_yaw(v, yaw):
 def contact_severity(force, duration):
     return ((force.norm(dim=-1)>10.)*(1+(duration/.1).clamp(0,1))).sum(-1).clamp(max=4)
 
+
+class GravelPlane:
+    """Footprint-scale orientation, independent of the load on individual stones."""
+    def __init__(self, n, device):
+        self.gradient = torch.zeros(n, 2, device=device)
+
+    def reset(self, ids):
+        self.gradient[ids] = 0.
+
+    def update(self, points, support):
+        # Fit z = ax + by + c to the loaded feet only. Two feet or a nearly
+        # collinear set cannot determine a plane, so retain the last estimate.
+        active = support[..., None]
+        count = support.sum(-1)
+        center = (points*active).sum(1) / count[:, None].clamp_min(1)
+        x, y, z = ((points-center[:, None])*active).unbind(-1)
+        xx, yy, xy = x.square().sum(-1), y.square().sum(-1), (x*y).sum(-1)
+        xz, yz = (x*z).sum(-1), (y*z).sum(-1)
+        det = xx*yy-xy.square()
+        good = (count >= 3) & (det > .01*(xx+yy).square())
+        slope = torch.stack((yy*xz-xy*yz, xx*yz-xy*xz), -1)/det[:, None].clamp_min(1e-10)
+        # About 0.1 s at 50 Hz. Never smooth the support bits themselves.
+        self.gradient = torch.where(good[:, None], self.gradient.lerp(slope, .2), self.gradient)
+        normal = torch.cat((-self.gradient, torch.ones_like(self.gradient[:, :1])), -1)
+        return normal / normal.norm(dim=-1, keepdim=True)
+
 class AirtimeTracker:
     """Completed per-foot swings in seconds. Ignore initial airborne spawns."""
     def __init__(self,num_envs,device='cpu'):

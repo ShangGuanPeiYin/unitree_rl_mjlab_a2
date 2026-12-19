@@ -141,3 +141,69 @@ def test_partial_progress_warning_and_recovery_limit(source):
     assert low['learning_rate']==retention.RECOVERY_LR
     assert not retention.after_update(state,learner,dict(backward_progress_ratio=.8))
     assert not state['retention']['low_progress_rounds']
+
+
+def test_v9_catches_loss_of_one_rough_stop_despite_family_average(source):
+    state,path,_,_,_ = source
+    rows = manifest(5)
+    retention.assess(state,report(rows,path),rows,path)
+    lost = report(rows,path)
+    group = next(r['group_id'] for r in rows if r['terrain']['kind']=='rough'
+                 and not r['terrain'].get('gravel') and r['task']=='STOP' and r['command'][0]==-.3)
+    lost['summaries'][group]['successes'] = 0
+    lost['successes'] -= 20
+    assert retention.ground_rates(lost,rows)['rough:-0.30'] == .875
+    assert retention.assess(state,lost,rows,path) == {'group:'+group:dict(best=1.,actual=0.)}
+
+
+@pytest.mark.parametrize('level,task',[(5,'STOP'),(6,'UP'),(9,'DOWN')])
+def test_v9_protects_gravel_and_stairs_after_promotion(source,level,task):
+    state,path,_,_,_ = source
+    rows = manifest(level)
+    state['curriculum']['level'] = level
+    passed = dict(report(rows,path),level=level,passed=True)
+    retention.assess(state,passed,rows,path)
+    group = next(r['group_id'] for r in rows if r['task']==task
+                 and (level!=5 or r['terrain'].get('gravel')))
+    assert 'group:'+group not in state['retention']['skills']
+    retention.protect_promotion(state,passed,path)
+    state['curriculum']['level'] += 1
+    review = manifest(level+1)
+    regression = dict(report(review,path),level=level+1)
+    regression['summaries'][group]['successes'] = 14
+    regression['successes'] -= 6
+    assert 'group:'+group in retention.assess(state,regression,review,path)
+
+
+def test_v9_high_speed_gait_retained_without_changing_promotion_gate(source):
+    state,path,_,_,_ = source
+    rows = manifest(5)
+    evidence = report(rows,path)
+    group = next(r['group_id'] for r in rows if r['task']=='STOP'
+                 and r['terrain']['kind']=='flat' and r['command'][0]==-.5)
+    gait = dict(speed=-.5,denominator=20,successes=20,quality_sum=19.)
+    evidence['summaries'][group]['gait'] = gait
+    assert not retention.assess(state,evidence,rows,path)
+    gait['quality_sum'] = 13.
+    assert 'gait:-0.50' in retention.assess(state,evidence,rows,path)
+
+
+def test_v9_group_peak_survives_a_better_aggregate_anchor(source):
+    state,path,_,_,_ = source
+    rows = manifest(5)
+    old = report(rows,path)
+    group = next(c['group_id'] for c in rows if c['terrain']['kind']=='rough'
+                 and not c['terrain'].get('gravel') and c['task']=='STOP' and c['command'][0]==-.5)
+    current = next(c['group_id'] for c in rows if c['terrain'].get('gravel'))
+    old['summaries'][current]['successes'] = 10
+    old['successes'] -= 10
+    retention.assess(state,old,rows,path)
+    better = report(rows,path)
+    better['summaries'][group]['successes'] = 16
+    better['successes'] -= 4
+    assert not retention.assess(state,better,rows,path)
+    assert state['retention']['anchor']['successes'] == better['successes']
+    assert state['retention']['skills']['group:'+group] == 1.
+    better['summaries'][group]['successes'] = 13
+    better['successes'] -= 3
+    assert 'group:'+group in retention.assess(state,better,rows,path)

@@ -16,7 +16,7 @@ from .contacts import ActualContacts, FOOT_ORDER, TouchdownEvents
 
 DT, PHYSICS_DT = .02, .005
 from .tasks import TaskState, MOVING_PHASES, PHASES
-from .physical_utils import contact_severity, world_to_yaw, yaw_to_world
+from .physical_utils import GravelPlane, contact_severity, world_to_yaw, yaw_to_world
 from .contact_filter import ContactFilter
 from .map import HeightMap, CONTROL_DT, HEIGHT_SCALE, MAP_REFRESH_STEPS
 
@@ -132,6 +132,17 @@ class PhysicalEnvironment:
         if (all(t.kind in ('flat','rough','slope') for t in self.terrains)
                 and any(t.kind != 'flat' for t in self.terrains)):
             self.ground = geometry.GroundHeights(self.terrains, self.device)
+        gravel_ids = [i for i,t in enumerate(self.terrains) if t.kind == 'rough' and t.gravel]
+        self.gravel_index = torch.full((len(self.terrains),), -1, dtype=torch.long, device=device)
+        self.gravel_grid = self.ground
+        if gravel_ids:
+            # In mixed route batches only the gravel tiles share the same grid.
+            if self.ground is None:
+                self.gravel_grid = geometry.GroundHeights([self.terrains[i] for i in gravel_ids], self.device)
+            self.gravel_index[gravel_ids] = (torch.arange(len(gravel_ids), device=device)
+                                             if self.ground is None else torch.tensor(gravel_ids, device=device))
+        self.gravel_plane = GravelPlane(self.num_envs, device) if gravel_ids else None
+        self.spawn_lift_m = torch.zeros(self.num_envs, device=device)
         self._terrain_ids = {t: i for i, t in enumerate(self.terrains)}
         self._origins = geometry.atlas_origins(self.terrains)
         self.origins = torch.as_tensor(self._origins, dtype=torch.float32, device=device)
@@ -164,7 +175,7 @@ class PhysicalEnvironment:
         self.terminal_done = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.terminal_records = {}
         self.contact_state = {k: torch.zeros(self.num_envs, 4, device=self.device, dtype=torch.bool)
-                              for k in ('contact_raw', 'reward_contact', 'safe_support')}
+                              for k in ('contact_raw', 'reward_contact', 'safe_support', 'touchdown')}
         self.history_cache = ProprioHistory(self.num_envs, self.device)
         self.map_cache = EnvironmentHeightMap(self.num_envs, self.device, self.query_surface)
         self._observation = None
@@ -190,6 +201,7 @@ class PhysicalEnvironment:
         scene = np.full(model.ngeom, -1, dtype=np.int64)
         top = np.zeros(model.ngeom)
         hfield = np.zeros(model.ngeom, dtype=bool)
+        gravel = np.zeros(model.ngeom, dtype=bool)
         tread = np.full(model.ngeom, -1, dtype=np.int64)
         platform = np.zeros(model.ngeom)
         self.platform_geom, self.primitive_geom, self.heightfield_geom = {}, {}, {}
@@ -213,6 +225,7 @@ class PhysicalEnvironment:
                 expected = np.asarray(((hf.x0+hf.x1)/2, (hf.y0+hf.y1)/2, minimum))+self._origins[tid]
                 gid = locate(mujoco.mjtGeom.mjGEOM_HFIELD, expected)
                 scene[gid], hfield[gid], tread[gid] = tid, True, 0
+                gravel[gid] = t.kind == 'rough' and t.gravel
                 self.heightfield_geom[tid] = gid
                 hid = int(model.geom_dataid[gid])
                 expected_size = ((hf.x1-hf.x0)/2, (hf.y1-hf.y0)/2,
@@ -229,7 +242,30 @@ class PhysicalEnvironment:
             self._terrain_hashes[str(tid)] = evidence
         if int((model.geom_bodyid == terrain_body).sum()) != int((scene >= 0).sum()):
             raise RuntimeError('unaccounted collision geometry')
-        self.contacts = ActualContacts(self.sim, scene, top, hfield, tread, platform, self.device)
+        self.contacts = ActualContacts(self.sim, scene, top, hfield, tread, platform, self.device,
+                                       gravel if gravel.any() else None)
+        feet = self.contacts.foot_geoms
+        self.foot_radius = float(model.geom_size[feet[0], 0])
+        if (not np.all(model.geom_type[feet] == mujoco.mjtGeom.mjGEOM_SPHERE)
+                or not np.allclose(model.geom_size[feet, 0], self.foot_radius)):
+            raise ValueError('gravel reset requires equal spherical foot collisions')
+        self.foot_geoms = torch.tensor(feet, dtype=torch.long, device=self.device)
+
+    def _lift_gravel(self, ids, rows, root):
+        # Evaluate the actual joint offsets and root pose before the first
+        # contact solve. No physical time or controller history is consumed.
+        import mujoco_warp as mjw
+        import warp as wp
+        with wp.ScopedDevice(self.sim.wp_device):
+            mjw.kinematics(self.sim.wp_model, self.sim.wp_data)
+        worlds = ids[rows]
+        tiles = self.tile_ids[worlds]
+        xyz = wp.to_torch(self.sim.wp_data.geom_xpos)[worlds[:, None], self.foot_geoms]
+        centers = xyz-self.origins[tiles, None]
+        lift = self.gravel_grid.sphere_lift(centers, self.gravel_index[tiles], self.foot_radius)
+        self.spawn_lift_m[worlds] = lift
+        root[rows, 2] += lift
+        self.robot.write_root_state_to_sim(root[rows], worlds)
 
 
     def _reset_ids(self, ids):
@@ -244,12 +280,15 @@ class PhysicalEnvironment:
         joint = self.robot.data.default_joint_pos[ids].clone()
         tids, widths, xy, clearances, yaws, offsets, commands, requests = ([] for _ in range(8))
         initial_seeds, terrain_seeds, pool_indices = [], [], []
+        gravel_rows = []
         for j, i in enumerate(ids.tolist()):
             case = self._new_case(i)
             terrain = geometry.terrain_from_case(case, canonical_width=True)
             if terrain not in self._terrain_ids:
                 raise ValueError(f'case has an uncompiled collision terrain {terrain}')
             tid = self._terrain_ids[terrain]
+            if terrain.kind == 'rough' and terrain.gravel:
+                gravel_rows.append(j)
             tids.append(tid)
             self.current_cases[i] = case
             seed = int(case.get('seed', 0))
@@ -293,6 +332,11 @@ class PhysicalEnvironment:
                 geometry.update_platform_width(self.sim.model, chosen, gid, self.widths[chosen])
         self.robot.write_root_state_to_sim(root, ids)
         self.robot.write_joint_state_to_sim(joint, torch.zeros_like(joint), env_ids=ids)
+        self.spawn_lift_m[ids] = 0.
+        if self.gravel_plane is not None:
+            self.gravel_plane.reset(ids)
+        if gravel_rows:
+            self._lift_gravel(ids, torch.tensor(gravel_rows, device=self.device), root)
         self.contacts.reset(ids); self.filter.reset(ids)
         self.touchdowns.reset(ids)
         for value in self.contact_state.values():
@@ -564,15 +608,31 @@ class PhysicalEnvironment:
                          (points[..., 1].abs() <= self.widths[mask, None]/2-.042))
                 top_condition[mask] = (inset.all(-1) & (feet_local[mask, :, 2]-.032 >= high-.02).all(-1) &
                                        ((self.contacts.platform_force[mask] > 5.).sum(-1) >= 2))
+                stair_x = terrain.folded_x(points[..., 0])
                 foot_stairs[mask] = (foot_valid[mask] & (foot_h[mask] > 0) & (foot_h[mask] <= high) &
-                                    (points[..., 0] >= 0) & (points[..., 0] < f))
+                                     (stair_x >= 0) & (stair_x < f))
         self.contact_state = self.filter.update(self.contacts.foot_force, self.contacts.upward, inside)
+        if not self.grading:
+            events = {key: torch.cat([event[key] for event in touchdown_events])
+                      for key in touchdown_events[0]}
+            fired = torch.zeros_like(inside)
+            fired[events['world'], events['foot']] = True
+            self.contact_state['touchdown'] = fired
         upward = self.contacts.upward
         supported = upward > 5.
         weights = torch.where(supported, upward, 0.)
         normal_sum = (self.contacts.normal*weights[..., None]).sum(1)
         contact_normal = normal_sum/normal_sum.norm(dim=-1, keepdim=True).clamp_min(1e-9)
         normal = torch.where((weights.sum(-1) > 5.)[:, None], contact_normal, query_normal)
+        gravel = self.gravel_index[self.tile_ids] >= 0
+        if self.gravel_plane is not None:
+            terrain_normal = self.gravel_plane.update(self.contacts.point-origin[:, None],
+                                                       self.contact_state['safe_support'])
+            normal = torch.where(gravel[:, None], terrain_normal, normal)
+        diagnostics = dict(raw_upward=self.contacts.foot_force[..., 2].clone(),
+                           upward=upward.clone(), contact_raw=self.contact_state['contact_raw'].clone(),
+                           safe_support=self.contact_state['safe_support'].clone(),
+                           normal=self.contacts.normal.clone(), support_plane=normal)
         anchor = (self.contacts.point*weights[..., None]).sum(1)/weights.sum(-1).clamp_min(1e-9)[:, None]
         fallback = d.root_link_pos_w.clone(); fallback[:, 2] = base_h
         anchor = torch.where((weights.sum(-1) > 5.)[:, None], anchor, fallback)
@@ -612,7 +672,7 @@ class PhysicalEnvironment:
         rows = frame_rows(frame, self.num_envs, pack=self.grading)
         episodes, tops, bottoms, stops, dones, failures, timeouts, successes = [], [], [], [], [], [], [], []
         commands, requests, task_completions = [], [], []
-        band_rewards = None
+        band_rewards = [] if need_reward else None
         for i, state in enumerate(self.states):
             if rows[i]['padding']:
                 tops.append(False); bottoms.append(False); stops.append(False); dones.append(False)
@@ -641,7 +701,7 @@ class PhysicalEnvironment:
         self.g_level = approach_level.float()
         if not need_reward:
             self._build_observation(True)
-            return self.observe(), None, self.terminal_done, dict(grading_rows=rows)
+            return self.observe(), None, self.terminal_done, dict(grading_rows=rows, contact_diagnostics=diagnostics)
         failure, success = tensor(failures), tensor(successes)
         top, bottom, stop = tensor(tops), tensor(bottoms), tensor(stops)
         hard = torch.as_tensor(self.sim.mj_model.jnt_range[self.robot.indexing.joint_ids.cpu().numpy()],
@@ -664,7 +724,9 @@ class PhysicalEnvironment:
             new_pitch_level=(~torch.tensor([p in ('CLIMB', 'DOWN') for p in phase], device=self.device)).float(),
             plane_gravity=plane_gravity, normal_velocity=(d.root_link_lin_vel_w*normal).sum(-1),
             hold_phase=hold_phase, climb_phase=climb, landing_height=landing_height, landing_valid=landing_valid,
-            contact_density=density)
+            contact_density=density, gravel=gravel,
+            restart_phase=tensor([p == 'RESTART' for p in phase]), decel_phase=tensor([p == 'DECEL' for p in phase]),
+            descent_band_reward=torch.tensor(band_rewards, device=self.device))
         reward_frame.update(pre_action_xy=before_position[:, :2], physical_failure=physical_failure & ~padding,
             torque=self.sim.data.qfrc_actuator[:, self.robot.indexing.joint_v_adr][:, self.joint_ids],
             undesired_contact=body_hit | undesired,
@@ -676,7 +738,7 @@ class PhysicalEnvironment:
         self._build_observation(True)
         if self.grading:
             return self.observe(), reward, self.terminal_done, dict(
-                grading_rows=rows, reward_terms=terms, qdot=reward_frame['qdot'])
+                grading_rows=rows, reward_terms=terms, qdot=reward_frame['qdot'], contact_diagnostics=diagnostics)
         frame.update(top_event=top, bottom_event=bottom, failure=failure, timeout=tensor(timeouts),
                      physical_failure=physical_failure & ~padding, task_completed=tensor(task_completions),
                      support_band_index=torch.tensor([s.band_next-1 for s in self.states], device=self.device))
@@ -686,8 +748,8 @@ class PhysicalEnvironment:
                     success=success, failure=failure, timeout=tensor(timeouts), physical_samples=self.num_envs,
                     reward_terms=terms, hold_drift_m=reward_frame['hold_drift_m'],
                     qdot=reward_frame['qdot'])
-        info['touchdown_events'] = {key: torch.cat([event[key] for event in touchdown_events])
-                                    for key in touchdown_events[0]}
+        info['touchdown_events'] = events
+        info['contact_diagnostics'] = diagnostics
         info['fpm_done'] = done.clone()
         if self.auto_reset and bool(done.any()):
             self._reset_ids(done.nonzero().flatten())

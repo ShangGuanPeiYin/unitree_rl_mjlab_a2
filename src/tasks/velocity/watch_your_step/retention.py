@@ -1,4 +1,4 @@
-"""Protect previously learned ground commands using complete development reports."""
+"""Protect mastered terrain/command groups and gait using complete development reports."""
 import json
 from collections import Counter
 from pathlib import Path
@@ -7,7 +7,7 @@ import torch
 
 from .common import cases
 from .common.checkpoint import sha256
-from .curriculum import GRAVEL_LEVEL, manifest
+from .curriculum import GRAVEL_LEVEL, manifest, lesson_groups
 from .runtime import save_checkpoint
 
 
@@ -36,6 +36,37 @@ def ground_rates(report, expected):
             wins[key] += row['successes']
             counts[key] += row['denominator']
     return {key: wins[key]/count for key, count in counts.items()}
+
+
+def skill_rates(report, level, *, include_current=False):
+    """Compare independent groups, including stairs after their promotion.
+
+    Keep per-speed flat gait quality measurements distinct from the
+    task success bit. Never baseline an unmastered group in the current lesson.
+    """
+    active = set() if include_current else {g['group_id'] for g in lesson_groups(level)}
+    rates = {}
+    for gid, row in report['summaries'].items():
+        if gid not in active:
+            rates['group:'+gid] = row['successes'] / row['denominator']
+        if 'gait' in row:
+            gait = row['gait']
+            if gait['denominator'] != 20 or not 0 <= gait['quality_sum'] <= 20:
+                raise ValueError('invalid gait retention evidence')
+            rates[f"gait:{gait['speed']:+.2f}"] = min(gait['successes'],gait['quality_sum']) / 20
+    return rates
+
+
+def protect_promotion(state, report, path):
+    # Always preserve the exact pair that passed. A subsequent predictor
+    # refit may change it, and a later lesson can have more total cases.
+    guard = state.get('retention')
+    if guard is not None and report['level'] >= GRAVEL_LEVEL:
+        if not report['passed'] or not report['gait_passed'] or report['checkpoint_sha256'] != sha256(path):
+            raise ValueError('promotion requires a verified passing pair')
+        promoted = skill_rates(report, report['level'], include_current=True)
+        guard['skills'] = {k:max(v,guard['skills'].get(k,0.)) for k,v in promoted.items()}
+        guard['anchor'] = _anchor(path,report,state['round'])
 
 
 def _verify_report(report, expected, digest, level):
@@ -81,7 +112,8 @@ def seed_from_parent(parent, out, saved, state, policy, predictor, learner):
     if min(rates.values()) >= .90 and report['gait_passed']:
         # Capture the new reward version's clean Adam state on a reward migration.
         path = save_checkpoint(out/'protected', policy, predictor, learner, state)
-        state['retention'] = dict(best=rates, anchor=_anchor(path, report, number), strikes=0)
+        state['retention'] = dict(best=rates, anchor=_anchor(path, report, number), strikes=0,
+                                  skills=skill_rates(report,level))
 
 
 def assess(state, report, expected, path):
@@ -101,13 +133,26 @@ def assess(state, report, expected, path):
         raise ValueError('retention command buckets changed')
     dropped = {k:dict(best=best[k], actual=v) for k,v in rates.items()
                if best[k]-v >= MAX_DROP-1e-9}
+    current = skill_rates(report,level)
+    skills = guard.setdefault('skills',current)
+    if not skills.keys() <= current.keys():
+        raise ValueError('missing protected task or gait group')
+    for key, ref in skills.items():
+        # 20 trials per group: tolerate a few misses. Recover a collapse
+        # even when the larger family of terrain/speed trials still passes.
+        if current[key] < .8 and ref-current[key] >= .20-1e-9:
+            dropped[key] = dict(best=ref, actual=current[key])
     if dropped:
         guard['strikes'] += 1
         return dropped
     guard['strikes'] = 0
     guard['best'] = {k:max(best[k],v) for k,v in rates.items()}
     prior = guard['anchor']
+    # Moving the restorable anchor must not ratchet down previously measured
+    # performance or forget a single high-speed gait probe.
+    guard['skills'] = {k:max(v,skills.get(k,0.)) for k,v in current.items()}
     if (report['gait_passed'] and all(v >= best[k]-.05-1e-9 for k,v in rates.items())
+            and all(current[k] >= min(.8,ref) for k,ref in skills.items())
             and (level, report['successes']) > (prior['level'], prior['successes'])):
         guard['anchor'] = _anchor(path, report, state['round'])
     return {}
