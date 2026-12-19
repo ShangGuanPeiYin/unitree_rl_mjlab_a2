@@ -7,7 +7,7 @@ from ..p3.rewards import landing, motion_window
 from ..v07.events import euler_heading
 from ..v10.spec import DT
 from .course import ASCEND, DESCEND, ROLES, references, sample, summarize
-from .rewards import reward, similarity, step_events, support_pattern
+from .rewards import FootCadence, reward, similarity, step_events, support_pattern
 
 
 class P4Env(MobilityEnv):
@@ -16,6 +16,7 @@ class P4Env(MobilityEnv):
     summarize = staticmethod(summarize)
 
     def __init__(self, stage, config, num_envs, seed=42, device='cuda:0'):
+        self.cadence = FootCadence(num_envs, device) if 'cadence' in config else None
         self.bank = references(config, stage, device)
         self.limits = config['gates'][stage['gate']]
         names = ('frames', 'diag', 'under', 'hits', 'previous_hit', 'pair', 'last_switch',
@@ -37,6 +38,8 @@ class P4Env(MobilityEnv):
             self.substeps[2] += .25 * hit
 
     def _spawn(self, ids):
+        if self.cadence is not None:
+            self.cadence.reset(ids)
         u = torch.rand(len(ids), 8, generator=self.generator, device=self.device)
         role, tile, cmd = sample(self.config, self.stage, u, self.probing)
         self.role[ids], self.tile_ids[ids], self.command[ids] = role, tile, cmd
@@ -168,6 +171,9 @@ class P4Env(MobilityEnv):
             gravity, pitch, vz, actual-previous, data.joint_vel[:, self.joint_ids], slip,
             y, yaw, torch.where(up, vx, -vx), match, diagonal, under, hit, new_hit,
             switched, good, skipped, margin, landed, quality, physical | timeout)
+        if self.cadence is not None:
+            rewards -= self.cadence.update((tops > 5) & valid, flight | crest, self.age,
+                                           self.command[:, 0], self.config['cadence'])
         if not torch.isfinite(rewards).all():
             raise FloatingPointError('nonfinite P4 rewards')
         self.errors += torch.stack((error, yaw_error), 1) * (self.age > 50)[:, None]
@@ -187,6 +193,8 @@ class P4Env(MobilityEnv):
                       rmse=rmse[:, 0], yaw_rmse=rmse[:, 1], duration=self.age[ids], drift=drift)
         for key in ('hits', 'switches', 'margin', 'peak_ratio', 'dip', 'peak_vz'):
             report[key] = s[key][ids]
+        if self.cadence is not None:
+            report.update({k: v[ids] for k, v in self.cadence.stats.items()})
         self._build_observation(True)
         if len(ids):
             self._reset_ids(ids)

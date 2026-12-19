@@ -105,3 +105,46 @@ def reward(cfg, command, stair, mid, flight, crest, velocity, angular, gravity, 
         events += cfg['touchdown'] * good * (margin / .04).clamp(0, 1) * (1-under)
     total = DT * (rate + stair*route) + torch.where(failed, -cfg['failure'], stair*events)
     return total, error, yaw_error
+
+
+class FootCadence:
+    """Count complete same-foot strides. Confirm both edges for two ticks."""
+    def __init__(self, n, device):
+        self.previous = torch.zeros(n, 4, dtype=torch.bool, device=device)
+        self.loaded = torch.zeros_like(self.previous)
+        self.landing = torch.full((n, 4), -1, dtype=torch.long, device=device)
+        self.lift = torch.full_like(self.landing, -1)
+        self.stats = {k: torch.zeros(n, device=device) for k in
+                      ('cycles', 'stride_s', 'swing_s', 'short_cycles', 'cadence_cost')}
+
+    def reset(self, ids):
+        self.previous[ids] = self.loaded[ids] = False
+        self.landing[ids] = self.lift[ids] = -1
+        for counter in self.stats.values():
+            counter[ids] = 0
+
+    def update(self, raw, active, age, speed, cfg):
+        now = age[:, None]
+        confirmed = raw == self.previous
+        touch = confirmed & raw & ~self.loaded
+        leave = confirmed & ~raw & self.loaded
+        self.previous.copy_(raw)
+        self.loaded = torch.where(confirmed, raw, self.loaded)
+        self.lift = torch.where(leave, now, self.lift)
+        cycle = touch & (self.landing >= 0) & (self.lift > self.landing) & active[:, None]
+        duration = (now - self.landing) * DT
+        swing = (now - self.lift) * DT
+        stance = (self.lift - self.landing) * DT
+        self.landing = torch.where(touch, now, self.landing)
+        # One-sided soft limits adapt to speed. No credit for waiting or extra steps.
+        limit = (cfg['stride_m'] / speed.abs().clamp_min(.1)).clamp(
+            cfg['min_s'], cfg['max_s'])[:, None]
+        short = (limit - duration - 1e-6).relu() / limit
+        brief = (1 - swing / (limit * .38)).relu() + (1 - stance / (limit * .42)).relu()
+        cost = cfg['weight'] * ((short + .5 * brief) * cycle).sum(1) / 4
+        self.stats['cycles'] += cycle.sum(1)
+        self.stats['stride_s'] += (duration * cycle).sum(1)
+        self.stats['swing_s'] += (swing * cycle).sum(1)
+        self.stats['short_cycles'] += ((short > 0) & cycle).sum(1)
+        self.stats['cadence_cost'] += cost
+        return cost

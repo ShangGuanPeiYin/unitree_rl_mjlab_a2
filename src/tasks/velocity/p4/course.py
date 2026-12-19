@@ -23,7 +23,14 @@ def load_course(path=DEFAULT):
     if not (0 < cfg['flat_limits']['velocity_rmse'] <= cfg['transfer']['promotion_velocity_rmse']
             and 3 <= cfg['flat_seconds'] <= 6 and cfg['eval_interval'] > 0):
         raise ValueError('invalid P4 flat limits')
-    if any(not math.isfinite(v) or v <= 0 for v in cfg['rewards'].values()):
+    if 'cadence' in cfg:
+        c = cfg['cadence']
+        if (set(c) != {'stride_m', 'min_s', 'max_s', 'weight'}
+                or any(not math.isfinite(v) or v <= 0 for v in c.values())
+                or c['min_s'] > c['max_s'] or cfg['rewards']['switch'] != 0):
+            raise ValueError('invalid cadence settings or per-switch bonus')
+    if any(not math.isfinite(v) or v < 0 or (v == 0 and k != 'switch')
+           for k, v in cfg['rewards'].items()):
         raise ValueError('invalid reward weight')
     for gate in cfg['gates'].values():
         if (not 0 < gate['clean'] <= gate['complete'] <= 1 or
@@ -118,6 +125,16 @@ def summarize(reports):
                 for key in ('progress', 'sequence', 'diagonal', 'under', 'hits', 'switches',
                             'margin', 'peak_vz', 'similarity'):
                     group[key] = float(table[key][selected].float().mean())
+                if 'cycles' in table:
+                    cycles = int(table['cycles'][selected].sum())
+                    group['cycles'] = cycles
+                    group['cadence_cost'] = float(table['cadence_cost'][selected].mean())
+                    if cycles:
+                        duration = float(table['stride_s'][selected].sum())
+                        group['stride_hz'] = cycles / duration
+                        group['swing_s'] = float(table['swing_s'][selected].sum()) / cycles
+                        group['stance_s'] = duration / cycles - group['swing_s']
+                        group['short_fraction'] = float(table['short_cycles'][selected].sum()) / cycles
                 if idx == ASCEND:
                     crossed = selected & table['crossed']
                     group['crossed'] = int(crossed.sum())

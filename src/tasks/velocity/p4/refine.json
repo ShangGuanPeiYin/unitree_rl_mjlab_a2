@@ -31,6 +31,7 @@
       0.24
     ]
   },
+  "cadence": {"stride_m": 0.20, "min_s": 0.40, "max_s": 0.56, "weight": 0.65},
   "rewards": {
     "velocity": 2.5,
     "yaw": 1.2,
@@ -48,7 +49,7 @@
     "contact": 1.1,
     "pitch": 1.8,
     "diagonal": 2.2,
-    "switch": 0.18,
+    "switch": 0.0,
     "unsupported": 6.0,
     "collision": 0.75,
     "impact": 1.0,

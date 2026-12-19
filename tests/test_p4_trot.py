@@ -180,3 +180,34 @@ def test_refinement_freezes_output_across_ppo_updates(monkeypatch):
     model.set_phase('P1')
     assert not any(p.requires_grad for p in model.ascent.mlp[-1].parameters())
     assert model.ascent.mlp[0].weight.requires_grad and model.actor.mlp[-1].weight.requires_grad
+
+
+def test_cadence_speed_phase_debounce_and_reset():
+    from src.tasks.velocity.p4.rewards import FootCadence
+    cfg = json.loads(DEFAULT.with_name('refine.json').read_text())
+    assert cfg['rewards']['switch'] == 0
+    state = FootCadence(6, 'cpu')
+    speeds = torch.tensor([.5, -.2, .5, .5, .5, .5])
+    active = torch.tensor([True]*5 + [False])
+    costs = torch.zeros(6)
+    for t in range(22):
+        raw = torch.tensor([t < 10 or t >= 20, t < 10 or t >= 20,
+                            t < 17 or t >= 20, t != 9, t < 5 or t >= 10,
+                            t < 5 or t >= 10])
+        costs += state.update(raw[:, None].expand(-1, 4), active, torch.full((6,), t),
+                              speeds, cfg['cadence'])
+    assert costs[0] == costs[3] == costs[5] == 0
+    assert costs[1] > 0 and costs[2] > 0 and costs[4] > costs[1]
+    assert state.stats['cycles'].tolist() == [4,4,4,0,4,0]
+    state.reset(torch.tensor([0, 2]))
+    assert state.stats['cycles'].tolist() == [0,4,0,0,4,0]
+    assert (state.landing[0] == -1).all() and not state.loaded[0].any()
+
+
+def test_cadence_requires_no_switch_bonus(tmp_path):
+    cfg = json.loads(DEFAULT.with_name('refine.json').read_text())
+    cfg['rewards']['switch'] = .1
+    path = tmp_path/'invalid.json'
+    path.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match='cadence'):
+        load_course(path)
