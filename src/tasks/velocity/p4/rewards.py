@@ -63,6 +63,19 @@ def crest_penalty(cfg, vx, command, pitch, pitch_rate):
             + cfg['crest_rate']*(pitch_rate.abs() - .65).relu().square().clamp_max(9))
 
 
+def refinement_rate(cfg, command, forward_speed, mid, crest, diagonal, under):
+    # Reward controlled travel locally. Do not pay for standing at the lip.
+    speed = command[:, 0].abs()
+    moving = (forward_speed / .18).clamp(0., 1.)
+    error = (forward_speed - speed).square()
+    smooth = cfg['braking'] * (torch.exp(-error / .012) * moving - .5)
+    # Backing down at twice the requested speed should lose the gait bonus.
+    descending = mid & (command[:, 0] < 0)
+    excess = (forward_speed - speed - .08).relu().clamp_max(1.)
+    gait = cfg['gait'] * (moving * diagonal * (1-under) - 3*excess.square())
+    return crest * smooth + descending * gait
+
+
 def reward(cfg, command, stair, mid, flight, crest, velocity, angular, gravity, pitch, vz,
            delta_action, qdot, slip, y, yaw, forward_speed, match, diagonal, under,
            hit, new_hit, switched, good, skipped, margin, landed, quality, failed):
@@ -87,5 +100,8 @@ def reward(cfg, command, stair, mid, flight, crest, velocity, angular, gravity, 
     events = (cfg['step']*good/4 - cfg['skip']*skipped/4 - cfg['edge']*(1-margin/.04).relu()
               + cfg['switch']*switched*moving - cfg['collision']*new_hit
               + cfg['finish']*landed + cfg['quality']*quality)
+    if 'braking' in cfg:
+        route += refinement_rate(cfg, command, forward_speed, mid, crest, diagonal, under)
+        events += cfg['touchdown'] * good * (margin / .04).clamp(0, 1) * (1-under)
     total = DT * (rate + stair*route) + torch.where(failed, -cfg['failure'], stair*events)
     return total, error, yaw_error

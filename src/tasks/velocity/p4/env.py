@@ -58,6 +58,9 @@ class P4Env(MobilityEnv):
             v[ids] = .1 if k == 'margin' else 0.
         distance = torch.where(up, .2*n + self.stage['post'] - x, x + .65)
         seconds = distance/cmd[:, 0].abs().clamp_min(.15) + 6
+        if self.config.get('refine'):
+            # Reserve the MPC crossing time independently of the approach speed.
+            seconds += .2*n * (1/.22 - 1/cmd[:, 0].abs().clamp_min(.15)).relu()
         self.deadline[ids] = torch.where(up | down, (seconds/DT).ceil().long(), self.flat_steps)
         return root
 

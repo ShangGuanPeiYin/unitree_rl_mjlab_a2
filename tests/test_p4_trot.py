@@ -159,3 +159,24 @@ def test_best_prefers_smoother_crest_even_before_clean_pass():
     up.update(peak_ratio=1.8, dip=7., exit_rmse=.21)
     new = assess(dict(tasks=tasks), cfg, stage, final=False)
     assert not new['passed'] and new['score'] > old['score']
+
+
+def test_refinement_controls_crest_and_reverse_rush():
+    from src.tasks.velocity.p4.rewards import refinement_rate
+    cfg = json.loads(DEFAULT.with_name('refine.json').read_text())
+    assert cfg['stages'][0]['levels'] == [5] and cfg['stages'][0]['rise'] == .2
+    assert cfg['gates']['final'] == course()['gates']['final']
+    c = torch.tensor([[.5,0,0]]*3 + [[-.2,0,0]]*2)
+    up = c[:, 0] > 0
+    v = torch.tensor([.5,.9,0.,.2,.8])
+    rate = refinement_rate(cfg['rewards'], c, v, ~up, up, torch.ones_like(v), torch.zeros_like(v))
+    assert rate[0] > rate[1] and rate[0] > rate[2] and rate[3] > rate[4]
+
+
+def test_refinement_freezes_output_across_ppo_updates(monkeypatch):
+    monkeypatch.setattr('src.tasks.velocity.p3.model.BlindTeacher', torch.nn.Identity)
+    model = P4Model(None)
+    model.freeze_output = True
+    model.set_phase('P1')
+    assert not any(p.requires_grad for p in model.ascent.mlp[-1].parameters())
+    assert model.ascent.mlp[0].weight.requires_grad and model.actor.mlp[-1].weight.requires_grad

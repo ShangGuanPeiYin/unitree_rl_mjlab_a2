@@ -154,7 +154,8 @@ def assess(report, cfg, stage, *, final):
                 + .2*smoothness)
     score = (.25*complete + .25*quality + .4*sum(map(merit, groups))/len(groups)
              + .10*(strict if final else promotion))
-    return dict(score=score, flat_min=strict, promotion_flat_min=promotion,
+    ascent = min(g['success']/g['episodes'] for g in tasks['ascend']['by_level'].values())
+    return dict(score=score, ascent_min=ascent, flat_min=strict, promotion_flat_min=promotion,
                 complete_min=complete, quality_min=quality, strict_passed=stairs and strict >= floor,
                 passed=stairs and (strict if final else promotion) >= floor,
                 gate='final' if final else 'promotion')

@@ -189,6 +189,11 @@ def train(args, profile=None):
     source = _load(args.checkpoint)
     warm = source['schema'] == SCHEMA
     transfer = cfg.get('transfer')
+    refine = bool(profile and cfg.get('refine'))
+    if refine:
+        warm = source['schema'] == schema
+        if not warm:
+            raise ValueError('refinement requires an existing P4 checkpoint')
     if profile and not warm:
         raise ValueError('P4 requires a P3 parent')
     if source['schema'] != P2_SCHEMA and not warm:
@@ -211,7 +216,13 @@ def train(args, profile=None):
             raise FileExistsError('use a new directory or --resume')
         atomic_json(out/'manifest.json', manifest)
     run_id = sha256(out/'manifest.json')
-    if profile:
+    if refine:
+        model = profile.P4Model(None)
+        model.load_state_dict(source['model'], strict=True)
+        model.freeze_output = True
+        model.set_phase('P1')
+        model.cuda()
+    elif profile:
         model = profile.P4Model(source['model']).cuda()
     else:
         model = P3Model(None if warm else source['model']).cuda()
@@ -263,11 +274,17 @@ def train(args, profile=None):
                 metric = report['score']
                 best_so_far = progress['best']
                 passed = report.get('passed', False)
-                if best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score']):
+                regression = (refine and best_so_far is not None and
+                              (report['ascent_min'] < best_so_far['ascent_min'] - .08
+                               or report['promotion_flat_min'] < best_so_far['promotion_flat_min'] - .08))
+                if not regression and (best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score'])):
                     progress['best'] = dict(round=number, score=metric, passed=passed)
                     _save(best, dict(schema=schema, run_id=run_id, stage=name, round=number,
                                      score=metric, model=model.state_dict()))
-                elif (metric < best_so_far['score'] - .08 or (best_so_far['passed'] and not passed)) and progress['rollbacks'] < 2:
+                    if refine:
+                        for key in ('ascent_min', 'promotion_flat_min'):
+                            progress['best'][key] = report[key]
+                elif (regression or metric < best_so_far['score'] - .08 or (best_so_far['passed'] and not passed)) and progress['rollbacks'] < 2:
                     model.load_state_dict(_load(best)['model'])
                     learner.reset_optimizer(learner.lr * .5)
                     progress['rollbacks'] += 1

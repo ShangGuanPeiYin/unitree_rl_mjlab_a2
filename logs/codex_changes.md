@@ -5728,3 +5728,11 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - 使用 A2-mpc e394509 的 V4 上楼与 trot 倒退下楼各 13 条已完成轨迹生成本地 logs/a2_v10/p4_mpc_r275/targets.npz。运行清单保存参考表哈希。参考数据、仿真产物与权重不入库。新增 tests/test_p4_trot.py 验证初始化及梯度、采样、参考表完整性、换脚、跳级、俯冲、质量门槛和最佳权重排序。
 - GPU 1 完成 128 环境单级、256 环境混合 5/10 级含延迟的各一轮短训与前后复评。混合探针 R0 上楼 32/32 走完但 0/32 达到最终质量，倒退下楼 4/32 走完，预算结束时恢复最佳。随后完善未达标时的登顶平稳度排序和换脚奖励的移动要求。pytest 覆盖 tests/test_p3*.py、test_p4*.py、test_v10_learning_core.py、test_p2_delays.py、test_p2_stability.py，59 项通过，沙箱跳过的 CUDA RNG 测试在 GPU 单独补跑通过。git diff --cached --check 通过。未运行仓库全量测试、完整课程、最终验收或真机验证。
 - 14:56 使用 nohup 和 setsid 从原始 R275 启动 logs/a2_v10/p4_trot_R275，物理 GPU 1，PID 700747，4096 环境，lr 1e-5，keep_coef 4，max_std 0.10，entropy_coef 0。源码、父权重和参考表均与 manifest.json 一致。entry R0 低台阶上楼 304/512，倒退下楼 512/512，六类平地各 512/512。R1 价值损失 0.0200，平均 std 0.05828，已写出 latest.pt 和更新记录。尚不能据此判断连续楼梯改善。
+
+### 2026-12-19 23:35 CST — 上楼失败复盘、登顶速度与倒退步态微调
+
+- 按用户要求录制并检查同一初态、0.50 m/s、五级 20 cm 楼梯的两段 CPU MuJoCo 视频。进入 five200 的初始权重在约 3.2 秒失去前进速度、抬头并后退，R213 能上楼并在平台继续行走，约 3.72 秒达到 0.92 m/s。旧训练 R200 固定评估上楼完成 512/512，质量 0/512，首米误差 0.228 m/s。视频及原始数据保存在 logs/user_videos/p4_restart，未入库。
+- src/tasks/velocity/p3/train.py、p4/model.py 和 p4/course.py 增加 P4 父权重微调、正向输出层冻结和独立上楼与平地退化回退。p4/env.py、rewards.py 增加楼梯通行时间、登顶逐帧控速、逐级安全落脚和倒退超速与对角承重反馈。p4/refine.json 与 README.md 记录从五级 20 cm 直接继续的 11 阶段方案，每 25 轮复评，保留原最终验收标准。
+- tests/test_p4_trot.py 补充奖励方向与 PPO 冻结测试。python -m pytest -q tests/test_p3*.py tests/test_p4*.py 合计 31 项通过，git diff --cached --check 通过。未跑全仓测试、长训终验或真机测试。
+- 已核实后停止旧进程 700747，旧目录留存至 five200 R219。选用经过同场景回放的 R213 完整快照作为新父权重，哈希与 manifest 一致。独立目录 logs/a2_v10/p4_crest_R213，GPU 1，4096 环境，PID 1036049，lr 6e-6，keep_coef 5，max_std 0.08。
+- 新训练 R0 上楼 512/512，倒退下楼 472/512，两项质量均 0。平地倒退晋级 512/512，严格 396/512。R1 已保存，检查 ascent.mlp.6 权重及偏置最大变化均为 0，前层和倒退分支有更新，value 0.00673，KL 0.00772。尚未确认训练后质量提升。

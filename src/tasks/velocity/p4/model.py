@@ -18,6 +18,8 @@ class P4Model(P3Model):
         super().set_phase(phase)
         if hasattr(self, 'ascent'):
             self.ascent.requires_grad_(phase == 'P1')
+            if getattr(self, 'freeze_output', False):
+                self.ascent.mlp[-1].requires_grad_(False)
             self.ascent.normalizer.eval().requires_grad_(False)
 
     def forward(self, obs):
