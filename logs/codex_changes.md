@@ -5744,3 +5744,8 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - 边界测试发现浮点误差使恰好 0.40 秒的周期产生微小扣分，补充容差后 tests/test_p3*.py 和 tests/test_p4*.py 共 33 项通过。git diff --cached --check 通过。未执行全仓测试、训练后完整验收或真机测试。
 - 从 p4_crest_R213 R11 权重切换至 logs/a2_v10/p4_cadence，旧目录保留。按 P4 微调机制重新初始化 Adam 与阶段计数，GPU 1、4096 环境、PID 1042121。
 - 新运行 R0 固定评估上楼/倒退下楼单足步频 2.738/1.473 Hz，过短周期占比 87.1%/59.8%，平均扣分 1.922/1.711。R1 更新完成，KL 0.00720，尚未验证步频训练后的改善。
+
+## 2026-12-20T14:25:25+08:00 Codex 验证与交付
+
+- AGENTS.md、scripts/check.sh、.github/workflows/cpu-regression.yml。新增本地与 CI 共用的 CPU 回归入口，减少工作区与新检出的验证差异。增加提交范围、分支和远程目标核查，保留原有授权边界。
+- 隔离副本运行 `bash scripts/check.sh cpu`，tests/test_v10_headroom.py 通过 3 项。未运行远程 CI、GPU 训练、物理仿真或实机。回退仅撤销本次差异，保留原工作区和历史日志。
