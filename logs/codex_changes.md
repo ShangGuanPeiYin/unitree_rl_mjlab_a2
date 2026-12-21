@@ -5749,3 +5749,13 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 
 - AGENTS.md、scripts/check.sh、.github/workflows/cpu-regression.yml。新增本地与 CI 共用的 CPU 回归入口，减少工作区与新检出的验证差异。增加提交范围、分支和远程目标核查，保留原有授权边界。
 - 隔离副本运行 `bash scripts/check.sh cpu`，tests/test_v10_headroom.py 通过 3 项。未运行远程 CI、GPU 训练、物理仿真或实机。回退仅撤销本次差异，保留原工作区和历史日志。
+
+## 2026-12-21 清理 P4 本地实验产物
+
+按用户要求取消 P4 对照，删除 logs/a2_v10 下的 p4_cadence、p4_crest_R213、p4_mpc_r275、p4_trot_R275 和 logs/user_videos 下的 p4_cadence_R1975、p4_restart。确认六个目录均已移除，P3 R275 flight/best.pt 清理前后 SHA-256 均为 e7a74ad7988a18206782b32c1e9845481823882179f2d047fb411cd8f01550a5。未修改源码，未运行训练、评估或代码测试。
+
+## 2026-12-21 移除 P4 楼梯策略源码
+
+按用户要求删除 src/tasks/velocity/p4 及 tests/test_p4_trot.py。将 P3 的 env.py 和 train.py 恢复至 1fd0fe8，移除 P4 专用入口和分支。核对整个 P3 源码目录与该提交一致，src、scripts、tests 和 CI 未发现该模块残留引用，R275 权重哈希未变。保留原有 Git 历史及其他版本的课程。
+
+在 a2 环境运行 bash scripts/check.sh cpu 通过 3 项，P3 descent 和 mobility 测试通过 20 项。仅自审，未运行 GPU、训练、独立评估或实机验证。

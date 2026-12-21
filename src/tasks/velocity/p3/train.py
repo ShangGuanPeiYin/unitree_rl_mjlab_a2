@@ -25,9 +25,9 @@ from .model import P3Model, SCHEMA
 
 class FlatReplay:
     """Anchor only the free-space gait. Never imitate blind steps on a flight."""
-    def __init__(self, batch, roles, generator, flat_count=DESCEND):
+    def __init__(self, batch, roles, generator):
         self.batch = batch
-        self.pools = [torch.where(roles == k)[0] for k in range(flat_count)]
+        self.pools = [torch.where(roles == k)[0] for k in range(DESCEND)]
         self.generator = generator
 
     def sample_per_task(self, n):
@@ -124,9 +124,7 @@ def evaluate(env, model):
             if not pending.any():
                 break
         if pending.any():
-            raise RuntimeError('incomplete deterministic probe')
-        if hasattr(env, 'summarize'):
-            return dict(tasks=env.summarize(reports))
+            raise RuntimeError('incomplete P3 probe')
         result = summarize(reports)
         return dict(score=score(result), tasks=result)
     finally:
@@ -160,10 +158,9 @@ def collect(env, learner):
     batch.update(values=values.flatten().cpu(), advantages=adv.flatten().cpu(),
                  returns=returns.flatten().cpu())
     roles = torch.cat(roles).cpu()
-    names = getattr(env, 'task_names', ROLES)
-    counts = dict(zip(names, roles.bincount(minlength=len(names)).tolist()))
-    stats = dict(reward_mean=float(rewards.mean()), samples=counts, tasks=getattr(env, 'summarize', summarize)(reports))
-    return batch, FlatReplay(batch, roles, learner.rng, env.stair_start), stats
+    counts = dict(zip(ROLES, roles.bincount(minlength=len(ROLES)).tolist()))
+    stats = dict(reward_mean=float(rewards.mean()), samples=counts, tasks=summarize(reports))
+    return batch, FlatReplay(batch, roles, learner.rng), stats
 
 
 def update(env, learner):
@@ -172,36 +169,26 @@ def update(env, learner):
     target = getattr(learner, 'anchor', learner.model.flat_target)
     losses = learner.update(batch, target, replay, 'P1')
     if not all(math.isfinite(v) for v in losses.values()):
-        raise FloatingPointError('nonfinite PPO update')
+        raise FloatingPointError('nonfinite P3 update')
     std = learner.model.std.detach()
     return dict(**stats, losses=losses, lr=learner.lr, std_mean=float(std.mean()),
                 std_max=float(std.max()), seconds=time.monotonic()-start,
                 peak_reserved_mib=torch.cuda.max_memory_reserved() // 2**20)
 
 
-def train(args, profile=None):
-    cfg = (profile.load_course if profile else load_course)(args.config)
-    schema = profile.SCHEMA if profile else SCHEMA
-    label = 'P4' if profile else 'P3'
-    env_class = profile.P4Env if profile else MobilityEnv
+def train(args):
+    cfg = load_course(args.config)
     out = args.output_dir
     seed_all(args.seed)
     source = _load(args.checkpoint)
     warm = source['schema'] == SCHEMA
     transfer = cfg.get('transfer')
-    refine = bool(profile and cfg.get('refine'))
-    if refine:
-        warm = source['schema'] == schema
-        if not warm:
-            raise ValueError('refinement requires an existing P4 checkpoint')
-    if profile and not warm:
-        raise ValueError('P4 requires a P3 parent')
     if source['schema'] != P2_SCHEMA and not warm:
         raise ValueError('expected a P2 or P3 training checkpoint')
     if transfer and not warm:
         raise ValueError('descent transfer requires an existing P3 gait')
     parent = source.get('progress', source)
-    manifest = dict(schema=schema, curriculum=cfg, source=code_fingerprint(),
+    manifest = dict(schema=SCHEMA, curriculum=cfg, source=code_fingerprint(),
                     checkpoint=str(args.checkpoint.resolve()), checkpoint_sha256=sha256(args.checkpoint),
                     parent_stage=parent['stage'], parent_round=parent['round'],
                     parent_total=parent.get('total'), parent_schema=source['schema'],
@@ -210,23 +197,14 @@ def train(args, profile=None):
     latest = out/'latest.pt'
     if args.resume:
         if json.loads((out/'manifest.json').read_text()) != manifest:
-            raise ValueError(f'{label} resume manifest mismatch')
+            raise ValueError('P3 resume manifest mismatch')
     else:
         if (out/'manifest.json').exists() or latest.exists():
             raise FileExistsError('use a new directory or --resume')
         atomic_json(out/'manifest.json', manifest)
     run_id = sha256(out/'manifest.json')
-    if refine:
-        model = profile.P4Model(None)
-        model.load_state_dict(source['model'], strict=True)
-        model.freeze_output = True
-        model.set_phase('P1')
-        model.cuda()
-    elif profile:
-        model = profile.P4Model(source['model']).cuda()
-    else:
-        model = P3Model(None if warm else source['model']).cuda()
-    if warm and not profile:
+    model = P3Model(None if warm else source['model']).cuda()
+    if warm:
         model.load_state_dict(source['model'], strict=True)
     model.constrain_std(args.max_std)
     learner = PPOLearner(model, args.seed, lr=args.lr, entropy_coef=0, keep_coef=args.keep_coef,
@@ -238,17 +216,17 @@ def train(args, profile=None):
     if args.resume:
         resume = _load(latest)
         if resume['run_id'] != run_id:
-            raise ValueError(f'wrong {label} checkpoint')
+            raise ValueError('wrong P3 checkpoint')
         model.load_state_dict(resume['model'])
         learner.load_state_dict(resume['learner'])
         progress = resume['progress']
-    print(label, 'start', json.dumps(manifest, ensure_ascii=False), flush=True)
+    print('P3 start', json.dumps(manifest, ensure_ascii=False), flush=True)
     while progress['stage'] < len(cfg['stages']):
         idx = progress['stage']
         stage = cfg['stages'][idx]
         name = stage['name']
         best = out/name/'best.pt'
-        env = env_class(stage, cfg, args.num_envs, args.seed + idx)
+        env = MobilityEnv(stage, cfg, args.num_envs, args.seed + idx)
         try:
             if resume is not None:
                 restore_rng(resume['rng'])
@@ -258,39 +236,31 @@ def train(args, profile=None):
                 resume = None
 
             def snapshot(next_stage=False):
-                _save(latest, dict(schema=schema, run_id=run_id, progress=progress,
+                _save(latest, dict(schema=SCHEMA, run_id=run_id, progress=progress,
                                    model=model.state_dict(), learner=learner.state_dict(),
                                    rng=rng_state(), episodes=None if next_stage else env.generator.get_state()))
 
             def gate():
                 number = progress['round']
-                print(f'{label} {name} R{number} probe', flush=True)
+                print(f'P3 {name} R{number} probe', flush=True)
                 report = evaluate(env, model)
-                if profile:
-                    report.update(profile.assess(report, cfg, stage, final=idx == len(cfg['stages']) - 1))
-                elif transfer:
+                if transfer:
                     report.update(descent_gate(report, transfer, stage,
                                                final=idx == len(cfg['stages']) - 1))
                 metric = report['score']
                 best_so_far = progress['best']
                 passed = report.get('passed', False)
-                regression = (refine and best_so_far is not None and
-                              (report['ascent_min'] < best_so_far['ascent_min'] - .08
-                               or report['promotion_flat_min'] < best_so_far['promotion_flat_min'] - .08))
-                if not regression and (best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score'])):
+                if best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score']):
                     progress['best'] = dict(round=number, score=metric, passed=passed)
-                    _save(best, dict(schema=schema, run_id=run_id, stage=name, round=number,
+                    _save(best, dict(schema=SCHEMA, run_id=run_id, stage=name, round=number,
                                      score=metric, model=model.state_dict()))
-                    if refine:
-                        for key in ('ascent_min', 'promotion_flat_min'):
-                            progress['best'][key] = report[key]
-                elif (regression or metric < best_so_far['score'] - .08 or (best_so_far['passed'] and not passed)) and progress['rollbacks'] < 2:
+                elif (metric < best_so_far['score'] - .08 or (best_so_far['passed'] and not passed)) and progress['rollbacks'] < 2:
                     model.load_state_dict(_load(best)['model'])
                     learner.reset_optimizer(learner.lr * .5)
                     progress['rollbacks'] += 1
                     report['rollback'] = dict(to=progress['best']['round'], lr=learner.lr)
                 atomic_json(out/name/f'eval_{number:06d}.json', report)
-                print(label, 'probe', name, number, json.dumps(report), flush=True)
+                print('P3 probe', name, number, json.dumps(report), flush=True)
 
             if progress['best'] is None:
                 gate()
@@ -313,7 +283,7 @@ def train(args, profile=None):
                 progress['blocked'] = name
                 learner.reset_optimizer(learner.lr)
                 snapshot()
-                print(label, 'held at', name, 'stage budget exhausted, restored best', progress, flush=True)
+                print('P3 held at', name, 'stage budget exhausted, restored best', progress, flush=True)
                 return
             learner.reset_optimizer(args.lr)
             progress.update(stage=idx+1, round=0, best=None, rollbacks=0)
@@ -323,14 +293,14 @@ def train(args, profile=None):
         del env
         gc.collect()
         torch.cuda.empty_cache()
-    print(label, 'finished', progress['total'], flush=True)
+    print('P3 finished', progress['total'], flush=True)
 
 
-def main(profile=None):
+def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--checkpoint', required=True, type=Path)
     p.add_argument('--output-dir', required=True, type=Path)
-    p.add_argument('--config', type=Path, default=profile.DEFAULT if profile else DEFAULT)
+    p.add_argument('--config', type=Path, default=DEFAULT)
     p.add_argument('--num-envs', type=int, default=4096)
     p.add_argument('--lr', type=float, default=1.5e-5)
     p.add_argument('--keep-coef', type=float, default=2.)
@@ -347,7 +317,7 @@ def main(profile=None):
         with gpu_execution_lock():
             from scripts.run_main_with_watchdog import install_capture_guard
             install_capture_guard()
-            train(args, profile)
+            train(args)
 
 
 if __name__ == '__main__':
