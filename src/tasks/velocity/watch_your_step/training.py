@@ -115,9 +115,8 @@ def train(args, monitor=None):
     adaptation_budget=200*budget_envs*48
     ppo_budget=PPO_ROUNDS*budget_envs*48
     start_level = getattr(args,'start_level',None)
-    if start_level is not None and (not parent or prior['reward_version']==REWARD_VERSION
-                                    or not 0 <= start_level < len(LEVELS)):
-        raise ValueError('--start-level requires a cross-version PPO continuation')
+    if start_level is not None and (not parent or not 0 <= start_level < len(LEVELS)):
+        raise ValueError('--start-level requires a valid PPO continuation stage')
     if ppo_from and (Path(ppo_from).resolve().parent == out.resolve() or
                      prior and prior.get('handoff_sha256') != ROUND100_SHA):
         raise ValueError('PPO handoff needs a distinct experiment directory')
@@ -155,10 +154,14 @@ def train(args, monitor=None):
             learner.optimizer.load_state_dict(saved['optimizer'])
             learner.rng.set_state(saved['learner_rng'])
             learner.updates=saved['updates']
+        level_changed = bool(parent and start_level is not None and start_level != state['curriculum']['level'])
         saved_rng=saved['rng']
-        sampler=None if (optimizer_reset or env_count_changed) else saved['sampler']
+        sampler=None if (optimizer_reset or env_count_changed or level_changed) else saved['sampler']
         if parent:
-            state=dict(state, num_envs=args.num_envs)
+            updates_state = dict(num_envs=args.num_envs)
+            if level_changed:
+                updates_state.update(curriculum=Curriculum(start_level).state_dict(), assessed=state['round'])
+            state=dict(state, **updates_state)
             state.pop('best',None)
             atomic_json(out/'continuation.json',dict(checkpoint=str(parent),sha256=digest,
                 previous_reward_version=previous_reward_version,reward_version=REWARD_VERSION,

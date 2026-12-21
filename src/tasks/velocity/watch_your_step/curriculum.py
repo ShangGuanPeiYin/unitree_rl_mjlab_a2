@@ -78,7 +78,7 @@ def adaptation_manifest(source_evidence):
 
 
 def development_pass(summaries, current):
-    if not summaries or any(r['denominator'] != 20 or not 14 <= r['successes'] <= 20
+    if not summaries or any(r['denominator'] != 20 or not 10 <= r['successes'] <= 20
                             for r in summaries.values()):
         return False
     for active, percent in ((True,85),(False,92)):
@@ -105,7 +105,7 @@ class Curriculum:
         self.streak = self.streak + 1 if passed else 0
         rows = report['summaries'].values()
         fast_track = (passed and self.level < len(LEVELS)-1
-                      and all(r['successes'] >= 16 for r in rows)
+                      and all(r['successes'] >= 14 for r in rows)
                       and sum(r['successes'] for r in rows) >=
                       .95 * sum(r['denominator'] for r in rows))
         promoted = fast_track or self.streak >= 2

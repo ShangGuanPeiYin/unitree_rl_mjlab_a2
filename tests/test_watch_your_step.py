@@ -362,8 +362,8 @@ def test_schedule_and_batching(tmp_path):
 
 
 @pytest.mark.parametrize('level,scores,fast',[
-    (0,[16]*2+[18]+[20]*7,True), (0,[18]*6+[20]*4,False),
-    (0,[15]+[20]*9,False), (11,[20]*10,False)])
+    (0,[14]+[16]+[20]*8,True), (0,[18]*6+[20]*4,False),
+    (0,[13]+[20]*9,False), (11,[20]*10,False)])
 def test_fast_track_thresholds(level,scores,fast):
     groups=lesson_groups(level)
     expected=groups[:10] if level==0 else groups+[lesson_groups(10)[0]]
