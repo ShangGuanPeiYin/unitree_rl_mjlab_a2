@@ -17,9 +17,8 @@ def main():
     start=parser.add_mutually_exclusive_group()
     start.add_argument('--continue-from',type=Path,help='Import a PPO checkpoint into a fresh output directory')
     start.add_argument('--ppo-from',type=Path,help='Start PPO from the evaluated round 100 WYS student')
-    parser.add_argument('--flat-teacher-weight', type=float, help='Masked PPO auxiliary weight, 0 disables')
-    parser.add_argument('--flat-rewards', action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument('--flat-sampling', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--start-level',type=int,choices=range(12),
+                        help='New curriculum stage on a cross-version PPO import')
     parser.add_argument('--device',default='cuda:1')
     parser.add_argument('--num-envs',type=int,default=8096)
     parser.add_argument('--stop-after',type=int)
@@ -28,6 +27,8 @@ def main():
     parser.add_argument('--final',action='store_true')
     parser.add_argument('--runtime-ready',action='store_true',help=argparse.SUPPRESS)
     args=parser.parse_args()
+    if args.start_level is not None and not args.continue_from:
+        parser.error('--start-level requires --continue-from')
     if args.continue_from and (args.mode!='train' or args.output.resolve()==(ROOT/'logs/watch_your_step/run').resolve()):
         parser.error('--continue-from requires train mode and a new --output')
     if args.ppo_from and args.mode!='train':parser.error('--ppo-from requires train mode')

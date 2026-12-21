@@ -5825,3 +5825,12 @@ tests/test_watch_your_step.py 增加实际 PPO 账本限额、评估边界和预
 - tests/test_watch_your_step.py、tests/test_wys_retention.py 覆盖掩码、窗口、重置、镜像梯度、模拟环境单路采样与概率重算、开关和微批一致性、晋级、迁移及回滚。首次收集发现倒退权重定义误改，已恢复原值并复测。a2 环境禁用 CUDA，bash scripts/check.sh cpu 通过 34 项，全套 python -m pytest -q -p no:cacheprovider tests 通过 154 项，1 条 torch.jit 弃用警告。CLI 帮助及 git diff --check 通过。仅自审，按要求待用户独立复核。未运行物理仿真、CUDA、正式训练、独立评估、实机或性能对照，未提交推送。
 
 - 2026-12-21T10:15:36+08:00 规划会话独立复核了执行会话的差异、单路 PPO 和镜像辅助项、历史窗口、晋级及修复恢复点。首次并行复测因源码仍在修改触发代码指纹保护，定稿后 a2 CPU 检查 34 项、全套 154 项均通过，保留 1 条 torch.jit 弃用警告。未验证 GPU、步态收益或实机。
+
+## 2026-12-21T10:37:55+08:00 multiskill 全地形核心课程 wys-core-v11
+
+- 在 watch_your_step 上由 acfc220 起改。原 R1650 受评文件 ppo_001650_fpm0013_481b5d5a0ca8.pt 的 SHA-256 为 832bf7f186a03344301fbd480e915741cca72e7aa4ca1c12ac4fdf645ee69b0b。原报告复习 1100/1100、碎石 194/220。最低组为碎石 −0.5 m/s 停车 13/20，6 例重启跟踪失败、1 例行走跟踪失败。按新底线仍需复评和训练，不把历史分当 v11 成绩。
+- curriculum.py、environment.py、common/cases.py、fpm_training.py 将 23 级合为 12 级，按奇偶通道各半练习和复习，移除碎石档位、额外前进槽和重采样。保留物理随机化、四足 FPM 和局部高程。evaluation.py、retention.py、training.py 仅按任务晋级，每组 14/20、当前平均 85%、复习平均 92%，非末关整体 95% 且每组 16/20 可直通。完整开发评估记录组分数，按总通过率保存受评文件 best.pt，不回滚、不锁学习率、不因成绩波动停机。末关两次达标再验收，最终 141 组 14100 例清单与 v10 摘要完全一致。
+- rewards.py 按指定保留清单统一 26 个连续项和 4 个事件项。learning.py 移除镜像辅助及逐关节额外探索限制，删除 symmetry.py，保留同分布采样与重算，熵系数 0.004，学习率上限 2e-4。scripts/train_watch_your_step.py 与 training.py 支持 --continue-from 和 --start-level，保留网络、共享账本、轮次与待评估标志，清空旧课程采样和动量，迁移后先保存新版本再补评。common/evaluation.py 工程上限提高至 2000 万，评估总预算未改变。
+- 更新 docs/watch_your_step.md、scripts/smoke_watch_your_step.py、tests/test_watch_your_step.py、tests/test_wys_retention.py 及 tests/test_wys_v9_{perception,rewards}.py，新增 scripts/smoke_watch_your_step_core.py。首次恢复测试替身缺少 load_state_dict，补充采样器断言。直接调用 pytest 时 a2 解析到其他 src 包，增加 pytest.ini 固定本仓库导入优先级。最终 a2 的 bash scripts/check.sh cpu 通过 34 项，pytest -q tests 通过 133 项，1 条 torch.jit 弃用警告。
+- 物理 GPU 1 首次 32 环境工程冒烟因 PPO KL 断言失败。第二次同批对照中默认 Adam eps=1e-8 的 KL 为 0.24427，eps=1e-4 的 KL 为 0.17707，更新后解析 KL 为 0.34905。固定该批数据、学习率 5e-5 和空 Adam 在 CPU 回放，eps=0.005 时 KL 为 0.02283，更新后解析 KL 为 0.03835。迁移优化器采用该 eps 并随检查点保存。未放宽检查门槛。
+- GPU 1（RTX 4090）第三次 32 环境复测通过。种子 42，R1650 迁移至第 3 课，FPM13 和策略重载一致。平地、碎石、上楼、正退下楼及停车共 8448 样本，WALK 4824、CLIMB 1056、DOWN 2112、DECEL 400、HOLD 56。上楼 1 个、下楼 4 个失败回合。末 1536 样本做 4 次 Adam 更新，loss 0.450383、KL 0.023858、更新后解析 KL 0.040851、重算动作对数概率最大差 0.000161。触发原 KL 自适应后学习率 3.3333e-5。更新后 Actor 已变化，FPM 不变，检查点往返通过。结果见忽略目录 logs/watch_your_step/smoke_core_v11_fyhh7p4f/result.json。三次共新增 25344 工程样本，累计 1976142/20000000，历史不确定工程样本 33 个未变。未启动 8096 环境长训，未做全量开发复评、最终验收、长期收敛或实机验证。仅自审，待用户独立复核。

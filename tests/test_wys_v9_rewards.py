@@ -4,7 +4,7 @@ import torch
 
 from src.tasks.velocity.watch_your_step.model import Policy
 from src.tasks.velocity.watch_your_step.common.components import CriticNormalizer
-from src.tasks.velocity.watch_your_step.rewards import DT, GaitHistory, compute_reward
+from src.tasks.velocity.watch_your_step.rewards import DT, RewardHistory, compute_reward
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ def test_braking_matches_ramp_and_hold_bonus_is_an_event(frame):
     frame['v_body'][1] *= 1.4
     weighted = compute_reward(frame)[1]['weighted']
     assert weighted['brake_tracking'][0] > weighted['brake_tracking'][1] > 0
-    assert not weighted['hold_continuity'].any()
+    assert not weighted['drift'].any()
     frame['command'].zero_()
     frame['v_body'].zero_()
     frame.update(decel_phase=~frame['decel_phase'], hold_phase=~frame['hold_phase'],
@@ -66,15 +66,15 @@ def test_braking_matches_ramp_and_hold_bonus_is_an_event(frame):
     weighted = compute_reward(frame)[1]['weighted']
     assert not weighted['brake_tracking'].any()
     assert (weighted['establish'] > 0).all()
-    assert weighted['hold_continuity'][0] > weighted['hold_continuity'][1]
+    assert weighted['drift'][0] > weighted['drift'][1]
     frame['hold_established_now'].zero_()
     weighted = compute_reward(frame)[1]['weighted']
     assert not weighted['establish'].any()
-    assert weighted['hold_continuity'][0] > 0
+    assert weighted['drift'][1] < 0
 
 
 def test_restart_requires_signed_supported_motion_and_expires(frame):
-    history = GaitHistory(2, 'cpu')
+    history = RewardHistory(2, 'cpu')
     frame['restart_phase'] = ~frame['restart_phase']
     frame['delta_world'][0] *= -1
     for _ in range(50):

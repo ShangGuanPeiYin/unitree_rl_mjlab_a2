@@ -5,11 +5,9 @@ import torch
 from .common.physics import PhysicalEnvironment
 from .common import cases
 from .common.gait import gait_case, WINDOW
-from .curriculum import training_groups, cumulative_groups, gravel_slots, GRAVEL_LEVEL
-from .curriculum import GRAVEL_TIERS, fixed_gravel_tier, gravel_terrain
-from .curriculum import record_gravel_progress, stage_quality
+from .curriculum import training_groups, cumulative_groups
 from .perception import gather_scan
-from .rewards import compute_reward, GaitHistory
+from .rewards import compute_reward, RewardHistory
 
 
 @dataclass(frozen=True)
@@ -32,8 +30,8 @@ class Domain:
 
 class Environment(PhysicalEnvironment):
     def __init__(self, num_envs, *, predictor, device='cuda:1', level=0, fixed_cases=None,
-                 adaptation_cases=None, seed=42, training=False, domain=Domain(), gravel_rounds=0,
-                 grading=False, check_gait=False, flat_rewards=True, flat_sampling=True):
+                 adaptation_cases=None, seed=42, training=False, domain=Domain(),
+                 grading=False, check_gait=False):
         if grading and (training or not fixed_cases):
             raise ValueError('grading requires fixed evaluation cases')
         self.grading = grading
@@ -43,13 +41,8 @@ class Environment(PhysicalEnvironment):
         self.domain = domain if training else None
         self.predictor = predictor
         self.lesson = level
-        self.gravel_rounds = gravel_rounds
-        self.gravel_tiers = [2] * num_envs
-        self.gravel_skills = {}
-        self.target_gravel = torch.zeros(num_envs,dtype=torch.bool,device=device)
         self.disturbance_steps = 0
-        self.gait = GaitHistory(num_envs, device, flat_rewards)
-        self.flat = torch.zeros_like(self.target_gravel)
+        self.reward_history = RewardHistory(num_envs, device)
         self.training = training
         self.adaptation_cases = (list({c['group_id']: c for c in adaptation_cases}.values())
                                  if adaptation_cases is not None else None)
@@ -61,21 +54,13 @@ class Environment(PhysicalEnvironment):
         self.hold_window = torch.zeros(num_envs,25,dtype=torch.bool,device=device)
         self.established = torch.zeros(num_envs,dtype=torch.bool,device=device)
         self.latest_scan = None
-        self.current_groups, self.review_groups = training_groups(level, flat_sampling)
-        if level == GRAVEL_LEVEL:
-            self.flat_groups = [g for g in self.review_groups if g['terrain']['kind'] == 'flat']
-            self.rough_groups = [g for g in self.review_groups if g['terrain']['kind'] == 'rough']
+        self.current_groups, self.review_groups = training_groups(level)
         templates = ([dict(c, terrain=dict(c['terrain'], terrain_seed=seed))
                       for c in self.adaptation_cases for seed in cases.training_seed_pool(c['terrain'])]
                      if adaptation_cases is not None else
                      [dict(g, terrain=dict(g['terrain'], terrain_seed=s))
                       for g in cumulative_groups(level)
                       for s in cases.training_seed_pool(g['terrain'])])
-        if training and level == GRAVEL_LEVEL and fixed_cases is None and adaptation_cases is None:
-            for tier in range(len(GRAVEL_TIERS)-1):
-                terrain=gravel_terrain(self.current_groups[0]['terrain'],tier)
-                templates.extend(dict(terrain=dict(terrain,terrain_seed=s))
-                                 for s in cases.training_seed_pool(terrain))
         super().__init__(num_envs, device=device, seed=seed, cases=fixed_cases,
                          auto_reset=training,
                          terrain_templates=None if fixed_cases else templates)
@@ -106,12 +91,7 @@ class Environment(PhysicalEnvironment):
             speed = self.domain.push_speed * self.disturbance_scale
             velocity[:,:2] += torch.empty_like(velocity[:,:2]).uniform_(-speed,speed)
             self.robot.write_root_link_velocity_to_sim(velocity)
-        # Save the task identity before an automatic reset assigns new cases.
-        target = self.target_gravel.clone() if self.training else None
-        obs, reward, done, info = super().step(actions)
-        if self.training:
-            info['frame']['target_gravel'] = target
-        return obs, reward, done, info
+        return super().step(actions)
 
     def _allocate_roles(self):
         self.roles = ['watch_your_step'] * self.num_envs
@@ -128,64 +108,21 @@ class Environment(PhysicalEnvironment):
             case['terrain']['terrain_seed'] = seeds[index % len(seeds)]
             case['case_sha256'] = cases.digest({k:v for k,v in case.items() if k!='case_sha256'})
             return case
-        if self.lesson == GRAVEL_LEVEL:
-            # Assign a fixed number of worlds, independent of episode duration.
-            slot, lane = divmod(i, 8)
-            if lane < 2:
-                pool = self.flat_groups
-            elif lane < 2 + gravel_slots(self.gravel_rounds):
-                pool = self.current_groups
-            else:
-                pool = self.rough_groups
-            slot += lane
-        else:
-            pool = self.review_groups if self.review_groups and i%2 else self.current_groups
-            slot = i//2 if self.review_groups else i
+        pool = self.review_groups if self.review_groups and i%2 else self.current_groups
+        slot = i//2 if self.review_groups else i
         group = pool[(index + slot) % len(pool)]
         case = cases.case_from_group(group, index*self.num_envs+i, suite='train', seed=42)
-        if self.lesson == GRAVEL_LEVEL and case['terrain'].get('gravel'):
-            tier=fixed_gravel_tier(i)
-            if tier is None:
-                tier=self.gravel_skills.get(group['group_id'], {}).get('tier',2)
-            self.gravel_tiers[i] = tier
-            case['terrain']=gravel_terrain(case['terrain'],tier)
         seeds = cases.training_seed_pool(case['terrain'])
         # Avoid synchronizing thousands of worlds on a single heightfield.
         case['terrain']['terrain_seed'] = seeds[(case['seed'] >> 1) % len(seeds)]
         if group['task'] == 'STOP':
-            # Bit zero is independent of the terrain seed draw. On intermediate
-            # gravel, reduce long approaches until the short chain is learned.
             case['full_stop'] = bool(case['seed'] & 1)
-            if self.lesson == GRAVEL_LEVEL and case['terrain'].get('gravel') and tier < 3:
-                case['full_stop'] &= bool(case['seed'] & (1 << 12))
         case['case_sha256'] = cases.digest({k:v for k,v in case.items() if k!='case_sha256'})
         return case
 
-    def _advance_task(self, i, row):
-        out,record=super()._advance_task(i,row)
-        if record is not None and self.training and self.fixed_cases is None:
-            case = self.current_cases[i]
-            terrain = case['terrain']
-            if terrain.get('gravel'):
-                tier = self.gravel_tiers[i] if self.lesson == GRAVEL_LEVEL else len(GRAVEL_TIERS)-1
-                quality = stage_quality(record)
-                if self.lesson == GRAVEL_LEVEL and fixed_gravel_tier(i) is None:
-                    record_gravel_progress(self.gravel_skills,case['group_id'],tier,quality)
-                mode = 'full' if case.get('full_stop') else 'short' if case['task']=='STOP' else 'standard'
-                record['training_bucket'] = f"gravel{tier}/{case['task']}/{case['command'][0]:+.2f}/{mode}"
-                record['stage_quality'] = quality
-        return out,record
-
     def _reset_ids(self, ids):
         super()._reset_ids(ids)
-        if self.training:
-            self.target_gravel[ids] = torch.tensor([
-                bool(t.get('gravel') and t.get('gravel_density',.28) == .28)
-                for t in (self.current_cases[i]['terrain'] for i in ids.tolist())
-            ], dtype=torch.bool, device=self.device)
-        self.flat[ids] = torch.tensor([self.current_cases[i]['terrain']['kind'] == 'flat'
-                                       for i in ids.tolist()], dtype=torch.bool, device=self.device)
-        self.gait.reset(ids)
+        self.reward_history.reset(ids)
         self.established[ids] = False
         self.hold_ticks[ids] = 0
         self.hold_window[ids] = False
@@ -248,15 +185,12 @@ class Environment(PhysicalEnvironment):
         frame['hold_established_now'] = now & (self.hold_ticks <= 150)
         frame['hold_established'] = self.established
         frame['hold_drift_m'] = (xy-self.hold_anchor).norm(dim=-1) * self.established
-        frame['flat_walk'] = self.flat & torch.tensor([p == 'WALK' for p in frame['phase']],
-                                                       device=self.flat.device)
-        return compute_reward(frame, self.gait)
+        return compute_reward(frame, self.reward_history)
 
     def state_dict(self):
         # Restart from a fresh episode, retaining the next unconsumed case.
         # Physics is not serialized: this is an explicit rollout-boundary resume.
         return dict(schema='wys-fresh-episode-resume-v1', wys_cursor=list(self.sample_cursor),
-                    gravel_tiers=list(self.gravel_tiers), gravel_skills=copy.deepcopy(self.gravel_skills),
                     disturbance_steps=self.disturbance_steps,
                     episode_ids=list(self.episode_ids), lesson=self.lesson,
                     rng=self.rng.getstate(), control_steps=self.control_steps,
@@ -268,17 +202,6 @@ class Environment(PhysicalEnvironment):
         if len(state['wys_cursor']) != self.num_envs:
             raise ValueError('saved sampler count mismatch')
         self.sample_cursor = list(state['wys_cursor'])
-        tiers=state.get('gravel_tiers',self.gravel_tiers)
-        if len(tiers)!=self.num_envs or any(not 0<=i<len(GRAVEL_TIERS) for i in tiers):
-            raise ValueError('invalid gravel tiers')
-        self.gravel_tiers=list(tiers)
-        # v8's lane-level results mixed unrelated skills. Do not transfer them
-        # to a different task. Old cursors and world clocks are still retained.
-        self.gravel_skills=copy.deepcopy(state.get('gravel_skills',{}))
-        for item in self.gravel_skills.values():
-            if (item['tier'] not in range(len(GRAVEL_TIERS)) or not 0 <= item['count'] < 64
-                    or not 0 <= item['total'] <= item['count']):
-                raise ValueError('invalid gravel skill history')
         self.disturbance_steps=state.get('disturbance_steps',0)
         self.episode_ids = list(state['episode_ids'])
         self.rng.setstate(state['rng'])

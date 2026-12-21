@@ -500,6 +500,9 @@ def frame_rows(frame,n,*,pack=False):
     return [{key:value[i] for key,value in values.items()} for i in range(n)]
 
 
+ENGINEERING_LIMIT = 20_000_000
+
+
 class EvaluationCosts:
     """Shared hard ceiling; append-only charges and no uncertainty refunds.
 
@@ -534,7 +537,7 @@ class EvaluationCosts:
             else:raise ValueError('unknown ledger event')
         self.offset=f.tell()
         if self.charged>self.limit:raise RuntimeError('evaluation physical budget already exceeded')
-        if self.engineering_charged>2_000_000:raise RuntimeError('engineering physical budget already exceeded')
+        if self.engineering_charged>ENGINEERING_LIMIT:raise RuntimeError('engineering physical budget already exceeded')
     def _write(self,f,row):
         row['sequence']=self.sequence+1
         f.seek(0,os.SEEK_END);f.write(json.dumps(row,sort_keys=True)+'\n');f.flush();os.fsync(f.fileno())
@@ -544,7 +547,7 @@ class EvaluationCosts:
         with self.path.open('a+') as f:
             fcntl.flock(f,fcntl.LOCK_EX);self._read(f)
             if self.charged+samples>self.limit:raise RuntimeError('evaluation physical budget exhausted')
-            if details.get('kind')=='engineering' and self.engineering_charged+samples>2_000_000:
+            if details.get('kind')=='engineering' and self.engineering_charged+samples>ENGINEERING_LIMIT:
                 raise RuntimeError('engineering physical budget exhausted')
             uid=uuid.uuid4().hex
             self._write(f,dict(id=uid,event='reserve',samples=samples,details=details,time=time.time()))

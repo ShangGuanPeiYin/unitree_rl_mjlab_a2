@@ -56,19 +56,13 @@ class Trajectories:
 
 
 class RolloutTrace(Trajectories):
-    """One complete eight-lane block from each of the eight curriculum slots."""
+    """Follow fixed worlds with equal representation of even and odd lanes."""
     def __init__(self, n, seed, capacity=250*48):
-        rng = torch.Generator().manual_seed(seed)
+        rng = random.Random(seed)
         self.seed = seed
         self.lesson = None
-        self.ids = []
-        if n <= 64:
-            self.ids = list(range(n))
-        else:
-            for slot in range(8):
-                choices = list(range(slot, n // 8, 8))
-                block = choices[torch.randint(len(choices), (), generator=rng).item()]
-                self.ids.extend(range(8*block, 8*block+8))
+        self.ids = (list(range(n)) if n <= 64 else
+                    rng.sample(range(0,n,2),32) + rng.sample(range(1,n,2),32))
         self.rows = {k:deque(maxlen=capacity) for k in FIELDS}
         self.touchdowns = deque(maxlen=capacity)
         self.phases = deque(maxlen=capacity)

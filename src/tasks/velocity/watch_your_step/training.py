@@ -7,10 +7,10 @@ import numpy as np
 import torch
 from .common.checkpoint import atomic_json, sha256
 from .conversion import initialize, load_teacher, SOURCE_SHA256
-from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS, GRAVEL_LEVEL
+from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS
 from .environment import Environment
 from .fpm_training import Trajectories, RolloutTrace, fit
-from .learning import Learner, FLAT_TEACHER_WEIGHT
+from .learning import Learner
 from .perception import Predictor
 from .evaluation import evaluate
 from .handoff import import_round100, ROUND100_SHA
@@ -60,17 +60,24 @@ def refit(env,policy,predictor,ledger,seed,teacher=None,samples=500_000):
     return report
 
 
-def flat_options(args, prior):
-    defaults = dict(flat_teacher_weight=FLAT_TEACHER_WEIGHT, flat_rewards=True, flat_sampling=True)
-    saved = prior.get('flat_options', defaults)
-    options = {key:saved[key] if getattr(args,key,None) is None else getattr(args,key)
-               for key in defaults}
-    weight = options['flat_teacher_weight']
-    if not math.isfinite(weight) or weight < 0:
-        raise ValueError('invalid flat teacher weight')
-    if prior.get('reward_version') == REWARD_VERSION and options != saved:
-        raise ValueError('flat options differ from checkpoint')
-    return options
+def migrate_ppo(policy, prior, start_level):
+    """Import networks only. Old sampler lanes and lesson streaks are incompatible."""
+    # Default to the corresponding merged lesson when no override was requested.
+    legacy = (0,0,1,2,2,3,4,4,5,6,6,6,7,7,7,8,8,8,9,9,9,10,11)
+    if start_level is None:
+        start_level = legacy[prior['curriculum']['level']]
+    if not 0 <= start_level < len(LEVELS) or prior['phase'] != 'ppo':
+        raise ValueError('invalid PPO migration stage')
+    state = dict(prior, reward_version=REWARD_VERSION,
+                 curriculum=Curriculum(start_level).state_dict())
+    for key in ('retention','flat_options','gravel_rounds','best'):
+        state.pop(key, None)
+    learner = Learner(policy, seed=state.get('seed',42))
+    for group in learner.optimizer.param_groups:
+        group['lr'] = 5e-5
+        # Avoid sign-sized first steps on tiny gradients with empty Adam moments.
+        group['eps'] = .005
+    return state, learner
 
 
 def train(args, monitor=None):
@@ -95,6 +102,8 @@ def train(args, monitor=None):
     ppo_from = getattr(args,'ppo_from',None)
     latest = out/'latest.json'
     prior = json.loads(latest.read_text())['state'] if latest.exists() else {}
+    if latest.exists() and prior.get('phase')=='engineering':
+        raise ValueError('engineering checkpoints cannot resume training')
     if latest.exists() and prior.get('reward_version') != REWARD_VERSION:
         raise ValueError('reward version mismatch')
     if parent:
@@ -104,7 +113,10 @@ def train(args, monitor=None):
         if (prior['phase']!='ppo' or not prior.get('reward_version')
                 or prior['num_envs']!=args.num_envs or not prior.get('ledger_dir')):
             raise ValueError('incompatible PPO continuation')
-    options = flat_options(args, prior)
+    start_level = getattr(args,'start_level',None)
+    if start_level is not None and (not parent or prior['reward_version']==REWARD_VERSION
+                                    or not 0 <= start_level < len(LEVELS)):
+        raise ValueError('--start-level requires a cross-version PPO continuation')
     if ppo_from and (Path(ppo_from).resolve().parent == out.resolve() or
                      prior and prior.get('handoff_sha256') != ROUND100_SHA):
         raise ValueError('PPO handoff needs a distinct experiment directory')
@@ -133,36 +145,30 @@ def train(args, monitor=None):
         if state['num_envs']!=args.num_envs:raise ValueError('environment count differs')
         previous_reward_version=state['reward_version']
         optimizer_reset=previous_reward_version != REWARD_VERSION
-        learner=Learner(policy, teacher_weight=options['flat_teacher_weight'])
         if optimizer_reset:
-            # Only an explicit import into a fresh run may change the value scale.
-            state=dict(state, reward_version=REWARD_VERSION, flat_options=options)
-            if previous_reward_version == 'wys-task-v9':
-                state['curriculum'] = dict(state['curriculum'], streak=0)
-            state.pop('retention', None)  # Old Adam state cannot protect a new reward scale.
-            # The first Adam update has no second-moment history. Start at the
-            # adaptive KL schedule's floor and let that schedule ramp back up.
-            for group in learner.optimizer.param_groups:
-                group['lr']=1e-5
+            state,learner=migrate_ppo(policy,prior,start_level)
         else:
+            learner=Learner(policy)
             learner.optimizer.load_state_dict(saved['optimizer'])
             learner.rng.set_state(saved['learner_rng'])
             learner.updates=saved['updates']
         saved_rng=saved['rng']
-        sampler=saved['sampler']
+        sampler=None if optimizer_reset else saved['sampler']
         if parent:
-            retention.seed_from_parent(parent,out,saved,state,policy,predictor,learner)
+            state=dict(state)
+            state.pop('best',None)
             atomic_json(out/'continuation.json',dict(checkpoint=str(parent),sha256=digest,
                 previous_reward_version=previous_reward_version,reward_version=REWARD_VERSION,
                 optimizer_reset=optimizer_reset,previous_updates=saved['updates'],reward=CONFIG,
                 initial_learning_rate=learner.optimizer.param_groups[0]['lr'],
+                adam_eps=learner.optimizer.param_groups[0]['eps'],
                 code=saved['code'],state=state,updates=learner.updates,fpm_version=int(predictor.version)))
         teacher=load_teacher(source,device) if state['phase']=='adaptation' else None
     elif ppo_from:
         policy,predictor=import_round100(ppo_from,device)
         teacher=None
-        learner=Learner(policy, teacher_weight=options['flat_teacher_weight'])
-        state=dict(flat_options=options,phase='ppo',round=0,assessed=0,curriculum=Curriculum().state_dict(),
+        learner=Learner(policy)
+        state=dict(phase='ppo',round=0,assessed=0,curriculum=Curriculum().state_dict(),
                    num_envs=args.num_envs,seed=42,fpm_refit_at=0,source_sha256=SOURCE_SHA256,
                    handoff_sha256=ROUND100_SHA,ledger_dir=str(ledger_dir.resolve()),
                    reward_version=REWARD_VERSION)
@@ -174,15 +180,13 @@ def train(args, monitor=None):
         policy,teacher,report=initialize(source,device)
         atomic_json(out/'conversion.json',report)
         predictor=Predictor().to(device).eval().requires_grad_(False)
-        learner=Learner(policy, teacher_weight=options['flat_teacher_weight'])
-        state=dict(flat_options=options,phase='adaptation',round=0,assessed=0,adaptation_streak=0,
+        learner=Learner(policy)
+        state=dict(phase='adaptation',round=0,assessed=0,adaptation_streak=0,
                    curriculum=Curriculum().state_dict(),num_envs=args.num_envs,seed=42,
                    fpm_refit_at=0,source_sha256=report['source_sha256'],reward_version=REWARD_VERSION)
     curriculum=Curriculum(**state['curriculum'])
     def training_env():
         instance=Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
-                           flat_rewards=options['flat_rewards'], flat_sampling=options['flat_sampling'],
-                           gravel_rounds=state.get('gravel_rounds',0),
                            adaptation_cases=adaptation_cases if teacher is not None else None,training=True)
         if teacher is None:
             instance.fpm_trace=RolloutTrace(args.num_envs,42+state['round'])
@@ -190,7 +194,7 @@ def train(args, monitor=None):
 
     env=None
     try:
-        if state['phase'] in ('complete','adaptation_failed','budget_exhausted','final_failed','regression_stopped'):
+        if state['phase'] in ('complete','adaptation_failed','budget_exhausted','final_failed'):
             emit(event='finished',state=state);return
         if not parent and state.get('handoff_sha256') and state['round']==0:
             evaluate(path,out/'retention_000000',policy,predictor,adaptation_cases,device=device,
@@ -204,8 +208,11 @@ def train(args, monitor=None):
             emit(event='initialized',fpm=report)
         if saved_rng is not None:
             restore_random(saved_rng,device)
-            emit(event='resumed',semantics='fresh episodes with sampler, budgets and FPM retained',
+            emit(event='resumed',semantics='fresh episodes, shared budgets and FPM retained',sampler_restored=sampler is not None,
                  optimizer_reset=optimizer_reset,updates=learner.updates,state=state)
+        if parent:
+            # A pending assessment must hash the new checkpoint, not the legacy file.
+            path=save_checkpoint(out,policy,predictor,learner,state,env)
         while True:
             if monitor is not None:
                 atomic_json(out/'resources.json',monitor.check())
@@ -244,25 +251,11 @@ def train(args, monitor=None):
                         teacher=None;policy.enable_ppo()
                         state.update(phase='ppo',round=0,assessed=0,fpm_refit_at=-1)
                 else:
-                    dropped=retention.assess(state,report,expected,path)
-                    if dropped:
-                        curriculum.streak=0
-                        state['curriculum']=curriculum.state_dict()
-                        retention.rollback(state,policy,predictor,learner)
-                        path=save_checkpoint(out,policy,predictor,learner,state,env)
-                        emit(event='retention_rollback',dropped=dropped,state=state,
-                             learning_rate=learner.optimizer.param_groups[0]['lr'])
-                        if state['phase']=='regression_stopped':
-                            break
-                        # Fresh episodes at the current cursor. Discard all trace
-                        # labels and actor history from the rejected pair.
-                        env.fpm_trace=RolloutTrace(env.num_envs,42+number)
-                        env.load_state_dict(env.state_dict())
-                        continue
                     promoted=curriculum.assess(report,expected)
+                    rates=retention.record(out,state,report,path)
+                    emit(event='skill_rates',level=state['curriculum']['level'],
+                         round=number,rates=rates,best=state['best'])
                     state['curriculum']=curriculum.state_dict()
-                    if promoted:
-                        retention.protect_promotion(state, report, path)
                     if promoted and not curriculum.complete:
                         if len(env.fpm_trace.phases)>=48*40:
                             result=refit_rollout(env,predictor,42+number)
@@ -279,8 +272,7 @@ def train(args, monitor=None):
                     env=training_env()
                 else:
                     path=save_checkpoint(out,policy,predictor,learner,state,env)
-                emit(event='assessment',passed=report['passed'],task_passed=report.get('task_passed'),
-                     gait_passed=report.get('gait_passed'),state=state)
+                emit(event='assessment',passed=report['passed'],state=state)
                 continue
             interval=25 if adapting else 250
             due=state['fpm_refit_at']==-1 or number-state['fpm_refit_at']>=interval
@@ -309,19 +301,8 @@ def train(args, monitor=None):
                     raise RuntimeError('first PPO rollout is incomplete')
             metrics=learner.update(batch,predictor,number if adapting else 0)
             metrics.update(batch.get('rollout_metrics',{}))
-            if not adapting and retention.after_update(state,learner,metrics):
-                emit(event='backward_progress_warning',round=number,
-                     ratio=metrics['backward_progress_ratio'],consecutive_rounds=3)
             del batch
             state['round']=number
-            if not adapting and curriculum.level == GRAVEL_LEVEL:
-                gravel=[c['terrain']['gravel_density'] for c in env.current_cases
-                        if c['terrain'].get('gravel')]
-                metrics['gravel_world_fraction'] = len(gravel)/args.num_envs
-                metrics['target_gravel_worlds'] = gravel.count(.28)
-                metrics['gravel_density_mean'] = sum(gravel)/len(gravel) if gravel else None
-                env.gravel_rounds += 1
-                state['gravel_rounds'] = env.gravel_rounds
             path=save_checkpoint(out,policy,predictor,learner,state,env)
             if verify_first:
                 restored, restored_fpm, snapshot = load_checkpoint(path,'cpu')

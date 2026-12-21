@@ -51,7 +51,7 @@ with execution_lease(resolve_gpu(device)):
  from src.tasks.velocity.watch_your_step.curriculum import lesson_groups
  from src.tasks.velocity.watch_your_step.common import cases
  groups=lesson_groups(0)
- samples=[groups[i] for i in (0,3,5,10)]+[lesson_groups(6)[1]]
+ samples=[groups[i] for i in (0,3,5,10)]+[lesson_groups(4)[1]]
  fixed=[cases.case_from_group(samples[i%5],i,suite='train') for i in range(32)]
  env=Environment(32,predictor=f,device=device,fixed_cases=fixed,training=True)
  try:

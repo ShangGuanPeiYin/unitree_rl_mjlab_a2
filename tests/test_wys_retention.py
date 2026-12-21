@@ -1,250 +1,149 @@
-import json
-from pathlib import Path
-from types import SimpleNamespace
-
+"""Task scores select an artifact and never alter training state."""
 import pytest
-import torch
-
-from src.tasks.velocity.watch_your_step import budget, retention, training
+from src.tasks.velocity.watch_your_step import retention,training
 from src.tasks.velocity.watch_your_step.common import cases
-from src.tasks.velocity.watch_your_step.common.checkpoint import atomic_json, sha256
-from src.tasks.velocity.watch_your_step.curriculum import Curriculum, manifest
-from src.tasks.velocity.watch_your_step.learning import Learner
+from src.tasks.velocity.watch_your_step.common.checkpoint import sha256
+from src.tasks.velocity.watch_your_step.common.evaluation import EvaluationCosts
+from src.tasks.velocity.watch_your_step.curriculum import Curriculum,lesson_groups,manifest,training_groups
+from src.tasks.velocity.watch_your_step.learning import ENTROPY_WEIGHT,PPO_MAX_LR
 from src.tasks.velocity.watch_your_step.model import Policy
-from src.tasks.velocity.watch_your_step.perception import Predictor
-from src.tasks.velocity.watch_your_step.runtime import load_checkpoint, save_checkpoint, SESSION_CODE
 
 
-@pytest.fixture
-def source(tmp_path):
-    policy = Policy()
-    fpm = Predictor()
-    fpm.version.fill_(12)
-    learner = Learner(policy)
-    weight = next(policy.parameters())
-    weight.grad = torch.ones_like(weight)
-    learner.optimizer.step()
-    learner.updates = 40
-    state = dict(phase='ppo', round=1250, assessed=1200, num_envs=8, gravel_rounds=400,
-                 fpm_refit_at=1100, curriculum=Curriculum(5,1).state_dict(),
-                 reward_version=training.REWARD_VERSION, ledger_dir=str(tmp_path))
-    path = save_checkpoint(tmp_path, policy, fpm, learner, state)
-    return state, path, policy, fpm, learner
-
-
-def report(expected, path, backward=20):
-    summaries = {}
-    for c in expected:
-        selected = c['terrain']['kind']=='flat' and c['command'][0]==-.5
-        summaries[c['group_id']] = dict(denominator=20, successes=backward if selected else 20)
-    return dict(summaries=summaries, successes=sum(s['successes'] for s in summaries.values()),
-                manifest_sha256=cases.digest(expected), checkpoint_sha256=sha256(path),
-                denominator=len(expected), level=5, complete_suite=True, gait_passed=True,
-                passed=False, watch_your_step_suite='development', invalid_count=0,
-                identity=dict(code_sha256=SESSION_CODE))
-
-
-def test_guard_detects_one_speed_even_when_aggregate_passes(source):
-    state,path,_,_,_ = source
-    rows = manifest(5)
-    retention.assess(state,report(rows,path,19),rows,path)
-    good = report(rows,path)
-    assert not retention.assess(state,good,rows,path)
-    assert state['retention']['best']['flat:-0.50']==1.
-    assert not retention.assess(state,report(rows,path,18),rows,path)
-    lost = report(rows,path,17)
-    assert lost['successes']/lost['denominator'] > .99
-    assert retention.assess(state,lost,rows,path)=={'flat:-0.50':dict(best=1.,actual=.85)}
-    assert state['retention']['strikes']==1
-    assert not retention.assess(state,good,rows,path)
-    assert state['retention']['strikes']==0
-    for key,value in [('complete_suite',False),('invalid_count',1),('manifest_sha256','wrong'),
-                      ('checkpoint_sha256','wrong'),('denominator',0),('level',6)]:
-        with pytest.raises(ValueError):
-            retention.assess(state,dict(good,**{key:value}),rows,path)
+def test_best_uses_global_rate_not_count_or_gait(tmp_path):
+    state=dict(phase='ppo',round=1650,curriculum=Curriculum(3).state_dict())
+    def record(scores):
+        path=tmp_path/'evaluated.pt'
+        path.write_bytes(bytes(scores))
+        rows={str(i):dict(denominator=20,successes=n,gait=dict(quality_sum=0.))
+              for i,n in enumerate(scores)}
+        report=dict(complete_suite=True,level=3,watch_your_step_suite='development',invalid_count=0,
+                    successes=sum(scores),denominator=20*len(scores),summaries=rows,
+                    checkpoint_sha256=sha256(path))
+        return retention.record(tmp_path,state,report,path)
+    assert record([20,16])=={'0':1.,'1':.8}
+    for _ in range(4):
+        record([20,20,0])
+    assert (tmp_path/'best.pt').read_bytes()==bytes([20,16])
+    assert state['phase']=='ppo' and 'retention' not in state
+    record([19])
+    assert sha256(tmp_path/'best.pt')==state['best']['sha256']
     with pytest.raises(ValueError):
-        retention.assess(state,dict(good,summaries={}),rows,path)
+        record([21])
 
 
-def test_verified_seed_and_clean_reward_upgrade(source,tmp_path):
-    state,graded,policy,fpm,learner = source
-    result = report(manifest(5),graded)
-    atomic_json(tmp_path/'evaluations/ppo_001250/watch_your_step_result.json',result)
-    state['assessed']=1250
-    parent=save_checkpoint(tmp_path,policy,fpm,learner,state)
-    _,_,saved=load_checkpoint(parent,'cpu')
-    clean=Learner(policy)
-    retention.seed_from_parent(parent,tmp_path/'child',saved,state,policy,fpm,clean)
-    guard=state.pop('retention')
-    assert guard['anchor']['round']==1250
-    snap=load_checkpoint(guard['anchor']['path'],'cpu')[2]
-    assert not snap['optimizer']['state']
-    saved['fpm']['version'].fill_(13)
-    with pytest.raises(ValueError,match='parent networks'):
-        retention.seed_from_parent(parent,tmp_path/'child',saved,state,policy,fpm,clean)
+def test_final_manifest_identical_to_v10_and_each_group_taught_once():
+    assert [len(lesson_groups(i)) for i in range(12)]==[22,11,22,11,18,9,6,9,6,9,9,9]
+    for level in range(12):
+        current,review=training_groups(level)
+        assert not {c['group_id'] for c in current} & {c['group_id'] for c in review}
+    rows=manifest(11,True)
+    assert len(rows)==14100
+    assert cases.digest(rows)=='c189c62e05f7b29fef9bd1ba0b16176f06fe1345491e5239c7be7bf7fc36a8c7'
 
 
-def test_rollback_resume_stops_after_three_collapses(source,tmp_path,monkeypatch):
-    state,path,policy,fpm,learner = source
-    rows=manifest(5)
-    retention.assess(state,report(rows,path),rows,path)
-    protected_weight=next(policy.parameters()).clone()
-    resets=[]
+def test_migration_drops_old_guards_preserves_pending_and_ledger():
+    old=dict(phase='ppo',curriculum=Curriculum(5,1).state_dict(),round=1650,assessed=1600,
+             ledger_dir='parent',flat_options={},retention=dict(strikes=2),gravel_rounds=800)
+    state,learner=training.migrate_ppo(Policy(),old,None)
+    assert state==dict(phase='ppo',curriculum=Curriculum(3).state_dict(),round=1650,assessed=1600,
+                       ledger_dir='parent',reward_version='wys-core-v11')
+    assert not learner.optimizer.state and learner.optimizer.param_groups[0]['lr']==5e-5
+    assert PPO_MAX_LR==2e-4 and .003<=ENTROPY_WEIGHT<=.005
+    assert training.migrate_ppo(Policy(),old,4)[0]['curriculum']['level']==4
+    with pytest.raises(ValueError):
+        training.migrate_ppo(Policy(),old,12)
+
+
+def test_engineering_budget_includes_legacy_receipts(tmp_path):
+    path=tmp_path/'ledger.jsonl'
+    ledger=EvaluationCosts(path)
+    for n in (1_950_798,20_000_000-1_950_798):
+        ledger.commit(ledger.reserve(n,dict(kind='engineering')))
+    reloaded=EvaluationCosts(path)
+    assert reloaded.report()['engineering_executed_samples']==20_000_000
+    with pytest.raises(RuntimeError,match='engineering physical budget'):
+        reloaded.reserve(1,dict(kind='engineering'))
+    reloaded.commit(reloaded.reserve(1,dict(kind='development')))
+
+
+def test_pending_legacy_gate_grades_new_artifact_before_sampling(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step import budget
+    from src.tasks.velocity.watch_your_step.learning import Learner
+    from src.tasks.velocity.watch_your_step.perception import Predictor
+    from src.tasks.velocity.watch_your_step.runtime import save_checkpoint,load_checkpoint
+    for name in ('learning','evaluation','fpm'):
+        (tmp_path/f'{name}_costs.jsonl').touch()
+    state=dict(phase='ppo',curriculum=Curriculum(5,1).state_dict(),round=1650,assessed=1600,
+               ledger_dir=str(tmp_path),seed=42,num_envs=32,reward_version='wys-task-v9',fpm_refit_at=1600)
+    p=Policy()
+    f=Predictor()
+    f.version.fill_(13)
+    parent=save_checkpoint(tmp_path,p,f,Learner(p),state)
+    out=tmp_path/'child'
+    seen=[]
     class Env:
-        num_envs=8
-        def __init__(self,*args,**kwargs):pass
-        def state_dict(self):return dict(cursor=4321)
-        def load_state_dict(self,s):
-            assert not self.fpm_trace.phases
-            resets.append(s['cursor'])
-        def close(self):pass
-
+        def __init__(self,*args,**kwargs):
+            assert kwargs['level']==3
+        def load_state_dict(self, sampler):
+            assert sampler==dict(lesson=3)
+        def state_dict(self):
+            return dict(lesson=3)
+        def close(self):
+            seen.append('closed')
+    def evaluate(path,output,policy,predictor,rows,**kw):
+        assert path.parent==out and path!=parent and kw['level']==3
+        payload=load_checkpoint(path,'cpu')[2]
+        assert payload['state']['reward_version']=='wys-core-v11'
+        assert not payload['optimizer']['state']
+        seen.append(path)
+        groups={r['group_id']:dict(successes=20,denominator=20) for r in rows}
+        groups[rows[-1]['group_id']]['successes']=13
+        return dict(summaries=groups,denominator=len(rows),successes=len(rows)-7,level=3,
+                    invalid_count=0,complete_suite=True,watch_your_step_suite='development',
+                    checkpoint_sha256=sha256(path),manifest_sha256=cases.digest(rows),passed=False)
+    monkeypatch.setattr(training,'evaluate',evaluate)
     monkeypatch.setattr(training,'Environment',Env)
-    monkeypatch.setattr(budget,'plan',lambda *args:{})
-    monkeypatch.setattr(training,'evaluate',lambda path,*a,**kw:report(rows,path,0))
-    monkeypatch.setattr(Curriculum,'assess',lambda *a:pytest.fail('must reject before promotion'))
-    for strikes in range(1,4):
-        state.update(round=1250+50*strikes, assessed=1200+50*strikes)
-        with torch.no_grad():
-            next(policy.parameters()).fill_(.2)
-            fpm.version.fill_(15)
-        learner.updates=55
-        learner.optimizer.state.clear()
-        save_checkpoint(tmp_path,policy,fpm,learner,state)
-        training.train(SimpleNamespace(output=tmp_path,device='cpu',num_envs=8,stop_after=state['round']))
-        receipt=json.loads((tmp_path/'latest.json').read_text())
-        _,_,payload=load_checkpoint(tmp_path/receipt['path'],'cpu')
-        state=payload['state']
-        assert state['retention']['strikes']==strikes
-        assert state['curriculum']==Curriculum(5,0).state_dict()
-        assert state['assessed']==state['round']==1250+50*strikes
-        assert state['ledger_dir']==str(tmp_path) and state['gravel_rounds']==400
-        assert payload['sampler']==dict(cursor=4321)
-        assert payload['fpm']['version']==12 and payload['updates']==55
-        torch.testing.assert_close(payload['policy']['std'],protected_weight)
-        assert payload['optimizer']['state']
-        assert payload['optimizer']['param_groups'][0]['lr']==retention.RECOVERY_LR
-    assert resets==[4321,4321]
-    assert state['phase']=='regression_stopped'
-    Path(state['retention']['anchor']['path']).write_bytes(b'corrupt')
-    with pytest.raises(ValueError,match='hash mismatch'):
-        retention.rollback(state,policy,fpm,learner)
+    monkeypatch.setattr(budget,'plan',lambda *a:{})
+    args=SimpleNamespace(output=out,continue_from=parent,start_level=3,device='cpu',num_envs=32,stop_after=1650)
+    training.train(args)
+    assert len(seen)==2 and seen[1]=='closed'
+    assert sha256(out/'best.pt')==sha256(seen[0])
+    args.continue_from=None
+    with pytest.raises(ValueError,match='start-level'):
+        training.train(args)
+    args.start_level=None
+    training.train(args)
+    assert len(seen)==3 and seen[-1]=='closed'
 
 
-def test_partial_progress_warning_and_recovery_limit(source):
-    state,path,_,_,learner=source
-    rows=manifest(5)
-    retention.assess(state,report(rows,path),rows,path)
-    state['retention']['strikes']=1
-    low=dict(backward_progress_ratio=.79)
-    assert [retention.after_update(state,learner,low) for _ in range(4)]==[False,False,True,False]
-    assert low['learning_rate']==retention.RECOVERY_LR
-    assert not retention.after_update(state,learner,dict(backward_progress_ratio=.8))
-    assert not state['retention']['low_progress_rounds']
+def test_final_thresholds_independent_of_development_gate(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step import evaluation,curriculum
+    rows=manifest(11,True)
+    scores={r['group_id']:dict(denominator=100,successes=90 if r['task'] in
+            ('FLAT','ROUGH','STOP','STAND') else 95) for r in rows}
+    monkeypatch.setattr(curriculum,'manifest',lambda *args:rows)
+    monkeypatch.setattr(evaluation,'run_evaluation',lambda *a,**kw:dict(summaries=scores,invalid_count=0))
+    def passed():
+        return evaluation.evaluate(None,tmp_path,None,SimpleNamespace(version=13),rows,
+                                   device='cpu',ledger_path=tmp_path/'ledger',final=True,level=11)['passed']
+    assert passed()
+    for row in (rows[0],rows[-1]):
+        score=scores[row['group_id']]
+        score['successes']-=1
+        assert not passed()
+        score['successes']+=1
 
 
-def test_v9_catches_loss_of_one_rough_stop_despite_family_average(source):
-    state,path,_,_,_ = source
-    rows = manifest(5)
-    retention.assess(state,report(rows,path),rows,path)
-    lost = report(rows,path)
-    group = next(r['group_id'] for r in rows if r['terrain']['kind']=='rough'
-                 and not r['terrain'].get('gravel') and r['task']=='STOP' and r['command'][0]==-.3)
-    lost['summaries'][group]['successes'] = 0
-    lost['successes'] -= 20
-    assert retention.ground_rates(lost,rows)['rough:-0.30'] == .875
-    assert retention.assess(state,lost,rows,path) == {'group:'+group:dict(best=1.,actual=0.)}
-
-
-@pytest.mark.parametrize('level,task',[(5,'STOP'),(6,'UP'),(9,'DOWN')])
-def test_v9_protects_gravel_and_stairs_after_promotion(source,level,task):
-    state,path,_,_,_ = source
-    rows = manifest(level)
-    state['curriculum']['level'] = level
-    passed = dict(report(rows,path),level=level,passed=True)
-    retention.assess(state,passed,rows,path)
-    group = next(r['group_id'] for r in rows if r['task']==task
-                 and (level!=5 or r['terrain'].get('gravel')))
-    assert 'group:'+group not in state['retention']['skills']
-    retention.protect_promotion(state,passed,path)
-    state['curriculum']['level'] += 1
-    review = manifest(level+1)
-    regression = dict(report(review,path),level=level+1)
-    regression['summaries'][group]['successes'] = 14
-    regression['successes'] -= 6
-    assert 'group:'+group in retention.assess(state,regression,review,path)
-
-
-def test_v9_high_speed_gait_retained_without_changing_promotion_gate(source):
-    state,path,_,_,_ = source
-    rows = manifest(5)
-    evidence = report(rows,path)
-    group = next(r['group_id'] for r in rows if r['task']=='STOP'
-                 and r['terrain']['kind']=='flat' and r['command'][0]==-.5)
-    gait = dict(speed=-.5,denominator=20,successes=20,quality_sum=19.)
-    evidence['summaries'][group]['gait'] = gait
-    assert not retention.assess(state,evidence,rows,path)
-    gait['quality_sum'] = 13.
-    assert 'gait:-0.50' in retention.assess(state,evidence,rows,path)
-
-
-def test_v9_group_peak_survives_a_better_aggregate_anchor(source):
-    state,path,_,_,_ = source
-    rows = manifest(5)
-    old = report(rows,path)
-    group = next(c['group_id'] for c in rows if c['terrain']['kind']=='rough'
-                 and not c['terrain'].get('gravel') and c['task']=='STOP' and c['command'][0]==-.5)
-    current = next(c['group_id'] for c in rows if c['terrain'].get('gravel'))
-    old['summaries'][current]['successes'] = 10
-    old['successes'] -= 10
-    retention.assess(state,old,rows,path)
-    better = report(rows,path)
-    better['summaries'][group]['successes'] = 16
-    better['successes'] -= 4
-    assert not retention.assess(state,better,rows,path)
-    assert state['retention']['anchor']['successes'] == better['successes']
-    assert state['retention']['skills']['group:'+group] == 1.
-    better['summaries'][group]['successes'] = 13
-    better['successes'] -= 3
-    assert 'group:'+group in retention.assess(state,better,rows,path)
-
-
-def test_v10_migration_separates_legacy_and_stricter_peaks(source):
-    _,path,*_ = source
-    rows=manifest(5)
-    old=report(rows,path)
-    gid=next(c['group_id'] for c in rows if c['task']=='STOP'
-             and c['terrain']['kind']=='flat' and c['command'][0]==.3)
-    windows={i:dict(passed=True,quality=.85,foot_peak_m=[.03,.03,.12,.045]) for i in range(20)}
-    old['summaries'][gid]['gait']=dict(speed=.3,denominator=20,successes=20,quality_sum=17.,cases=windows)
-    skills=retention.migrated_skills(old,5,dict(skills={'gait:+0.30':1.}))
-    assert skills['gait:+0.30']==0 and skills['legacy:gait:+0.30']==1.
-
-
-def test_v10_zero_history_blocks_promotion_without_rollback_then_protects_repair(source,tmp_path):
-    state,path,policy,fpm,learner=source
-    rows=manifest(5)
-    gid=next(c['group_id'] for c in rows if c['task']=='STOP'
-             and c['terrain']['kind']=='flat' and c['command'][0]==.6)
-    def probe(checkpoint,score):
-        r=report(rows,checkpoint)
-        r['gait_passed']=score>=16
-        r['summaries'][gid]['gait']=dict(speed=.6,denominator=20,successes=score,quality_sum=float(score))
-        return r
-    zero=probe(path,0)
-    state['retention']=dict(best=retention.ground_rates(zero,rows),skills=retention.skill_rates(zero,5),
-                            strikes=0,anchor=retention._anchor(path,zero,state['round']))
-    guard=state['retention']
-    for _ in range(3):
-        assert not retention.assess(state,zero,rows,path)
-    assert not guard['strikes']
-    state['round']+=50
-    fpm.version.fill_(13)
-    repaired=save_checkpoint(tmp_path,policy,fpm,learner,state)
-    assert not retention.assess(state,probe(repaired,16),rows,repaired)
-    assert guard['repair_anchor']['round']==state['round']
-    assert guard['anchor']['round']==1250
-    assert 'gait:+0.60' in retention.assess(state,zero,rows,path)
-    fpm.version.fill_(14)
-    retention.rollback(state,policy,fpm,learner)
-    assert int(fpm.version)==13
+def test_gravel_half_current_half_review_without_tiers():
+    from types import SimpleNamespace
+    from src.tasks.velocity.watch_your_step.environment import Environment
+    current,review=training_groups(3)
+    env=SimpleNamespace(fixed_cases=None,adaptation_cases=None,sample_cursor=[0]*32,
+                        num_envs=32,current_groups=current,review_groups=review,seed=42,lesson=3)
+    for _ in range(4):
+        rows=[Environment._new_case(env,i) for i in range(32)]
+        assert all(bool(r['terrain'].get('gravel'))==(i%2==0) for i,r in enumerate(rows))
+        assert all(r['terrain']['amplitude']==.08 for r in rows[::2])
+        assert {r['group_id'] for r in rows[::2]}=={r['group_id'] for r in current}
