@@ -6,11 +6,13 @@ from pathlib import Path
 import torch
 
 from .common import cases
+from .common.gait import uneven_pair
 from .common.checkpoint import sha256
 from .curriculum import GRAVEL_LEVEL, manifest, lesson_groups
 from .runtime import save_checkpoint
 
 
+FORWARD_GAIT = ('gait:+0.30', 'gait:+0.60', 'legacy:gait:+0.30', 'legacy:gait:+0.60')
 MAX_DROP = .15
 MAX_STRIKES = 3
 RECOVERY_LR = 2e-5
@@ -53,7 +55,10 @@ def skill_rates(report, level, *, include_current=False):
             gait = row['gait']
             if gait['denominator'] != 20 or not 0 <= gait['quality_sum'] <= 20:
                 raise ValueError('invalid gait retention evidence')
-            rates[f"gait:{gait['speed']:+.2f}"] = min(gait['successes'],gait['quality_sum']) / 20
+            key = f"gait:{gait['speed']:+.2f}"
+            rates[key] = min(gait['successes'],gait['quality_sum']) / 20
+            if 'legacy_quality_sum' in gait:
+                rates['legacy:'+key] = gait['legacy_quality_sum']/20
     return rates
 
 
@@ -67,6 +72,7 @@ def protect_promotion(state, report, path):
         promoted = skill_rates(report, report['level'], include_current=True)
         guard['skills'] = {k:max(v,guard['skills'].get(k,0.)) for k,v in promoted.items()}
         guard['anchor'] = _anchor(path,report,state['round'])
+        guard.pop('repair_anchor', None)
 
 
 def _verify_report(report, expected, digest, level):
@@ -80,6 +86,26 @@ def _verify_report(report, expected, digest, level):
 def _anchor(path, report, number):
     return dict(path=str(path.resolve()), sha256=sha256(path), round=number,
                 level=report['level'], successes=report['successes'])
+
+
+def migrated_skills(report, level, previous):
+    """Regrade v9 windows without comparing stricter scores with legacy peaks."""
+    skills = skill_rates(report, level)
+    for row in report['summaries'].values():
+        gait = row.get('gait')
+        if gait is None:
+            continue
+        key = f"gait:{gait['speed']:+.2f}"
+        windows = gait['cases']
+        if len(windows) != 20:
+            raise ValueError('incomplete parent gait windows')
+        skills['legacy:'+key] = skills[key]
+        skills[key] = sum(w['quality'] for w in windows.values()
+                          if w['passed'] and not uneven_pair(w['foot_peak_m'])) / 20
+    for key, peak in previous.get('skills', {}).items():
+        dest = 'legacy:'+key if key.startswith('gait:') else key
+        skills[dest] = max(peak, skills.get(dest, 0.))
+    return skills
 
 
 def seed_from_parent(parent, out, saved, state, policy, predictor, learner):
@@ -111,9 +137,15 @@ def seed_from_parent(parent, out, saved, state, policy, predictor, learner):
         raise ValueError('parent networks differ from evaluated checkpoint')
     if min(rates.values()) >= .90 and report['gait_passed']:
         # Capture the new reward version's clean Adam state on a reward migration.
+        skills = skill_rates(report,level)
+        if saved['state']['reward_version'] == 'wys-task-v9':
+            previous = saved['state'].get('retention', {})
+            skills = migrated_skills(report, level, previous)
+            rates = {k:max(v,previous.get('best',{}).get(k,0.)) for k,v in rates.items()}
         path = save_checkpoint(out/'protected', policy, predictor, learner, state)
-        state['retention'] = dict(best=rates, anchor=_anchor(path, report, number), strikes=0,
-                                  skills=skill_rates(report,level))
+        anchor = _anchor(path, report, number)
+        anchor['forward'] = {k:skills.get(k,0.) for k in FORWARD_GAIT}
+        state['retention'] = dict(best=rates, anchor=anchor, strikes=0, skills=skills)
 
 
 def assess(state, report, expected, path):
@@ -151,22 +183,33 @@ def assess(state, report, expected, path):
     # Moving the restorable anchor must not ratchet down previously measured
     # performance or forget a single high-speed gait probe.
     guard['skills'] = {k:max(v,skills.get(k,0.)) for k,v in current.items()}
-    if (report['gait_passed'] and all(v >= best[k]-.05-1e-9 for k,v in rates.items())
-            and all(current[k] >= min(.8,ref) for k,ref in skills.items())
-            and (level, report['successes']) > (prior['level'], prior['successes'])):
-        guard['anchor'] = _anchor(path, report, state['round'])
+    # The v9 anchor can have zero on both stricter probes. Protect progress
+    # even on a tied aggregate, before both probes qualify for promotion.
+    restored = guard.get('repair_anchor', prior).get('forward', {})
+    repair = any(restored.get(k, skills.get(k, 0.)) < min(.8, current.get(k, 0.))
+                 for k in FORWARD_GAIT)
+    better = (level, report['successes']) > (prior['level'], prior['successes'])
+    if (all(v >= best[k]-.05-1e-9 for k,v in rates.items())
+            and all(current[k] >= min(.8,ref) for k,ref in skills.items())):
+        if report['gait_passed'] and better:
+            guard['anchor'] = _anchor(path, report, state['round'])
+            guard.pop('repair_anchor', None)
+        elif repair:
+            guard['repair_anchor'] = dict(_anchor(path, report, state['round']),
+                                          forward={k:current.get(k,0.) for k in FORWARD_GAIT})
     return {}
 
 
 def rollback(state, policy, predictor, learner):
     """Restore the protected pair and matching Adam moments, never clocks or costs."""
     guard = state['retention']
-    anchor = guard['anchor']
+    anchor = guard.get('repair_anchor', guard['anchor'])
     path = Path(anchor['path'])
     if sha256(path) != anchor['sha256']:
         raise ValueError('protected checkpoint hash mismatch')
     saved = torch.load(path, map_location='cpu', weights_only=False)
     if (saved['state']['reward_version'] != state['reward_version']
+            or saved['state'].get('flat_options') != state.get('flat_options')
             or saved['state']['round'] != anchor['round']):
         raise ValueError('incompatible protected checkpoint')
     policy.load_state_dict(saved['policy'])

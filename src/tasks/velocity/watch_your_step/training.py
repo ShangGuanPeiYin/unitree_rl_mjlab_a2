@@ -10,7 +10,7 @@ from .conversion import initialize, load_teacher, SOURCE_SHA256
 from .curriculum import Curriculum, adaptation_manifest, manifest, LEVELS, GRAVEL_LEVEL
 from .environment import Environment
 from .fpm_training import Trajectories, RolloutTrace, fit
-from .learning import Learner
+from .learning import Learner, FLAT_TEACHER_WEIGHT
 from .perception import Predictor
 from .evaluation import evaluate
 from .handoff import import_round100, ROUND100_SHA
@@ -60,6 +60,19 @@ def refit(env,policy,predictor,ledger,seed,teacher=None,samples=500_000):
     return report
 
 
+def flat_options(args, prior):
+    defaults = dict(flat_teacher_weight=FLAT_TEACHER_WEIGHT, flat_rewards=True, flat_sampling=True)
+    saved = prior.get('flat_options', defaults)
+    options = {key:saved[key] if getattr(args,key,None) is None else getattr(args,key)
+               for key in defaults}
+    weight = options['flat_teacher_weight']
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError('invalid flat teacher weight')
+    if prior.get('reward_version') == REWARD_VERSION and options != saved:
+        raise ValueError('flat options differ from checkpoint')
+    return options
+
+
 def train(args, monitor=None):
     out=Path(args.output)
     parent=getattr(args,'continue_from',None)
@@ -91,6 +104,7 @@ def train(args, monitor=None):
         if (prior['phase']!='ppo' or not prior.get('reward_version')
                 or prior['num_envs']!=args.num_envs or not prior.get('ledger_dir')):
             raise ValueError('incompatible PPO continuation')
+    options = flat_options(args, prior)
     if ppo_from and (Path(ppo_from).resolve().parent == out.resolve() or
                      prior and prior.get('handoff_sha256') != ROUND100_SHA):
         raise ValueError('PPO handoff needs a distinct experiment directory')
@@ -119,10 +133,12 @@ def train(args, monitor=None):
         if state['num_envs']!=args.num_envs:raise ValueError('environment count differs')
         previous_reward_version=state['reward_version']
         optimizer_reset=previous_reward_version != REWARD_VERSION
-        learner=Learner(policy)
+        learner=Learner(policy, teacher_weight=options['flat_teacher_weight'])
         if optimizer_reset:
             # Only an explicit import into a fresh run may change the value scale.
-            state=dict(state, reward_version=REWARD_VERSION)
+            state=dict(state, reward_version=REWARD_VERSION, flat_options=options)
+            if previous_reward_version == 'wys-task-v9':
+                state['curriculum'] = dict(state['curriculum'], streak=0)
             state.pop('retention', None)  # Old Adam state cannot protect a new reward scale.
             # The first Adam update has no second-moment history. Start at the
             # adaptive KL schedule's floor and let that schedule ramp back up.
@@ -145,8 +161,8 @@ def train(args, monitor=None):
     elif ppo_from:
         policy,predictor=import_round100(ppo_from,device)
         teacher=None
-        learner=Learner(policy)
-        state=dict(phase='ppo',round=0,assessed=0,curriculum=Curriculum().state_dict(),
+        learner=Learner(policy, teacher_weight=options['flat_teacher_weight'])
+        state=dict(flat_options=options,phase='ppo',round=0,assessed=0,curriculum=Curriculum().state_dict(),
                    num_envs=args.num_envs,seed=42,fpm_refit_at=0,source_sha256=SOURCE_SHA256,
                    handoff_sha256=ROUND100_SHA,ledger_dir=str(ledger_dir.resolve()),
                    reward_version=REWARD_VERSION)
@@ -158,13 +174,14 @@ def train(args, monitor=None):
         policy,teacher,report=initialize(source,device)
         atomic_json(out/'conversion.json',report)
         predictor=Predictor().to(device).eval().requires_grad_(False)
-        learner=Learner(policy)
-        state=dict(phase='adaptation',round=0,assessed=0,adaptation_streak=0,
+        learner=Learner(policy, teacher_weight=options['flat_teacher_weight'])
+        state=dict(flat_options=options,phase='adaptation',round=0,assessed=0,adaptation_streak=0,
                    curriculum=Curriculum().state_dict(),num_envs=args.num_envs,seed=42,
                    fpm_refit_at=0,source_sha256=report['source_sha256'],reward_version=REWARD_VERSION)
     curriculum=Curriculum(**state['curriculum'])
     def training_env():
         instance=Environment(args.num_envs,predictor=predictor,device=device,level=curriculum.level,
+                           flat_rewards=options['flat_rewards'], flat_sampling=options['flat_sampling'],
                            gravel_rounds=state.get('gravel_rounds',0),
                            adaptation_cases=adaptation_cases if teacher is not None else None,training=True)
         if teacher is None:

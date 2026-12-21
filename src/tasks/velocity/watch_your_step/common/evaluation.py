@@ -626,7 +626,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
     identity=evaluation_identity(checkpoint,manifest,code_sha256,device,policy_identity=policy_identity)
     identity['worker_batch_size']=batch_size
     if check_gait:
-        identity['gait_window'] = 'flat-stop-v3'
+        identity['gait_window'] = 'flat-stop-v4'
     output=Path(output);output.mkdir(parents=True,exist_ok=True)
     identity_path=output/'identity.json'
     if identity_path.exists():
@@ -748,6 +748,7 @@ def run_evaluation(checkpoint,output,*,suite='dev',stage='C',level=3,device='cud
         summary=summarize_group(records,suite=suite,expected_cases=rows,require_geometry=True)
         if check_gait and gait_case(rows[0]):
             summary['gait'] = dict(successes=sum(r['gait']['passed'] for r in records),
+                                   legacy_quality_sum=sum(r['gait'].get('legacy_quality',0.) for r in records),
                                    quality_sum=sum(r['gait'].get('quality',0.) for r in records),
                                    denominator=len(records), speed=rows[0]['command'][0],
                                    cases={r['case_sha256']:r['gait'] for r in records})

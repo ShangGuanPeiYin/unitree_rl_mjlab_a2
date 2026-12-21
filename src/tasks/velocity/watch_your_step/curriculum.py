@@ -118,7 +118,7 @@ def cumulative_groups(level):
     return list(rows.values())
 
 
-def training_groups(level):
+def training_groups(level, flat_sampling=True):
     """Emphasize braking after forward travel in early lessons only."""
     current = lesson_groups(level)
     review = cumulative_groups(level-1) if level else []
@@ -135,6 +135,11 @@ def training_groups(level):
         current.extend([g for g in current if g['command'][0]==-.5])
         # A stand episode has no approach, so reserve a second independent slot.
         current.extend([g for g in current if g['task']=='STAND'])
+        if flat_sampling:
+            # Keep all reverse, brake and stand entries and the same terrain lanes.
+            for group in cumulative_groups(0):
+                if group['task'] == 'FLAT' and group['command'][0] > 0:
+                    review.extend([group] * (5 if group['command'][0] == .6 else 2))
     return current, review
 
 
@@ -163,10 +168,10 @@ def development_pass(summaries, current):
 def gait_pass(summaries, level):
     if level < GRAVEL_LEVEL:
         return True
-    # High speeds are retained as regression probes; preserve the original gate.
+    required = {-.3, .3, .6}
     checks = [row['gait'] for row in summaries.values()
-              if 'gait' in row and abs(row['gait']['speed']) == .3]
-    return (len(checks) == 2 and {row['speed'] for row in checks} == {-.3, .3}
+              if 'gait' in row and row['gait']['speed'] in required]
+    return (len(checks) == len(required) and {row['speed'] for row in checks} == required
             and all(row['denominator'] == 20 and 16 <= row['successes'] <= 20
                     and row.get('quality_sum',0.) >= 16.-1e-9 for row in checks))
 

@@ -33,7 +33,7 @@ class Domain:
 class Environment(PhysicalEnvironment):
     def __init__(self, num_envs, *, predictor, device='cuda:1', level=0, fixed_cases=None,
                  adaptation_cases=None, seed=42, training=False, domain=Domain(), gravel_rounds=0,
-                 grading=False, check_gait=False):
+                 grading=False, check_gait=False, flat_rewards=True, flat_sampling=True):
         if grading and (training or not fixed_cases):
             raise ValueError('grading requires fixed evaluation cases')
         self.grading = grading
@@ -48,7 +48,8 @@ class Environment(PhysicalEnvironment):
         self.gravel_skills = {}
         self.target_gravel = torch.zeros(num_envs,dtype=torch.bool,device=device)
         self.disturbance_steps = 0
-        self.gait = GaitHistory(num_envs, device)
+        self.gait = GaitHistory(num_envs, device, flat_rewards)
+        self.flat = torch.zeros_like(self.target_gravel)
         self.training = training
         self.adaptation_cases = (list({c['group_id']: c for c in adaptation_cases}.values())
                                  if adaptation_cases is not None else None)
@@ -60,7 +61,7 @@ class Environment(PhysicalEnvironment):
         self.hold_window = torch.zeros(num_envs,25,dtype=torch.bool,device=device)
         self.established = torch.zeros(num_envs,dtype=torch.bool,device=device)
         self.latest_scan = None
-        self.current_groups, self.review_groups = training_groups(level)
+        self.current_groups, self.review_groups = training_groups(level, flat_sampling)
         if level == GRAVEL_LEVEL:
             self.flat_groups = [g for g in self.review_groups if g['terrain']['kind'] == 'flat']
             self.rough_groups = [g for g in self.review_groups if g['terrain']['kind'] == 'rough']
@@ -182,6 +183,8 @@ class Environment(PhysicalEnvironment):
                 bool(t.get('gravel') and t.get('gravel_density',.28) == .28)
                 for t in (self.current_cases[i]['terrain'] for i in ids.tolist())
             ], dtype=torch.bool, device=self.device)
+        self.flat[ids] = torch.tensor([self.current_cases[i]['terrain']['kind'] == 'flat'
+                                       for i in ids.tolist()], dtype=torch.bool, device=self.device)
         self.gait.reset(ids)
         self.established[ids] = False
         self.hold_ticks[ids] = 0
@@ -245,6 +248,8 @@ class Environment(PhysicalEnvironment):
         frame['hold_established_now'] = now & (self.hold_ticks <= 150)
         frame['hold_established'] = self.established
         frame['hold_drift_m'] = (xy-self.hold_anchor).norm(dim=-1) * self.established
+        frame['flat_walk'] = self.flat & torch.tensor([p == 'WALK' for p in frame['phase']],
+                                                       device=self.flat.device)
         return compute_reward(frame, self.gait)
 
     def state_dict(self):

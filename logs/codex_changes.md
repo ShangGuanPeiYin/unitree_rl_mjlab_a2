@@ -5816,3 +5816,12 @@ tests/test_watch_your_step.py 增加实际 PPO 账本限额、评估边界和预
 
 - AGENTS.md、scripts/check.sh、.github/workflows/cpu-regression.yml。新增本地与 CI 共用的 CPU 回归入口，减少工作区与新检出的验证差异。增加提交范围、分支和远程目标核查，保留原有授权边界。
 - 隔离副本运行 `bash scripts/check.sh cpu`，tests/test_matched_cuda_driver.py 通过 34 项。未运行远程 CI、GPU 训练、物理仿真或实机。回退仅撤销本次差异，保留原工作区和历史日志。
+
+## 2026-12-21T10:14:18+08:00 multiskill 平地弹跳整改 wys-task-v10
+
+- 仅在 watch_your_step 工作区修改。针对用户报告的 R1700 +0.6 m/s 弹跳、后足峰差及双路执行副作用，learning.py 复用已有镜像分支，在平地稳态直行且跟踪达标的样本上用停梯度平均均值做辅助目标，按速度记录候选帧、误差、代价和教师 MSE。保留单路动作采样、PPO 概率路径、FPM 和部署接口。
+- environment.py、rewards.py、curriculum.py 增加平地 WALK 预热后的跨步峰差、净高波动和最低足峰约束，分环境重置并隔离阶段。碎石课平地轮换增加前进条目，保留原倒退、停车、站立及碎石调度。common/gait.py、common/evaluation.py、retention.py 保留原标准，补同轴峰差大于 4 cm 的失败条件及 +0.6 晋级门槛，隔离评分缓存、旧分和新分，保留已学技能并记录可恢复的修复进展。
+- scripts/train_watch_your_step.py、training.py、docs/watch_your_step.md 增加三个可独立关闭的训练选项及恢复校验。只读加载评估后 R1550（0ed1c207733e，SHA-256 7edd8bb6e837f4273e05fef016dae38a39d2f43ab2292f1fdf48585d0deff61f），CPU 临时目录验证父报告身份、模型与 FPM13、空 Adam 保护点保存及回滚，种子 42。逐例复算后 +0.3 和 +0.6 新分均为 0，−0.3 与 −0.5 均为 20/20。未运行训练入口或写原账本。
+- tests/test_watch_your_step.py、tests/test_wys_retention.py 覆盖掩码、窗口、重置、镜像梯度、模拟环境单路采样与概率重算、开关和微批一致性、晋级、迁移及回滚。首次收集发现倒退权重定义误改，已恢复原值并复测。a2 环境禁用 CUDA，bash scripts/check.sh cpu 通过 34 项，全套 python -m pytest -q -p no:cacheprovider tests 通过 154 项，1 条 torch.jit 弃用警告。CLI 帮助及 git diff --check 通过。仅自审，按要求待用户独立复核。未运行物理仿真、CUDA、正式训练、独立评估、实机或性能对照，未提交推送。
+
+- 2026-12-21T10:15:36+08:00 规划会话独立复核了执行会话的差异、单路 PPO 和镜像辅助项、历史窗口、晋级及修复恢复点。首次并行复测因源码仍在修改触发代码指纹保护，定稿后 a2 CPU 检查 34 项、全套 154 项均通过，保留 1 条 torch.jit 弃用警告。未验证 GPU、步态收益或实机。

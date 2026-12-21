@@ -12,6 +12,14 @@ def gait_case(case):
             and case['command'][0] in (-.5, -.3, .3, .6))
 
 
+def pair_gaps(peaks):
+    return np.abs(np.asarray(peaks)[::2] - np.asarray(peaks)[1::2])
+
+
+def uneven_pair(peaks):
+    return pair_gaps(peaks).max() > .04
+
+
 def measure_gait(z, feet_z, tangent, support, qdot, rewards):
     """One complete window, feet ordered FL / FR / RL / RR. Heights are in metres."""
     if len(z) != len(WINDOW):
@@ -28,12 +36,15 @@ def measure_gait(z, feet_z, tangent, support, qdot, rewards):
     quality = float(np.clip((.04-span)/.01,0.,1.))
     if span >= .04-1e-7:
         reasons.append('body_bounce')
-    if peaks.min() < .01 and peaks.max() > .06:
+    legacy_uneven = peaks.min() < .01 and peaks.max() > .06
+    legacy_quality = 0. if reasons or legacy_uneven or low_fast.max() > .30 else quality
+    if legacy_uneven or uneven_pair(peaks):
         reasons.append('uneven_swing')
     if low_fast.max() > .30:
         reasons.append('low_fast_swing')
     return dict(passed=not reasons, quality=0. if reasons else quality, frames=len(z), reasons=reasons,
-                body_p95_p05_m=span, foot_peak_m=peaks.tolist(),
+                body_p95_p05_m=span, foot_peak_m=peaks.tolist(), pair_gap_m=pair_gaps(peaks).tolist(),
+                legacy_quality=legacy_quality,
                 low_fast_fraction=low_fast.tolist(), support_fraction=support.mean(axis=0).tolist(),
                 qdot_rms_rad_s=float(np.sqrt(np.mean(qdot**2))),
                 reward_per_s={k:float(np.mean(v)/DT) for k,v in rewards.items()})

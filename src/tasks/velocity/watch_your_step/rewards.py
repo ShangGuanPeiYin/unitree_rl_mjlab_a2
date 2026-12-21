@@ -9,8 +9,11 @@ from .perception import rotate_inverse
 DT = .02
 
 
-REWARD_VERSION = 'wys-task-v9'
-WEIGHTS = dict(tracking_x=1., tracking_y=.5, tracking_yaw=.5,
+REWARD_VERSION = 'wys-task-v10'
+FLAT = dict(window=50, warmup=25, peak_free=.015, peak_scale=.03,
+            min_peak=.015, span_free=.015, span_scale=.025)
+WEIGHTS = dict(peak_skew=-.35, body_span=-.45, missing_lift=-.25,
+               tracking_x=1., tracking_y=.5, tracking_yaw=.5,
                vertical_velocity=-.5, roll_pitch_velocity=-.05, torque=-1e-5,
                joint_acceleration=-2.5e-8, action_rate=-.01, undesired_contact=-1.,
                joint_deviation=-1., stand=1., hold_pose=1., hold_support=.6, hold_linear=.5,
@@ -33,7 +36,7 @@ GAIT = dict(min_speed=.10, height=(.36,.44), rough_height=(.34,.46), height_scal
             support_steps=50, air_time=(.12,.32), air_ramp=.06,
             impact_start=.35, impact_scale=.75, normal_tau=.15,
             duty_tolerance=.15, duty_scale=.35)
-CONFIG = dict(version=REWARD_VERSION, weights=WEIGHTS, walk_weights=WALK_WEIGHTS, gait=GAIT,
+CONFIG = dict(flat=FLAT, version=REWARD_VERSION, weights=WEIGHTS, walk_weights=WALK_WEIGHTS, gait=GAIT,
               rough_weights=ROUGH_WEIGHTS, reverse_weights=REVERSE_WEIGHTS,
               tracking_scales=(.07,.15), error_tau=.4, error_knee=.10,
               hold_omega=.25, hold_tangent=.075,
@@ -63,7 +66,7 @@ def ground_tilt(frame, attitude, holding):
 
 class GaitHistory:
     """Ground gait history and a separate restart clock for all routes."""
-    def __init__(self, n, device):
+    def __init__(self, n, device, flat_rewards=True):
         self.airtime = AirtimeTracker(n, device)
         self.age = torch.zeros(n, dtype=torch.long, device=device)
         self.restart_age = torch.zeros_like(self.age)
@@ -74,14 +77,47 @@ class GaitHistory:
         self.contacts = torch.zeros_like(self.last_vz)
         self.error2 = torch.zeros(n,device=device)
         self.cursor = 0
+        self.flat_rewards = flat_rewards
+        self.flat_age = torch.zeros_like(self.age)
+        self.flat_speed = torch.zeros_like(self.error2)
+        self.flat_window = torch.zeros(FLAT['window'], n, 5, device=device)
+        self.flat_cursor = 0
 
     def reset(self, ids):
+        self.flat_age[ids] = 0
+        self.flat_speed[ids] = 0
+        self.flat_window[:, ids] = 0
         self.airtime.reset(ids)
         self.age[ids] = 0
         self.restart_age[ids] = 0
         self.normal[ids] = self.last_delta[ids] = self.last_vz[ids] = 0
         self.contacts[ids] = self.window[:, ids] = 0
         self.error2[ids] = 0.
+
+    def flat_terms(self, frame, gap, active):
+        command = frame['command']
+        speed = command[:, 0]
+        eligible = (active & frame.get('flat_walk', False) & ~frame['on_rough']
+                    & (speed > 0) & (command[:, 1:] == 0).all(-1)
+                    & (command == frame['request']).all(-1)
+                    & frame['foot_surface_valid'].all(-1) & ~frame['physical_failure'])
+        self.flat_age = (1 + self.flat_age * (speed == self.flat_speed)) * eligible
+        self.flat_speed.copy_(speed)
+        slot = self.flat_window[self.flat_cursor]
+        slot[:, :4].copy_(gap.clamp_min(0.))
+        slot[:, 4].copy_(frame['clearance'])
+        self.flat_cursor = (self.flat_cursor + 1) % len(self.flat_window)
+        # A full post-warmup window overwrites every previous segment.
+        ready = self.flat_age >= FLAT['warmup'] + len(self.flat_window)
+        high = self.flat_window.amax(0)
+        peaks = high[:, :4]
+        skew = (peaks[:, ::2] - peaks[:, 1::2]).abs().amax(-1)
+        span = high[:, 4] - self.flat_window[:, :, 4].amin(0)
+        missing = (1 - peaks.amin(-1)/FLAT['min_peak']).clamp_min(0.)
+        costs = dict(peak_skew=huber_square((skew-FLAT['peak_free']).clamp_min(0.)/FLAT['peak_scale']),
+                     body_span=huber_square((span-FLAT['span_free']).clamp_min(0.)/FLAT['span_scale']),
+                     missing_lift=missing.square())
+        return ready, {k:torch.where(ready & self.flat_rewards, x, 0.) for k,x in costs.items()}
 
     def update(self, frame, active):
         # A ring slot from before the current segment must never be subtracted.
@@ -159,7 +195,9 @@ def gait_terms(frame, history, active):
                  uneven_support=huber_square(skew), excess_lift=huber_square(excess),
                  airtime=credit.sum(-1).clamp_max(1.) * other_support * ~frame['physical_failure'],
                  landing_impact=impact, action_second_difference=second)
-    return {k: torch.where(active, value, 0.) for k, value in terms.items()}, attitude
+    ready, flat = history.flat_terms(frame, gap, active)
+    terms.update(flat)
+    return {k: torch.where(active, value, 0.) for k, value in terms.items()}, attitude, ready
 
 
 def weight_terms(raw, active, rough, reverse):
@@ -234,7 +272,7 @@ def compute_reward(frame, history=None):
               & (speed.abs() >= GAIT['min_speed']) & (frame['request'][:, 0] != 0))
     if history is None:
         history = GaitHistory(len(speed), speed.device)
-    gait, filtered = gait_terms(frame, history, active)
+    gait, filtered, flat_ready = gait_terms(frame, history, active)
     tilt = torch.where((active & rough)[:, None], filtered, attitude)
     dx=velocity[:,0]-speed
     narrow,wide=CONFIG['tracking_scales']
@@ -274,4 +312,4 @@ def compute_reward(frame, history=None):
     weighted['descent_band'] = CONFIG['descent_band'] * band
     weighted['failure'] = CONFIG['failure'] * failure.float()
     weighted['completion'] = CONFIG['completion'] * (frame['success'] & ~failure).float()
-    return torch.stack(list(weighted.values())).sum(0), dict(raw=raw, weighted=weighted)
+    return torch.stack(list(weighted.values())).sum(0), dict(raw=raw, weighted=weighted, flat_ready=flat_ready)

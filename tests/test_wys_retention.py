@@ -207,3 +207,44 @@ def test_v9_group_peak_survives_a_better_aggregate_anchor(source):
     better['summaries'][group]['successes'] = 13
     better['successes'] -= 3
     assert 'group:'+group in retention.assess(state,better,rows,path)
+
+
+def test_v10_migration_separates_legacy_and_stricter_peaks(source):
+    _,path,*_ = source
+    rows=manifest(5)
+    old=report(rows,path)
+    gid=next(c['group_id'] for c in rows if c['task']=='STOP'
+             and c['terrain']['kind']=='flat' and c['command'][0]==.3)
+    windows={i:dict(passed=True,quality=.85,foot_peak_m=[.03,.03,.12,.045]) for i in range(20)}
+    old['summaries'][gid]['gait']=dict(speed=.3,denominator=20,successes=20,quality_sum=17.,cases=windows)
+    skills=retention.migrated_skills(old,5,dict(skills={'gait:+0.30':1.}))
+    assert skills['gait:+0.30']==0 and skills['legacy:gait:+0.30']==1.
+
+
+def test_v10_zero_history_blocks_promotion_without_rollback_then_protects_repair(source,tmp_path):
+    state,path,policy,fpm,learner=source
+    rows=manifest(5)
+    gid=next(c['group_id'] for c in rows if c['task']=='STOP'
+             and c['terrain']['kind']=='flat' and c['command'][0]==.6)
+    def probe(checkpoint,score):
+        r=report(rows,checkpoint)
+        r['gait_passed']=score>=16
+        r['summaries'][gid]['gait']=dict(speed=.6,denominator=20,successes=score,quality_sum=float(score))
+        return r
+    zero=probe(path,0)
+    state['retention']=dict(best=retention.ground_rates(zero,rows),skills=retention.skill_rates(zero,5),
+                            strikes=0,anchor=retention._anchor(path,zero,state['round']))
+    guard=state['retention']
+    for _ in range(3):
+        assert not retention.assess(state,zero,rows,path)
+    assert not guard['strikes']
+    state['round']+=50
+    fpm.version.fill_(13)
+    repaired=save_checkpoint(tmp_path,policy,fpm,learner,state)
+    assert not retention.assess(state,probe(repaired,16),rows,repaired)
+    assert guard['repair_anchor']['round']==state['round']
+    assert guard['anchor']['round']==1250
+    assert 'gait:+0.60' in retention.assess(state,zero,rows,path)
+    fpm.version.fill_(14)
+    retention.rollback(state,policy,fpm,learner)
+    assert int(fpm.version)==13
