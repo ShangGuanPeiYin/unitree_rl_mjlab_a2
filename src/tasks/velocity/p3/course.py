@@ -25,6 +25,11 @@ def load_course(path=DEFAULT):
         if not math.isfinite(promotion) or not 0 < strict <= promotion:
             raise ValueError('invalid promotion velocity RMSE')
         extra = {'motion', 'reach', 'impact'}
+        if 'min_five' in transfer:
+            if not transfer['min_descent'] <= transfer['min_five'] <= 1:
+                raise ValueError('invalid five-step retention floor')
+            extra.update({'down_overspeed', 'down_margin', 'vertical', 'vertical_margin',
+                          'vertical_tau', 'vertical_peak', 'rear_calf'})
         if (not 1 <= transfer['stall_seconds'] <= 3 or
                 not 0 < transfer['min_descent'] <= 1 or
                 not 0 < transfer['min_flat'] <= 1 or
@@ -43,6 +48,8 @@ def load_course(path=DEFAULT):
         if transfer and (max(s['levels'], default=0) < 2 or
                          not 0 < s['minimum'] <= s['rounds']):
             raise ValueError('expected multi-step practice and positive round limits')
+        if transfer and 'min_five' in transfer and 5 not in s['levels']:
+            raise ValueError('five-step retention requires a five-step tile')
         lo, hi = s['speed']
         left, right = s['turn']
         if not (0 < s['reverse'] < 1 and 0 <= s['down'] < 1 - s['reverse']

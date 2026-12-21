@@ -1,4 +1,6 @@
 """P3 episodes on the V10 asset. No forward stair descent is sampled."""
+import math
+
 import torch
 
 from ..v07.events import euler_heading
@@ -17,6 +19,18 @@ def flat_outcomes(rmse, spin, drift, physical, limits, transfer):
     return eligible & (rmse[:, 0] <= strict), eligible & (rmse[:, 0] <= promotion)
 
 
+def monitor_rear(sample, contacts, rear_ids, hit, sustained):
+    """Observe all four physics samples without changing V10 termination."""
+    def monitored(*args, **kwargs):
+        result = sample(*args, **kwargs)
+        if kwargs.get('physics_dt') is not None:
+            duration = contacts.nonfoot_duration[:, rear_ids].amax(1)
+            hit.logical_or_(duration > 0)
+            sustained.logical_or_(duration >= .1 - 1e-6)
+        return result
+    return monitored
+
+
 class MobilityEnv(V10Env):
     def __init__(self, stage, config, num_envs, seed=42, device='cuda:0'):
         self.stage, self.config = stage, config
@@ -30,6 +44,14 @@ class MobilityEnv(V10Env):
         self.streak = torch.zeros_like(self.role)
         self.deadline = torch.zeros_like(self.role)
         self.transfer = config.get('transfer')
+        self.long_descent = 'down_overspeed' in config['rewards']
+        if self.long_descent:
+            self.alpha = -math.expm1(-DT / config['rewards']['vertical_tau'])
+            self.filtered_vz = torch.zeros(num_envs, device=device)
+            self.flight_stats = torch.zeros(num_envs, 4, device=device)
+            self.rear_hit = torch.zeros_like(self.role, dtype=torch.bool)
+            self.rear_long = torch.zeros_like(self.rear_hit)
+            self.rear_seen = torch.zeros_like(self.rear_hit)
         self.marker = torch.zeros(num_envs, device=device)
         self.idle = torch.zeros_like(self.role)
         self.depth = torch.zeros(num_envs, 4, device=device, dtype=torch.long)
@@ -45,6 +67,13 @@ class MobilityEnv(V10Env):
         self.body_ids = self.contacts.body_link_mask.nonzero().flatten()
         self.front_ids = [i for i, name in enumerate(self.contacts.link_names)
                           if name.endswith(('FL_thigh', 'FR_thigh'))]
+        if self.long_descent:
+            rear = [i for i, name in enumerate(self.contacts.link_names)
+                    if name.endswith(('RL_calf', 'RR_calf'))]
+            if len(rear) != 2:
+                raise RuntimeError('expected two rear calf contact links')
+            self.sample_contacts = monitor_rear(self.sample_contacts, self.contacts, rear,
+                                                self.rear_hit, self.rear_long)
         if stage['delay_ms']:
             self.delay = P2Delay(num_envs, device, capacity_ms=(10, 10, 10))
             self.reset()
@@ -81,6 +110,10 @@ class MobilityEnv(V10Env):
         self.marker[ids] = x
         self.depth[ids] = self.idle[ids] = 0
         self.front_contact[ids] = False
+        if self.long_descent:
+            self.filtered_vz[ids] = 0
+            self.flight_stats[ids] = 0
+            self.rear_seen[ids] = False
         self.age[ids] = self.streak[ids] = self.best[ids] = 0
         self.errors[ids] = 0
         seconds = (x + .65) / (-command[:, 0]).clamp_min(.25) + 5
@@ -119,6 +152,9 @@ class MobilityEnv(V10Env):
         previous = self.action_manager.action.clone()
         data = self.robot.data
         before = data.root_link_pos_w[:, 0].clone()
+        if self.long_descent:
+            self.rear_hit.zero_()
+            self.rear_long.zero_()
         body, nonfoot, actual, _ = self._simulate(actions)
         self.age += 1
         origin = self.origins[self.tile_ids]
@@ -170,8 +206,19 @@ class MobilityEnv(V10Env):
             actual - previous, data.joint_vel[:, self.joint_ids], slip, y, yaw,
             data.root_link_pos_w[:, 0] - before, gained, landed, physical | timeout)
         if self.transfer:
+            control = {}
+            if self.long_descent:
+                vz = data.root_link_lin_vel_w[:, 2]
+                self.filtered_vz.lerp_(vz, self.alpha)
+                self.rear_seen |= self.rear_hit
+                control = dict(speed=velocity.norm(dim=1), filtered_vz=self.filtered_vz,
+                               rear_contact=self.rear_hit, rise=self.rise)
+                # Between top and bottom edges, excluding approach and exit.
+                flight = down & (x >= 0) & (x < .2 * (self.levels - 1))
+                self.flight_stats += flight[:, None] * torch.stack(
+                    (torch.ones_like(x), -vx, -vz, (support.sum(1) < 2).float()), 1)
             extra = descent_rate(self.config['rewards'], self.command, x - (before - origin[:, 0]),
-                                 angular, data.root_link_lin_vel_w[:, 2], feet, pos, contact.any(1))
+                                 angular, data.root_link_lin_vel_w[:, 2], feet, pos, contact.any(1), **control)
             rewards += DT * down * extra
         if not torch.isfinite(rewards).all():
             raise FloatingPointError('nonfinite P3 rewards')
@@ -189,6 +236,14 @@ class MobilityEnv(V10Env):
                       front_contact=self.front_contact[ids], stalled=stalled[ids] & timeout[ids],
                       steps_down=self.best[ids], rmse=rmse[:, 0], yaw_rmse=rmse[:, 1],
                       duration=self.age[ids], drift=drift)
+        if self.long_descent:
+            # Reasons can overlap. Depth uses the base projection, not foot credit.
+            report.update(body=body[ids], nonfoot=nonfoot[ids], bounds=bounds[ids],
+                          fell=fell[ids], rear_contact=self.rear_seen[ids],
+                          rear_nonfoot=self.rear_long[ids], flight_stats=self.flight_stats[ids],
+                          base_depth=(self.levels - height.div(self.rise).round().long())[ids])
+            if self.delay is not None:
+                report['delayed'] = (self.delay.base[ids] > 0).any(1)
         # Finish the physical observation before an asynchronous reset. Newly
         # spawned worlds start with fresh history and an unaged first map.
         self._build_observation(True)

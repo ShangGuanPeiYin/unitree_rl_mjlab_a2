@@ -67,7 +67,8 @@ def motion_window(x, marker, ticks, down, limit):
     return marker, ticks, down & (ticks >= limit)
 
 
-def descent_rate(cfg, command, dx, angular, vertical_speed, feet, position, touching):
+def descent_rate(cfg, command, dx, angular, vertical_speed, feet, position, touching, *,
+                 speed=None, filtered_vz=None, rear_contact=None, rise=.2):
     # Subtract the yaw/velocity reward attainable at rest. Use signed motion
     # up to target speed, so simply standing at the lip loses reward.
     rest = cfg['velocity'] * torch.exp(-command[:, 0].square() / cfg['velocity_variance'])
@@ -80,5 +81,16 @@ def descent_rate(cfg, command, dx, angular, vertical_speed, feet, position, touc
     rate -= cfg['reach'] * (reach - .34).relu().clamp_max(.25) * (split > .07)
     rate -= cfg['impact'] * touching.float()
     rate -= .35 * (angular[:, 1].abs() - 1.).relu().square().clamp_max(9)
-    rate -= 2. * (-vertical_speed - .65).relu().square().clamp_max(4)
+    if 'down_overspeed' in cfg:
+        target = command[:, 0].abs()
+        excess = (speed - target - cfg['down_margin']).relu()
+        limit = target * (rise / .20) + cfg['vertical_margin']
+        sustained = (-filtered_vz - limit).relu()
+        # Keep an instantaneous guard for drops faster than the filtered signal.
+        peak = (-vertical_speed - cfg['vertical_peak']).relu()
+        rate -= cfg['down_overspeed'] * excess.square()
+        rate -= cfg['vertical'] * torch.maximum(sustained, peak).square().clamp_max(4)
+        rate -= cfg['rear_calf'] * rear_contact.float()
+    else:
+        rate -= 2. * (-vertical_speed - .65).relu().square().clamp_max(4)
     return rate

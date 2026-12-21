@@ -1,0 +1,195 @@
+{
+  "flat_seconds": 5,
+  "eval_interval": 25,
+  "flat_limits": {
+    "velocity_rmse": 0.1,
+    "yaw_rmse": 0.2,
+    "spin_drift": 0.25
+  },
+  "rewards": {
+    "velocity": 2.5,
+    "yaw": 1.2,
+    "velocity_variance": 0.085,
+    "yaw_variance": 0.16,
+    "overspeed": 2.0,
+    "overspeed_margin": 0.05,
+    "step": 1.0,
+    "descent_progress": 0.15,
+    "bottom": 6.0,
+    "failure": 10.0,
+    "motion": 4.0,
+    "reach": 10.0,
+    "impact": 5.0,
+    "down_overspeed": 6.0,
+    "down_margin": 0.08,
+    "vertical": 3.0,
+    "vertical_margin": 0.12,
+    "vertical_tau": 0.1,
+    "vertical_peak": 1.2,
+    "rear_calf": 3.0
+  },
+  "transfer": {
+    "stall_seconds": 1.6,
+    "promotion_velocity_rmse": 0.15,
+    "min_descent": 0.7,
+    "min_flat": 0.85,
+    "min_delayed_flat": 0.7,
+    "min_five": 0.95
+  },
+  "stages": [
+    {
+      "name": "flight7",
+      "minimum": 25,
+      "rounds": 500,
+      "levels": [
+        5,
+        7
+      ],
+      "rise": 0.2,
+      "down": 0.62,
+      "reverse": 0.12,
+      "speed": [
+        0.25,
+        0.5
+      ],
+      "turn": [
+        0.35,
+        0.85
+      ],
+      "delay_ms": 0
+    },
+    {
+      "name": "flight8",
+      "minimum": 25,
+      "rounds": 500,
+      "levels": [
+        5,
+        7,
+        8
+      ],
+      "rise": 0.2,
+      "down": 0.62,
+      "reverse": 0.12,
+      "speed": [
+        0.25,
+        0.5
+      ],
+      "turn": [
+        0.35,
+        0.85
+      ],
+      "delay_ms": 0
+    },
+    {
+      "name": "flight10",
+      "minimum": 25,
+      "rounds": 800,
+      "levels": [
+        5,
+        8,
+        10
+      ],
+      "rise": 0.2,
+      "down": 0.62,
+      "reverse": 0.12,
+      "speed": [
+        0.25,
+        0.5
+      ],
+      "turn": [
+        0.35,
+        0.85
+      ],
+      "delay_ms": 0
+    },
+    {
+      "name": "flight15",
+      "minimum": 25,
+      "rounds": 800,
+      "levels": [
+        5,
+        10,
+        15
+      ],
+      "rise": 0.2,
+      "down": 0.62,
+      "reverse": 0.12,
+      "speed": [
+        0.25,
+        0.5
+      ],
+      "turn": [
+        0.35,
+        0.85
+      ],
+      "delay_ms": 0
+    },
+    {
+      "name": "long20",
+      "minimum": 25,
+      "rounds": 1000,
+      "levels": [
+        5,
+        10,
+        15,
+        20
+      ],
+      "rise": 0.2,
+      "down": 0.62,
+      "reverse": 0.12,
+      "speed": [
+        0.25,
+        0.5
+      ],
+      "turn": [
+        0.35,
+        0.85
+      ],
+      "delay_ms": 0
+    },
+    {
+      "name": "delay5",
+      "minimum": 25,
+      "rounds": 600,
+      "levels": [
+        5,
+        10,
+        20
+      ],
+      "rise": 0.2,
+      "down": 0.62,
+      "reverse": 0.12,
+      "speed": [
+        0.25,
+        0.5
+      ],
+      "turn": [
+        0.35,
+        0.85
+      ],
+      "delay_ms": 5
+    },
+    {
+      "name": "delay10",
+      "minimum": 25,
+      "rounds": 800,
+      "levels": [
+        5,
+        10,
+        20
+      ],
+      "rise": 0.2,
+      "down": 0.62,
+      "reverse": 0.12,
+      "speed": [
+        0.25,
+        0.5
+      ],
+      "turn": [
+        0.35,
+        0.85
+      ],
+      "delay_ms": 10
+    }
+  ]
+}

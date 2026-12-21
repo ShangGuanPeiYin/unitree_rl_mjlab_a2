@@ -5759,3 +5759,10 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 按用户要求删除 src/tasks/velocity/p4 及 tests/test_p4_trot.py。将 P3 的 env.py 和 train.py 恢复至 1fd0fe8，移除 P4 专用入口和分支。核对整个 P3 源码目录与该提交一致，src、scripts、tests 和 CI 未发现该模块残留引用，R275 权重哈希未变。保留原有 Git 历史及其他版本的课程。
 
 在 a2 环境运行 bash scripts/check.sh cpu 通过 3 项，P3 descent 和 mobility 测试通过 20 项。仅自审，未运行 GPU、训练、独立评估或实机验证。
+
+## 2026-12-21 P3 R275 连续倒退下长楼梯
+
+- 新增 src/tasks/velocity/p3/long_descent.json，course.py 校验七阶段配置。固定 20 cm，5 级保持率至少 95%，其余各长度至少 70%，平地晋级和终验 RMSE 分别为 0.15 和 0.10。每 25 轮评估，上限 5000 轮。
+- rewards.py 和 env.py 在新课程中增加下楼水平超速、按坡度计算的垂向超速及后小腿接触成本。100 ms 指数低通与瞬时 1.2 m/s 超限量取最大值。四个物理子步监测后小腿，保留原终止条件。train.py 按级数统计终止原因、机身深度、按帧加权速度和支撑。延迟按实际三链路是否全零分组报告，合并判定晋级。
+- tests/test_p3_long_descent.py 覆盖配置、奖励、接触、统计和晋级。独立静态复核后补测延迟组分母。a2 环境 bash scripts/check.sh cpu 通过 3 项，tests/test_p3*.py 通过 29 项。GPU 1 以 128 环境、seed 42 验证 flight7 继承权重、动作和冻结 anchor，单次 PPO 更新 value 0.02535、KL 0.01269，reference 未变，delay10 分组评估通过。未做实机或最终策略验收。
+- 长训从 p3_reverse_transfer_B41_gate015/flight/best.pt 第 275 轮新建 logs/a2_v10/p3_long_descent_R275，4096 环境，lr 7.5e-6，max_std 0.10，keep_coef 2.5，entropy_coef 0，microbatch 2048。实际进度以该目录 manifest、training.log、评估及更新文件为准。

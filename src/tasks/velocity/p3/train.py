@@ -38,6 +38,21 @@ class FlatReplay:
         return index_batch(self.batch, torch.cat(pieces))
 
 
+def flight_metrics(table, mask):
+    row = {key: int(table[key][mask].sum()) for key in
+           ('physical', 'timeout', 'stalled', 'body', 'nonfoot', 'bounds', 'fell',
+            'front_contact', 'rear_contact', 'rear_nonfoot')}
+    depth = table['base_depth'][mask & ~table['success']]
+    bins, counts = depth.unique(return_counts=True)
+    row['failure_depth'] = {str(int(k)): int(v) for k, v in zip(bins, counts)}
+    frames, backward, downward, under = table['flight_stats'][mask].sum(0).tolist()
+    row['flight_frames'] = int(frames)
+    if frames:
+        row.update(backward_mps=backward/frames, downward_mps=downward/frames,
+                   under_supported=under/frames)
+    return row
+
+
 def summarize(reports):
     if not reports:
         return {}
@@ -61,9 +76,11 @@ def summarize(reports):
             row['progress'] = float((table['steps_down'][mask] / table['levels'][mask]).mean())
             row['by_level'] = {}
             for n in table['levels'][mask].unique():
-                selected = table['levels'] == n
+                selected = mask & (table['levels'] == n)
                 row['by_level'][str(int(n))] = dict(episodes=int(selected.sum()),
                                                      success=int(table['success'][selected].sum()))
+                if 'flight_stats' in table:
+                    row['by_level'][str(int(n))].update(flight_metrics(table, selected))
         result[name] = row
     return result
 
@@ -99,10 +116,14 @@ def descent_gate(report, transfer, stage, *, final=False):
     score = (.60 * worst + .20 * flight['success']/flight['episodes']
              + .10 * flight['progress'] + .10 * flat
              - .15 * flight['stalled']/flight['episodes'])
+    cleared = worst >= transfer['min_descent']
+    if 'min_five' in transfer:
+        five = groups['5']
+        cleared = cleared and five['success'] / five['episodes'] >= transfer['min_five']
     return dict(score=score, flat_min=strict, promotion_flat_min=promotion, descent_min=worst,
                 gate='final' if final else 'promotion',
-                strict_passed=strict >= floor and worst >= transfer['min_descent'],
-                passed=flat >= floor and worst >= transfer['min_descent'])
+                strict_passed=strict >= floor and cleared,
+                passed=flat >= floor and cleared)
 
 
 @torch.no_grad()
@@ -126,7 +147,13 @@ def evaluate(env, model):
         if pending.any():
             raise RuntimeError('incomplete P3 probe')
         result = summarize(reports)
-        return dict(score=score(result), tasks=result)
+        report = dict(score=score(result), tasks=result)
+        if 'delayed' in reports[0]:
+            report['by_delay'] = {}
+            for value, label in ((False, 'nominal'), (True, 'delayed')):
+                subset = [{k: v[r['delayed'] == value] for k, v in r.items()} for r in reports]
+                report['by_delay'][label] = summarize(subset)
+        return report
     finally:
         env.probing = False
         env.generator.set_state(state)
