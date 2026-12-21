@@ -5834,3 +5834,10 @@ tests/test_watch_your_step.py 增加实际 PPO 账本限额、评估边界和预
 - 更新 docs/watch_your_step.md、scripts/smoke_watch_your_step.py、tests/test_watch_your_step.py、tests/test_wys_retention.py 及 tests/test_wys_v9_{perception,rewards}.py，新增 scripts/smoke_watch_your_step_core.py。首次恢复测试替身缺少 load_state_dict，补充采样器断言。直接调用 pytest 时 a2 解析到其他 src 包，增加 pytest.ini 固定本仓库导入优先级。最终 a2 的 bash scripts/check.sh cpu 通过 34 项，pytest -q tests 通过 133 项，1 条 torch.jit 弃用警告。
 - 物理 GPU 1 首次 32 环境工程冒烟因 PPO KL 断言失败。第二次同批对照中默认 Adam eps=1e-8 的 KL 为 0.24427，eps=1e-4 的 KL 为 0.17707，更新后解析 KL 为 0.34905。固定该批数据、学习率 5e-5 和空 Adam 在 CPU 回放，eps=0.005 时 KL 为 0.02283，更新后解析 KL 为 0.03835。迁移优化器采用该 eps 并随检查点保存。未放宽检查门槛。
 - GPU 1（RTX 4090）第三次 32 环境复测通过。种子 42，R1650 迁移至第 3 课，FPM13 和策略重载一致。平地、碎石、上楼、正退下楼及停车共 8448 样本，WALK 4824、CLIMB 1056、DOWN 2112、DECEL 400、HOLD 56。上楼 1 个、下楼 4 个失败回合。末 1536 样本做 4 次 Adam 更新，loss 0.450383、KL 0.023858、更新后解析 KL 0.040851、重算动作对数概率最大差 0.000161。触发原 KL 自适应后学习率 3.3333e-5。更新后 Actor 已变化，FPM 不变，检查点往返通过。结果见忽略目录 logs/watch_your_step/smoke_core_v11_fyhh7p4f/result.json。三次共新增 25344 工程样本，累计 1976142/20000000，历史不确定工程样本 33 个未变。未启动 8096 环境长训，未做全量开发复评、最终验收、长期收敛或实机验证。仅自审，待用户独立复核。
+
+## 2026-12-21T11:20:00+08:00 支持 --continue-from 调整并行环境数（8096 → 4096）
+
+- 目的：为同机 GPU 1 腾出显存（供 `quadruped_supermimic` 并行运行），支持从已有 8096 环境 PPO 检查点续训时缩减 `num_envs` 至 4096。
+- 文件：`src/tasks/velocity/watch_your_step/training.py`。
+- 修改及理由：在显式 `--continue-from` 迁入新目录时，允许 `args.num_envs` 与源检查点不同；当环境数变化时仅重置采样器游标（`sampler=None`）并更新 `state['num_envs']`、在 `continuation.json` 记录 `previous_num_envs`/`num_envs`，同时共享父账本预算上限按 `max(args.num_envs, prior['num_envs'])` 计算，防止缩减环境数误触发既有账本超限。策略权重、FPM、优化器、轮次、课程状态与同目录原地恢复的严格环境数校验均保持不变。
+- 验证：a2 环境 `bash scripts/check.sh cpu` 34 passed，`pytest -q -p no:cacheprovider tests/test_watch_your_step.py tests/test_wys_retention.py` 72 passed（1 条既有 `torch.jit` 警告）；`git diff --check` 通过。未运行全量评估或实机验证。

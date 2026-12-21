@@ -97,8 +97,6 @@ def train(args, monitor=None):
 
     random.seed(42);np.random.seed(42);torch.manual_seed(42)
     device=args.device
-    adaptation_budget=200*args.num_envs*48
-    ppo_budget=PPO_ROUNDS*args.num_envs*48
     ppo_from = getattr(args,'ppo_from',None)
     latest = out/'latest.json'
     prior = json.loads(latest.read_text())['state'] if latest.exists() else {}
@@ -111,8 +109,11 @@ def train(args, monitor=None):
         policy,predictor,saved=load_checkpoint(parent,device,check_code=False)
         prior=saved['state']
         if (prior['phase']!='ppo' or not prior.get('reward_version')
-                or prior['num_envs']!=args.num_envs or not prior.get('ledger_dir')):
+                or not prior.get('ledger_dir')):
             raise ValueError('incompatible PPO continuation')
+    budget_envs = max(args.num_envs, prior.get('num_envs', args.num_envs)) if parent else args.num_envs
+    adaptation_budget=200*budget_envs*48
+    ppo_budget=PPO_ROUNDS*budget_envs*48
     start_level = getattr(args,'start_level',None)
     if start_level is not None and (not parent or prior['reward_version']==REWARD_VERSION
                                     or not 0 <= start_level < len(LEVELS)):
@@ -142,7 +143,9 @@ def train(args, monitor=None):
         state=saved['state']
         if state != prior:
             raise ValueError('latest receipt and checkpoint state differ')
-        if state['num_envs']!=args.num_envs:raise ValueError('environment count differs')
+        if not parent and state['num_envs']!=args.num_envs:
+            raise ValueError('environment count differs')
+        env_count_changed = bool(parent and state['num_envs']!=args.num_envs)
         previous_reward_version=state['reward_version']
         optimizer_reset=previous_reward_version != REWARD_VERSION
         if optimizer_reset:
@@ -153,12 +156,13 @@ def train(args, monitor=None):
             learner.rng.set_state(saved['learner_rng'])
             learner.updates=saved['updates']
         saved_rng=saved['rng']
-        sampler=None if optimizer_reset else saved['sampler']
+        sampler=None if (optimizer_reset or env_count_changed) else saved['sampler']
         if parent:
-            state=dict(state)
+            state=dict(state, num_envs=args.num_envs)
             state.pop('best',None)
             atomic_json(out/'continuation.json',dict(checkpoint=str(parent),sha256=digest,
                 previous_reward_version=previous_reward_version,reward_version=REWARD_VERSION,
+                previous_num_envs=prior['num_envs'],num_envs=args.num_envs,
                 optimizer_reset=optimizer_reset,previous_updates=saved['updates'],reward=CONFIG,
                 initial_learning_rate=learner.optimizer.param_groups[0]['lr'],
                 adam_eps=learner.optimizer.param_groups[0]['eps'],
