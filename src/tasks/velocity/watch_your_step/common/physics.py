@@ -495,6 +495,26 @@ class PhysicalEnvironment:
     def compute_reward(self, frame):
         raise NotImplementedError('policy environment must provide rewards')
 
+    def _recover_nonfinite(self, ids, origin, before_position, action_yaw):
+        """Supply a finite terminal frame without advancing the episode or sampler."""
+        # Masked MuJoCo reset also clears controls and the solver warm start.
+        # Place the temporary free root above the assigned tile, not at world zero.
+        self.sim.reset(ids)
+        data = self.sim.data
+        data.qpos[ids, :3] = origin[ids]
+        data.qpos[ids, 2] = origin[ids, 2] + 1.
+        data.qpos[ids, 3:7] = origin.new_tensor([1., 0., 0., 0.])
+        before_position[ids] = data.qpos[ids, :3] - origin[ids]
+        action_yaw[ids] = 0.
+        self.sim.forward()
+        self.sim.sense()
+        data.qfrc_actuator[ids] = 0.
+        self.contacts.reset(ids)
+        self.filter.reset(ids)
+        self.touchdowns.reset(ids)
+        for value in self.contacts.touchdown_sample.values():
+            value[ids] = 0
+
     def step(self, actions):
         from .physical_utils import euler_heading
         from mjlab.utils.lab_api.math import quat_apply_inverse
@@ -553,8 +573,21 @@ class PhysicalEnvironment:
         self.sim.sense()
         self.control_steps += 1
         self.physics.common_step_counter += 1
-        if not torch.isfinite(self.sim.data.qpos).all() or not torch.isfinite(self.sim.data.qvel).all():
-            raise FloatingPointError('nonfinite physics state')
+        nonfinite_env = (~torch.isfinite(self.sim.data.qpos).all(-1)
+                         | ~torch.isfinite(self.sim.data.qvel).all(-1))
+        recovering = bool(nonfinite_env.any())
+        if recovering:
+            if not self.auto_reset:
+                raise FloatingPointError('nonfinite physics state')
+            ids = nonfinite_env.nonzero().flatten()
+            self._recover_nonfinite(ids, origin, before_position, action_yaw)
+            density[ids] = 0.
+            for event in touchdown_events:
+                keep = ~nonfinite_env[event['world']]
+                for key in event:
+                    event[key] = event[key][keep]
+            print(f'nonfinite physics state at control step {self.control_steps}: '
+                  f'{len(ids)} training environments, first ids={ids[:16].tolist()}', flush=True)
         d = self.robot.data
         local = d.root_link_pos_w-origin
         feet = d.site_pos_w[:, self.foot_ids]
@@ -650,7 +683,7 @@ class PhysicalEnvironment:
         stable = ((d.root_link_lin_vel_w.norm(dim=-1) <= .05) & (d.root_link_ang_vel_w.norm(dim=-1) <= .25) &
                   attitude_ok & (clearance >= torch.where(on_rough, .28, .30)) &
                   self.contact_state['safe_support'].all(-1) & (tangent.mean(-1) <= .05))
-        physical_failure = (body_hit | (clearance < .12) | (roll.abs() > math.radians(70)) | (pitch.abs() > math.radians(70)) |
+        physical_failure = (nonfinite_env | body_hit | (clearance < .12) | (roll.abs() > math.radians(70)) | (pitch.abs() > math.radians(70)) |
                             (d.root_link_pos_w[:, 2] < expected_h-.5) | ~bounds)
         bottom_contact = (self.contacts.bottom_force > 5.) & bottom_side
         approach_level = ((feet_local[..., 0] < 0).all(-1) & (feet_local[..., 0] >= -2).all(-1) &
@@ -732,6 +765,8 @@ class PhysicalEnvironment:
             undesired_contact=body_hit | undesired,
             direction_xy=torch.stack((action_yaw.cos(), action_yaw.sin()), -1) *
                          torch.sign(command[:, :1]))
+        if recovering:
+            reward_frame['nonfinite_env'] = nonfinite_env
         reward, terms = self.compute_reward(reward_frame)
         reward = torch.where(padding, 0., reward)
         self.previous_qdot = d.joint_vel[:, self.joint_ids].clone()
@@ -743,7 +778,7 @@ class PhysicalEnvironment:
                      physical_failure=physical_failure & ~padding, task_completed=tensor(task_completions),
                      support_band_index=torch.tensor([s.band_next-1 for s in self.states], device=self.device))
         terminal = self.observe()
-        info = dict(frame=frame, episodes=episodes, terminal_observation=terminal, metadata=metadata,
+        info = dict(nonfinite_env=nonfinite_env, frame=frame, episodes=episodes, terminal_observation=terminal, metadata=metadata,
                     stand=stand, late_hold=late_hold,
                     success=success, failure=failure, timeout=tensor(timeouts), physical_samples=self.num_envs,
                     reward_terms=terms, hold_drift_m=reward_frame['hold_drift_m'],

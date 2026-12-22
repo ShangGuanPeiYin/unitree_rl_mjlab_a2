@@ -149,4 +149,9 @@ def compute_reward(frame, history=None):
     weighted['descent_band'] = CONFIG['descent_band'] * band
     weighted['failure'] = CONFIG['failure'] * failure.float()
     weighted['completion'] = CONFIG['completion'] * (frame['success'] & ~failure).float()
+    # A temporary recovery pose must not earn motion/hold credit or regularization.
+    if 'nonfinite_env' in frame:
+        for key, value in weighted.items():
+            if key != 'failure':
+                value.masked_fill_(frame['nonfinite_env'], 0.)
     return torch.stack(list(weighted.values())).sum(0), dict(raw=raw, weighted=weighted)

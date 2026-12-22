@@ -5848,3 +5848,11 @@ tests/test_watch_your_step.py 增加实际 PPO 账本限额、评估边界和预
 - 文件：`src/tasks/velocity/watch_your_step/curriculum.py`、`src/tasks/velocity/watch_your_step/training.py`、`tests/test_watch_your_step.py`。
 - 修改及理由：将开发期 `development_pass` 单组底线由 14/20 调至 10/20、`fast_track` 单组底线由 16/20 调至 14/20（保持当前平均 ≥85%、复习平均 ≥92%、总计 ≥95% 直通及末关连过两次要求不变）；同时允许 `--continue-from` 同版本续训时指定 `--start-level`（自动重置采样器并将 `assessed` 对齐当前轮号，避免切级后 0 轮先跑空评）。
 - 验证：a2 环境 `pytest -q -p no:cacheprovider tests/test_watch_your_step.py -k "curriculum or fast_track or continue or start_level or development_pass"` 5 passed；`git diff --check` 通过。随后从 `ppo_core_v11_n4096/best.pt`（R1800，1292/1320=97.9%）以 4096 环境启动 `ppo_core_v11_level4_stairs`（`--start-level 4`）。
+
+## 2026-12-22T12:37:45+08:00 multiskill 训练物理非有限值隔离与 GPU 0 续训准备
+
+- 核验 Level 4 楼梯 R1923（4096 环境，种子 42，FPM14，已评 R1900）源文件 ppo_001923_fpm0014_f18b54209e9d.pt 的 SHA-256 为 4857391d534fb73f59ea46d6cc88b51a5c9b5448dcb860de20bb8e25fbac5476，与 latest.json 一致。旧 R1924 第 5 个控制步预留未执行确认，继续使用原共享账本，不退款。
+- common/physics.py 仅在自动重置训练中按环境识别 qpos/qvel 非有限值。用 MuJoCo 掩码重置清理求解器及控制状态，在对应地形临时放置有限根姿态，重算派生状态，清理坏环境力矩、接触、触地事件。标记物理失败并经步末正常重置，避免重复换回合。rewards.py 对异常帧只保留 −20，learning.py 逐轮记录 nonfinite_resets，异常现场打印步号、数量和前 16 个环境编号。非自动重置仍抛出原异常。未查明原物理发散的具体起因。
+- scripts/run_watch_your_step.sh 和 scripts/train_watch_your_step.py 使 EGL 跟随 CUDA 设备，默认 1，允许 0，保留逻辑与物理设备一致性核验、资源监测和互斥锁。tests/test_watch_your_step.py 增加训练坏环境隔离、严格评估、EGL 参数及计数测试。初测修正 CPU 测试替身重力字段，并按 c5f8e63 已生效门槛验证 9/20 拒绝和 10/20、13/20 接受，未改动课程实现。
+- a2 的 bash scripts/check.sh cpu 通过 34 项，pytest -q -p no:cacheprovider tests 通过 140 项，1 条既有 torch.jit 弃用警告。物理 GPU 0 使用 R1923 和 4 个真实上楼环境分别注入 qpos、qvel NaN 及接触与力矩异常，仅环境 1 连续两次终止并获得 −20，其他回合编号不变，观测、奖励、接触诊断有限，下一步正常。关闭自动重置验证严格异常。工程账本增加 16 样本至 1976158，无新增不确定费用。仅自审，未做独立评估、长期稳定性或实机验证。
+- 按用户明确授权先同步 4886a6f、c5f8e63。push-check 首次提示存在多个提交，已核验完整提交顺序、父链、变更和远端哈希后单独同步两项。修复提交按常规单提交检查推送，随后按指令从 R1923 启动 ppo_core_v11_level4_cuda0，运行结果另行汇报。

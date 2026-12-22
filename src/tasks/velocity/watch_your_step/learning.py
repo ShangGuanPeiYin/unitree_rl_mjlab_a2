@@ -81,6 +81,7 @@ class Learner:
                 cmd = frame['command'][:, 0]
                 weighted = info['reward_terms']['weighted']
                 stats = {'reward_'+name:value.sum() for name,value in weighted.items()}
+                stats['nonfinite_resets'] = info['nonfinite_env'].sum()
                 for name,mask in [('forward', cmd >= .05), ('backward', cmd <= -.05)]:
                     stats[name+'_distance_m'] = (frame['v_body'][:,0]*cmd.sign()*mask).sum()*.02
                     stats[name+'_requested_m'] = (cmd.abs()*mask).sum()*.02
@@ -118,6 +119,7 @@ class Learner:
         if totals:
             stats = {k:float(v) for k,v in totals.items()}
             metrics = {k:v/(horizon*n) for k,v in stats.items() if k.startswith('reward_')}
+            metrics['nonfinite_resets'] = int(stats['nonfinite_resets'])
             for direction in ('forward','backward'):
                 target = stats[direction+'_requested_m']
                 metrics[direction+'_progress_ratio'] = stats[direction+'_distance_m']/target if target else None

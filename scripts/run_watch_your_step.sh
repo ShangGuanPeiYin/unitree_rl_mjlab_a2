@@ -10,6 +10,8 @@ for ((i=0; i<${#args[@]}; i++)); do
 done
 for ((i=0; i<${#args[@]}; i++)); do
   case "${args[i]}" in
+    --device) MUJOCO_EGL_DEVICE_ID="${args[i+1]#cuda:}" ;;
+    --device=*) MUJOCO_EGL_DEVICE_ID="${args[i]#--device=cuda:}" ;;
     --output) out="${args[i+1]}" ;;
     --output=*) out="${args[i]#--output=}" ;;
   esac

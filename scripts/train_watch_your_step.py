@@ -59,7 +59,8 @@ def main():
             from src.tasks.velocity.watch_your_step.common.resources import execution_lease,resolve_gpu,ResourceMonitor
             from src.tasks.velocity.watch_your_step.training import train
             gpu=resolve_gpu(args.device)
-            if gpu['index']!=1:raise ValueError('this training plan requires physical GPU 1')
+            if gpu['index'] not in (0,1) or args.device != f"cuda:{gpu['index']}":
+                raise ValueError('training requires matching logical and physical GPU 0 or 1')
             with execution_lease(gpu),ResourceMonitor(args.device,gpu) as monitor:
                 train(args,monitor)
         return

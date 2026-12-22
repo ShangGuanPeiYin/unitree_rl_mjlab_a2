@@ -318,9 +318,12 @@ def test_review_gate_retains_floor_and_complete_denominators():
         rows[key]['successes']-=1
         assert not development_pass(rows,{0})
         rows[key]['successes']+=1
-    rows[1]['successes']=13
+    # Keep review above 92% even at 9/20 to isolate the single-group floor.
+    rows.update({i:dict(denominator=20,successes=20) for i in (6,7)})
     rows[2]['successes']=20
-    assert not development_pass(rows,{0})
+    for score in (13,10,9):
+        rows[1]['successes']=score
+        assert development_pass(rows,{0}) == (score>=10)
     rows[1].update(successes=19,denominator=19)
     assert not development_pass(rows,{0})
 
@@ -906,7 +909,7 @@ def test_core_ppo_rollout_uses_one_actor_and_replays_exact_distribution(tmp_path
     frame=dict(command=cmd,v_body=cmd.clone(),yaw_rate=zero,phase=['WALK']*n,
                stable=zero.bool(),safe_support=feet.bool(),target_gravel=zero.bool(),
                pitch_deg=zero,roll_deg=zero)
-    info=dict(frame=frame,episodes=[],reward_terms=dict(weighted={'tracking_x':zero}),
+    info=dict(nonfinite_env=zero.bool(),frame=frame,episodes=[],reward_terms=dict(weighted={'tracking_x':zero}),
               hold_drift_m=zero,contact_diagnostics=dict(raw_upward=feet),stand=zero.bool(),late_hold=zero.bool())
     actions=[]
     def step(a):
@@ -921,6 +924,7 @@ def test_core_ppo_rollout_uses_one_actor_and_replays_exact_distribution(tmp_path
     dist=behavior_distribution(p,obs)
     torch.testing.assert_close(actions[0],dist.sample())
     torch.testing.assert_close(batch['log_prob'],dist.log_prob(batch['actions']).sum(-1))
+    assert batch['rollout_metrics']['nonfinite_resets']==0
     assert 'teacher_mask' not in batch
     metrics=learner.update(batch,env.predictor)
     assert math.isfinite(metrics['kl']) and math.isfinite(metrics['loss'])
@@ -934,3 +938,119 @@ def test_v10_uneven_pair_with_both_feet_lifted():
     result=measure_gait(np.full(400,.4),feet,np.zeros_like(feet),np.ones_like(feet),np.zeros((400,12)),{})
     assert result['reasons']==['uneven_swing']
     assert result['legacy_quality']==1. and result['quality']==0.
+
+
+@pytest.fixture
+def two_worlds():
+    """Run the control step, task clocks, contact filter and rewards on CPU with a fake solver."""
+    from types import SimpleNamespace as NS
+    import numpy as np
+    from src.tasks.velocity.watch_your_step.common import physics
+    from src.tasks.velocity.watch_your_step.common.tasks import TaskState
+    from src.tasks.velocity.watch_your_step.common.evaluation import EpisodeMetrics
+    from src.tasks.velocity.watch_your_step.rewards import compute_reward
+
+    env = object.__new__(physics.PhysicalEnvironment)
+    env.num_envs, env.device, env.auto_reset = 2, torch.device('cpu'), True
+    env.control_steps = env.physics_step_id = 0
+    env.physics = NS(_sim_step_counter=0, common_step_counter=0)
+    env.scene = NS(write_data_to_sim=lambda:None, update=lambda dt:None)
+    env.terminal_done = torch.zeros(2,dtype=torch.bool)
+    env.terminal_records = {}
+    env.episode_tensor = torch.zeros(2,dtype=torch.long)
+    env.episode_ids = [0,0]
+    env.current_cases = [cases.case_from_group(lesson_groups(0)[0],i) for i in range(2)]
+    env.states = list(map(TaskState,env.current_cases))
+    env.metrics = list(map(EpisodeMetrics,env.current_cases))
+    env.tile_ids = torch.zeros(2,dtype=torch.long)
+    env.terrains = [physics.geometry.terrain_from_case(env.current_cases[0])]
+    env.ground = env.gravel_plane = None
+    env.gravel_index = torch.tensor([-1])
+    env.widths = torch.full((2,),4.)
+    env.origins = torch.zeros(1,3)
+    env.g_level = torch.ones(2)
+    env.command = torch.tensor([[.3,0.,0.]]*2)
+    env.request = env.command.clone()
+    env.joint_ids,env.foot_ids = list(range(12)),list(range(4))
+    joints = torch.zeros(2,12)
+    env.previous_qdot = joints.clone()
+    env.action_term = NS(_processed_actions=joints)
+    env.action_manager = NS(action=joints,process_action=lambda a:None,apply_action=lambda:None)
+    env.query_surface = lambda xy,ids:(torch.zeros(xy.shape[:-1]),torch.ones(xy.shape[:-1],dtype=torch.bool))
+    pos = torch.tensor([[0.,0.,.4,1.,0.,0.,0.]]*2)
+    vel = torch.zeros(2,6)
+    data = NS(qpos=pos,qvel=vel,qfrc_actuator=joints.clone())
+    d = NS(root_link_pos_w=pos[:,:3],root_link_quat_w=pos[:,3:],root_link_lin_vel_w=vel[:,:3],
+           root_link_ang_vel_w=vel[:,3:],root_link_lin_vel_b=vel[:,:3],root_link_ang_vel_b=vel[:,3:],
+           joint_pos=joints,default_joint_pos=joints,joint_vel=joints,projected_gravity_b=torch.zeros(2,3),
+           site_pos_w=torch.zeros(2,4,3),site_lin_vel_w=torch.zeros(2,4,3))
+    env.robot = NS(data=d,indexing=NS(joint_ids=torch.arange(12),joint_v_adr=torch.arange(12)))
+    def reset(ids):
+        pos[ids]=0.
+        vel[ids]=0.
+    env.sim = NS(data=data,mj_model=NS(jnt_range=np.zeros((12,2))),reset=reset,
+                 step=lambda:None,forward=lambda:None,sense=lambda:None)
+    env.contacts = c = object.__new__(physics.ActualContacts)
+    c.sample = lambda *a,**kw:None
+    c.body_link_mask = torch.tensor([True])
+    c.link_force,c.nonfoot_duration = torch.zeros(2,1,3),torch.zeros(2,1)
+    c.touchdown_sample = dict(total_upward=torch.zeros(2,4),load_upward=torch.zeros(2,4),
+                              point=torch.zeros(2,4,3))
+    for name in ('foot_force','point','normal'):
+        setattr(c,name,torch.zeros(2,4,3))
+    for name in ('upward','platform_force','bottom_force','found','support_geom','tread'):
+        setattr(c,name,torch.zeros(2,4))
+    env.touchdowns = physics.TouchdownEvents(2)
+    env.filter = physics.ContactFilter(2,'cpu')
+    def reward(frame):
+        frame['hold_drift_m']=torch.zeros(2)
+        return compute_reward(frame)
+    env.compute_reward=reward
+    env._build_observation=lambda advance:None
+    env._observation=dict(pos=pos,vel=vel,torque=data.qfrc_actuator)
+    env.reset_calls=[]
+    env._reset_ids=lambda ids:env.reset_calls.append(ids.tolist())
+    return env
+
+
+@pytest.mark.parametrize('field,value',[('qpos',float('nan')),('qvel',float('inf'))])
+def test_nonfinite_training_isolated_terminal(two_worlds,field,value):
+    env=two_worlds
+    def corrupt():
+        env.sim.sense=lambda:None
+        getattr(env.sim.data,field)[1,0]=value
+        env.sim.data.qfrc_actuator[1]=float('nan')
+        env.contacts.point[1]=float('nan')
+        env.contacts.foot_force[1]=float('nan')
+    env.sim.sense=corrupt
+    obs,reward,done,info=env.step(torch.zeros(2,12))
+    assert env.reset_calls==[[1]] and done.tolist()==[False,True]
+    assert torch.equal(info['frame']['physical_failure'],done)
+    assert torch.equal(info['nonfinite_env'],done) and torch.equal(info['fpm_done'],done)
+    assert info['episodes'][0]['env_id']==1 and info['episodes'][0]['physical_failure']
+    assert reward[1]==-20 and reward[0]>0 and torch.isfinite(reward).all()
+    assert obs['pos'][0,2]==pytest.approx(.4)
+    for group in (obs,info['terminal_observation'],info['contact_diagnostics'],info['reward_terms']['weighted']):
+        assert all(torch.isfinite(t).all() for t in group.values())
+
+
+def test_nonfinite_evaluation_stays_strict(two_worlds):
+    env=two_worlds
+    env.auto_reset=False
+    env.sim.data.qvel[0,2]=float('nan')
+    with pytest.raises(FloatingPointError,match='nonfinite physics state'):
+        env.step(torch.zeros(2,12))
+    assert not env.reset_calls and torch.isnan(env.sim.data.qvel[0,2])
+
+
+@pytest.mark.parametrize('args,expected', [([], '1'), (['--device','cuda:0'], '0'),
+                                           (['--device=cuda:0'], '0'), (['--device','cuda:1'], '1')])
+def test_launcher_egl_matches_device(tmp_path,args,expected):
+    import os
+    import subprocess
+    probe=tmp_path/'probe'
+    probe.write_text('#!/bin/bash\necho "$MUJOCO_EGL_DEVICE_ID"\n')
+    probe.chmod(0o700)
+    subprocess.run(['bash',str(ROOT/'scripts/run_watch_your_step.sh'),'--output',str(tmp_path),*args],
+                   env=dict(os.environ,A2_PYTHON=str(probe)),check=True)
+    assert (tmp_path/'train.log').read_text().strip()==expected
