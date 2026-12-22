@@ -60,6 +60,13 @@ def quality_metrics(table, mask):
                steps_mean=table['steps'][mask].float().mean(0).tolist())
     for key in ('penetration', 'unsafe', 'nonfoot', 'body', 'bounds', 'timeout', 'physical'):
         row[key] = int(table[key][mask].sum())
+    if 'unsafe_flags' in table:
+        names = ('roll', 'pitch', 'clearance', 'no_support', 'overspeed')
+        row['unsafe_counts'] = dict(zip(names, table['unsafe_flags'][mask].sum(0).tolist()))
+        row['four_down'] = float(table['four_ticks'][mask].sum()/table['zone_ticks'][mask].sum().clamp_min(1))
+        row['distance_m'] = table['same_distance'][mask].mean(0).tolist()
+        row['lift_mean'] = table['lifts'][mask].mean(0).tolist()
+        row['lift_height_m'] = (table['lift_sum'][mask].sum(0)/table['lifts'][mask].sum(0).clamp_min(1)).tolist()
     active = mask & (table['frames'] > 0)
     if active.any():
         for key in ('under', 'speed', 'slip'):
@@ -279,6 +286,18 @@ def update(env, learner):
                 peak_reserved_mib=torch.cuda.max_memory_reserved() // 2**20)
 
 
+def reverse_guard(report, progress):
+    groups = report.get('by_delay', {'all': report['tasks']})
+    ok = all('reverse' in tasks and tasks['reverse']['episodes'] > 0 and
+             tasks['reverse']['success']/tasks['reverse']['episodes'] >= .95 and
+             tasks['reverse']['rmse'] <= .08 for tasks in groups.values())
+    progress['bad_reverse'] = 0 if ok else progress.get('bad_reverse', 0) + 1
+    report['reverse_ok'] = ok
+    if not ok:
+        report.update(passed=False, strict_passed=False)
+    return ok
+
+
 def train(args):
     cfg = load_course(args.config)
     out = args.output_dir
@@ -298,6 +317,11 @@ def train(args):
                     parent_total=parent.get('total'), parent_schema=source['schema'],
                     seed=args.seed, num_envs=args.num_envs, lr=args.lr, keep_coef=args.keep_coef,
                     max_std=args.max_std, microbatch=args.microbatch, rollout=ROLLOUT)
+    probe = getattr(args, 'h040_probe', False)
+    if probe:
+        if not cfg.get('active_gait') or cfg['stages'][0]['name'] != 'H040':
+            raise ValueError('expected H040 gait course')
+        manifest['probe_limit'] = 100
     latest = out/'latest.pt'
     if args.resume:
         if json.loads((out/'manifest.json').read_text()) != manifest:
@@ -365,10 +389,21 @@ def train(args):
                           stage=name, round=number, model=model.state_dict()))
                 metric = report['score']
                 best_so_far = progress['best']
+                healthy = not cfg.get('active_gait') or reverse_guard(report, progress)
+                if best_so_far is None and not healthy:
+                    raise RuntimeError('unsafe initial reverse baseline')
                 passed = report.get('passed', False)
                 if quality:
                     progress['consecutive'] = progress.get('consecutive', 0) + 1 if passed else 0
-                if best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score']):
+                if not healthy:
+                    if progress['bad_reverse'] >= 2:
+                        restore = best if best_so_far['passed'] else candidate
+                        model.load_state_dict(_load(restore)['model'])
+                        learner.reset_optimizer(learner.lr * .5)
+                        progress['bad_reverse'] = 0
+                        progress['reverse_rollbacks'] = progress.get('reverse_rollbacks', 0) + 1
+                        report['rollback'] = dict(reason='reverse', to=best_so_far['round'], lr=learner.lr)
+                elif best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score']):
                     progress['best'] = dict(round=number, score=metric, passed=passed)
                     _save(best if passed else candidate, dict(schema=SCHEMA, run_id=run_id, stage=name, round=number,
                                      score=metric, model=model.state_dict()))
@@ -387,8 +422,8 @@ def train(args):
             if progress['best'] is None:
                 gate()
                 snapshot()
-            while progress['round'] < stage['rounds']:
-                if transfer and progress['round'] >= stage['minimum'] and promoted():
+            while progress['round'] < (100 if probe else stage['rounds']):
+                if not probe and transfer and progress['round'] >= stage['minimum'] and promoted():
                     break
                 row = update(env, learner)
                 progress['round'] += 1
@@ -400,6 +435,9 @@ def train(args):
                 if number % cfg['eval_interval'] == 0 or number == stage['rounds']:
                     gate()
                 snapshot()
+            if probe:
+                print('H040 probe complete', progress, flush=True)
+                return
             restore = best if progress['best']['passed'] else candidate
             model.load_state_dict(_load(restore)['model'])
             if transfer and not promoted():
@@ -432,6 +470,7 @@ def main():
     p.add_argument('--microbatch', type=int, default=2048)
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--resume', action='store_true')
+    p.add_argument('--h040-probe', action='store_true')
     args = p.parse_args()
     if args.num_envs < 64 or not math.isfinite(args.lr) or args.lr <= 0:
         p.error('need at least 64 environments and positive finite lr')

@@ -99,7 +99,7 @@ def descent_rate(cfg, command, dx, angular, vertical_speed, feet, position, touc
 
 
 def height_reward(cfg, command, velocity, yaw_rate, rise, vz, valid_steps,
-                  support, support_ticks, slip_speed, success, failed):
+                  support, support_ticks, slip_speed, success, failed, shaping=None):
     """Six descent terms. All rates integrate over DT, events pay once."""
     target = command[:, 0].abs()
     error = (velocity - command[:, :2]).square().sum(1)
@@ -115,4 +115,8 @@ def height_reward(cfg, command, velocity, yaw_rate, rise, vz, valid_steps,
     rate = (tracking_rate - cfg['slip'] * slip - cfg['support'] * under
             - cfg['excess'] * (excess.square() + drop.square()))
     events = cfg['step'] * valid_steps.sum(1) + cfg['bottom'] * success
+    if shaping is not None:
+        from .active import components
+        terms = components(cfg, tracking_rate, slip_speed, under, excess, drop, shaping)
+        return sum(terms.values()) + torch.where(failed, -cfg['failure'], events)
     return DT * rate + torch.where(failed, -cfg['failure'], events)

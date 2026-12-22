@@ -19,6 +19,8 @@ def load_course(path=DEFAULT):
     rewards = cfg['rewards']
     transfer = cfg.get('transfer')
     height = cfg.get('height_reward')
+    if cfg.get('active_gait') and height is None:
+        raise ValueError('active gait needs height rewards')
     if height is not None:
         if not transfer or cfg.get('solid_stairs') is not True:
             raise ValueError('quality course requires solid stairs and transfer')
@@ -73,7 +75,7 @@ def load_course(path=DEFAULT):
                 and 0 < lo <= hi <= .65 and 0 < left <= right <= 1.5
                 and type(s['rounds']) is int and s['rounds'] > 0
                 and type(s['delay_ms']) is int and 0 <= s['delay_ms'] <= 10
-                and 0.08 <= s.get('rise', .2) <= .2
+                and (.04 if cfg.get('active_gait') else .08) <= s.get('rise', .2) <= .2
                 and bool(s['levels']) == bool(s['down'])
                 and all(type(n) is int and 1 <= n <= 20 for n in s['levels'])):
             raise ValueError(f"invalid P3 stage {s['name']}")

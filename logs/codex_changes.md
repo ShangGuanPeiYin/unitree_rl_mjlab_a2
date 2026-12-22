@@ -5774,3 +5774,9 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - p3/gait.py、quality.py、env.py、rewards.py 和 course.py 增加分足主动换阶、持续危险判定、穿透监测、200 ms 到底与过程门禁、六组专用奖励。height_descent.json 混合 5/10/20 级，8 阶段 5000 轮上限。train.py 分报完成与合格，名义/延迟各自达标，连续两次才晋级。未过门禁只存候选，H100 保存诊断轨迹。
 - 新增 tests/test_p3_gait.py、test_p3_quality.py、test_p3_height_descent.py。独立静态审查后修复平地失败扣分，追加异步回放测试。bash scripts/check.sh cpu 3 项通过，tests/test_p3*.py 加 V10 grounded_scenarios 和 env_contract 共 67 项通过。R375 原 376 条 10 级成功轨迹使用原到底且滑移按 0 乐观复判，晋级/终验均为 0，合成正常交替轨迹通过。192 环境 H100 GPU 冒烟跑通一次 PPO 及评估，32 个下楼样本 1 到底、0 合格、0 穿透。未做实机及终验。
 - 正式运行目录 logs/a2_v10/p3_height_descent_omni100，GPU 1 共享，seed 42，4096 环境，lr 1e-5，max_std 0.12，keep 2.5，entropy 0。后续结果以该目录日志为准。
+
+## 2026-12-22 P3 H040 主动换阶短训
+- p3/active.py、env.py、rewards.py 新增分足抬升与后摆增量、前足加权、顶部承重滑移及粘地门控。分报抬脚、同踏面距离、四足承重、换阶及五类危险终止。保留旧课程、平地奖励及模型。
+- course.py、height_gait.json、train.py 新增 4–20 cm 课程及 --h040-probe 独立 100 轮停止路径。每 25 轮评估，倒退严格率至少 95% 且平均 RMSE 不超过 0.08，连续两次退化恢复受保护权重。保持池按五类平地各采 256，空池跳过，冻结 R100 为参考。
+- scripts/p3_gait_audit.py 基于保存运动学及几何接触近似，未计终局。每秒过程奖励原值到新值，R100 平地反事实 2.677 到 0.186，H100 R275 十级 0.242 到 -4.737，R375 #892 -2.475 到 -7.268，抖腿 0 到 0.024（一次有界抬脚），静止 0。不可作为同条件性能对照。
+- tests/test_p3_active.py 等 P3 测试 48 通过，bash scripts/check.sh cpu 3 通过，独立静态复核发现的抬脚统计、短接触门控、抖腿对照已修复及复核。提交时尚未运行 H040 GPU 短训及视频验收，不启动长训。

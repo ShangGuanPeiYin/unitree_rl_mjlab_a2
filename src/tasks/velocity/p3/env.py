@@ -47,6 +47,8 @@ class MobilityEnv(V10Env):
         self.streak = torch.zeros_like(self.role)
         self.deadline = torch.zeros_like(self.role)
         self.transfer = config.get('transfer')
+        from .active import ActiveFeet
+        self.active = ActiveFeet(num_envs, device) if config.get('active_gait') else None
         self.height_cfg = config.get('height_reward')
         if self.height_cfg:
             self.gait = FootTransfers(num_envs, device)
@@ -130,6 +132,8 @@ class MobilityEnv(V10Env):
         self.depth[ids] = self.idle[ids] = 0
         self.front_contact[ids] = False
         if self.height_cfg:
+            if self.active:
+                self.active.reset(ids)
             self.gait.reset(ids)
             self.quality.reset(ids)
         if self.long_descent:
@@ -207,10 +211,19 @@ class MobilityEnv(V10Env):
             # Exclude the flat approach and exit from speed/support averages.
             flight = down & (x >= 0) & (x < .2 * (self.levels - 1))
             surface = self.contacts.geom_top[self.contacts.support_geom.clamp_min(0)]
+            slip_speed = data.site_lin_vel_w[:, self.foot_ids, :2].norm(dim=2)
+            shaping = None
+            if self.active:
+                # Start at rear-foot entry and finish at front-foot exit.
+                zone = down & (feet[:, :, 0].amin(1) < .2*(self.levels-1)) & (feet[:, :, 0].amax(1) >= 0)
+                old_depth = self.gait.depth
+                shaping = self.active.advance(self.gait, feet, self.contact_state['contact_raw'],
+                    (tops > 5.) & valid, surface, zone, velocity.norm(dim=1) > .05, slip_speed, self.levels)
             valid_steps = self.gait.step(feet, self.contact_state['contact_raw'],
                                          support & self.contacts.support, surface,
                                          self.levels, self.rise)
-            slip_speed = data.site_lin_vel_w[:, self.foot_ids, :2].norm(dim=2)
+            if self.active:
+                self.active.landed(self.gait.depth > old_depth)
             unsafe = self.quality.step(
                 down, flight, roll, pitch, z-height, velocity.norm(dim=1),
                 data.root_link_lin_vel_w[:, 2], support, slip_speed,
@@ -249,7 +262,7 @@ class MobilityEnv(V10Env):
             descent = height_reward(
                 self.height_cfg, self.command, velocity, angular[:, 2], self.rise,
                 self.quality.vz, valid_steps, support, self.quality.ticks[:, 5],
-                slip_speed, good, physical | timeout)
+                slip_speed, good, physical | timeout, shaping)
             rewards = torch.where(down, descent, rewards)
         elif self.transfer:
             control = {}
@@ -284,6 +297,8 @@ class MobilityEnv(V10Env):
                       steps_down=self.best[ids], rmse=rmse[:, 0], yaw_rmse=rmse[:, 1],
                       duration=self.age[ids], drift=drift)
         if self.height_cfg:
+            if self.active:
+                report.update(self.active.report(ids, self.quality.ticks))
             report.update(completed=landed[ids], steps=self.gait.count[ids],
                           unsafe=unsafe[ids], nonfoot=nonfoot[ids], body=body[ids],
                           bounds=bounds[ids], **{key: v[ids] for key, v in metrics.items()})
