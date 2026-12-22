@@ -5766,3 +5766,11 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - rewards.py 和 env.py 在新课程中增加下楼水平超速、按坡度计算的垂向超速及后小腿接触成本。100 ms 指数低通与瞬时 1.2 m/s 超限量取最大值。四个物理子步监测后小腿，保留原终止条件。train.py 按级数统计终止原因、机身深度、按帧加权速度和支撑。延迟按实际三链路是否全零分组报告，合并判定晋级。
 - tests/test_p3_long_descent.py 覆盖配置、奖励、接触、统计和晋级。独立静态复核后补测延迟组分母。a2 环境 bash scripts/check.sh cpu 通过 3 项，tests/test_p3*.py 通过 29 项。GPU 1 以 128 环境、seed 42 验证 flight7 继承权重、动作和冻结 anchor，单次 PPO 更新 value 0.02535、KL 0.01269，reference 未变，delay10 分组评估通过。未做实机或最终策略验收。
 - 长训从 p3_reverse_transfer_B41_gate015/flight/best.pt 第 275 轮新建 logs/a2_v10/p3_long_descent_R275，4096 环境，lr 7.5e-6，max_std 0.10，keep_coef 2.5，entropy_coef 0，microbatch 2048。实际进度以该目录 manifest、training.log、评估及更新文件为准。
+
+## 2026-12-22 P3 纯平地 R100 起步的实体楼梯高度课程
+
+- 从 p3_omni_reverse_B41/omni/best.pt 启动。CPU MuJoCo 13 条平地指令、3 组关节扰动，4 档倒退速度下每足在后 4 秒内至少摆动 9 次。未改模型、地图、PPO 或旧课程。
+- v10/geometry.py、v10/env.py 为实体楼梯增加可选落地实心块、实体平台和该地形专用接触参数。默认仍为薄板。GPU 1 用 R375 固定 128 例 15 级对照，足心低于踏面 1 cm / 伴随反向受力的回合数，原薄板 114/106，仅实体 73/15，实体 priority 2、solref 0.01/1 及 solimp 0.98/0.995 得 2/0，最终 solref 0.01/0.75 和 solimp 0.99/0.999 得 0/0。优先级亦改变非足接触摩擦，效果不能全部归因于厚度。详见 logs/a2_v10/p3_checks/height_R100/。
+- p3/gait.py、quality.py、env.py、rewards.py 和 course.py 增加分足主动换阶、持续危险判定、穿透监测、200 ms 到底与过程门禁、六组专用奖励。height_descent.json 混合 5/10/20 级，8 阶段 5000 轮上限。train.py 分报完成与合格，名义/延迟各自达标，连续两次才晋级。未过门禁只存候选，H100 保存诊断轨迹。
+- 新增 tests/test_p3_gait.py、test_p3_quality.py、test_p3_height_descent.py。独立静态审查后修复平地失败扣分，追加异步回放测试。bash scripts/check.sh cpu 3 项通过，tests/test_p3*.py 加 V10 grounded_scenarios 和 env_contract 共 67 项通过。R375 原 376 条 10 级成功轨迹使用原到底且滑移按 0 乐观复判，晋级/终验均为 0，合成正常交替轨迹通过。192 环境 H100 GPU 冒烟跑通一次 PPO 及评估，32 个下楼样本 1 到底、0 合格、0 穿透。未做实机及终验。
+- 正式运行目录 logs/a2_v10/p3_height_descent_omni100，GPU 1 共享，seed 42，4096 环境，lr 1e-5，max_std 0.12，keep 2.5，entropy 0。后续结果以该目录日志为准。

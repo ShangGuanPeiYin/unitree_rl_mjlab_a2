@@ -18,6 +18,17 @@ def load_course(path=DEFAULT):
         raise ValueError('invalid P3 flat limits')
     rewards = cfg['rewards']
     transfer = cfg.get('transfer')
+    height = cfg.get('height_reward')
+    if height is not None:
+        if not transfer or cfg.get('solid_stairs') is not True:
+            raise ValueError('quality course requires solid stairs and transfer')
+        if set(height) != {'tracking', 'step', 'slip', 'support', 'excess', 'bottom', 'failure'} or not all(
+                math.isfinite(x) and x > 0 for x in height.values()):
+            raise ValueError('invalid height rewards')
+        for key in ('quality_levels', 'final_levels'):
+            rates = transfer.get(key, [])
+            if len(rates) != 3 or not all(0 < v <= 1 for v in rates):
+                raise ValueError('expected three quality thresholds')
     extra = set()
     if transfer is not None:
         strict = cfg['flat_limits']['velocity_rmse']
@@ -35,8 +46,12 @@ def load_course(path=DEFAULT):
                 not 0 < transfer['min_flat'] <= 1 or
                 not 0 < transfer['min_delayed_flat'] <= 1):
             raise ValueError('invalid descent thresholds')
-    if set(rewards) != extra | {'velocity', 'yaw', 'velocity_variance', 'yaw_variance', 'overspeed',
-                        'overspeed_margin', 'step', 'descent_progress', 'bottom', 'failure'}:
+    keys = {'velocity', 'yaw', 'velocity_variance', 'yaw_variance', 'overspeed', 'overspeed_margin'}
+    if height is not None:
+        keys.add('failure')
+    if height is None:
+        keys |= extra | {'step', 'descent_progress', 'bottom', 'failure'}
+    if set(rewards) != keys:
         raise ValueError('invalid P3 reward keys')
     if any(not math.isfinite(v) or v <= 0 for v in (*rewards.values(), *cfg['flat_limits'].values())):
         raise ValueError('invalid P3 reward parameters')
@@ -50,6 +65,8 @@ def load_course(path=DEFAULT):
             raise ValueError('expected multi-step practice and positive round limits')
         if transfer and 'min_five' in transfer and 5 not in s['levels']:
             raise ValueError('five-step retention requires a five-step tile')
+        if height is not None and s['levels'] != [5, 10, 20]:
+            raise ValueError('height course requires all three stair lengths')
         lo, hi = s['speed']
         left, right = s['turn']
         if not (0 < s['reverse'] < 1 and 0 <= s['down'] < 1 - s['reverse']

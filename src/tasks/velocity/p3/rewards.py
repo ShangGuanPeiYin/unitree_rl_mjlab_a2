@@ -22,6 +22,8 @@ def reward(cfg, command, down, velocity, angular, gravity, delta_action, qdot,
     rate -= .04 * angular[:, :2].square().sum(1) + .10 * slip
     rate -= .008 * delta_action.square().sum(1) + .0003 * qdot.square().sum(1)
     rate -= down * (1.5 * (lateral / .2).square().clamp_max(4) + 2 * (1 - yaw.cos()))
+    if 'descent_progress' not in cfg:
+        return DT * rate - cfg['failure'] * failed, error, yaw_error
     progress = -cfg['descent_progress'] * dx * down
     events = cfg['step'] * steps_gained + cfg['bottom'] * landed
     total = DT * rate + progress + torch.where(failed, -cfg['failure'], events)
@@ -94,3 +96,23 @@ def descent_rate(cfg, command, dx, angular, vertical_speed, feet, position, touc
     else:
         rate -= 2. * (-vertical_speed - .65).relu().square().clamp_max(4)
     return rate
+
+
+def height_reward(cfg, command, velocity, yaw_rate, rise, vz, valid_steps,
+                  support, support_ticks, slip_speed, success, failed):
+    """Six descent terms. All rates integrate over DT, events pay once."""
+    target = command[:, 0].abs()
+    error = (velocity - command[:, :2]).square().sum(1)
+    rest = torch.exp(-target.square() / .04)
+    tracking_rate = cfg['tracking'] * (torch.exp(-error / .04) - rest)
+    # Do not reward spinning or waiting at the edge.
+    tracking_rate -= .25 * yaw_rate.square()
+    slip = (support * slip_speed.square()).sum(1)
+    count = support.sum(1)
+    under = (2 - count).clamp_min(0) * (support_ticks >= 3)
+    excess = (velocity.norm(dim=1) - target - .08).relu()
+    drop = (-vz - target * (rise / .20) - .12).relu()
+    rate = (tracking_rate - cfg['slip'] * slip - cfg['support'] * under
+            - cfg['excess'] * (excess.square() + drop.square()))
+    events = cfg['step'] * valid_steps.sum(1) + cfg['bottom'] * success
+    return DT * rate + torch.where(failed, -cfg['failure'], events)

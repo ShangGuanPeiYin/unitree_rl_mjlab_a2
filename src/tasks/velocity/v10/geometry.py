@@ -13,6 +13,8 @@ class Terrain:
     mode: str = 'G'
     rise: float = field(default=.2, repr=False)  # P3 introductory drops only
 
+    solid_stairs: bool = field(default=False, repr=False)
+
     def __post_init__(self):
         if self.mode not in spec.SCENARIO_ENCODINGS:
             raise ValueError(f'Unsupported terrain encoding {self.mode!r}: V10 supports only G (ground below platform)')
@@ -41,9 +43,9 @@ def primitives(t):
     out=[]
     if t.kind=='stairs':
         out.append(Primitive('approach_ground',-2,front,-2,2,0,.1))
-        out += [Primitive(f'tread_{k}',(k-1)*.2,k*.2,-.4,.4,k*t.rise,.01) for k in range(1,t.N+1)]
+        out += [Primitive(f'tread_{k}',(k-1)*.2,k*.2,-.4,.4,k*t.rise,k*t.rise if t.solid_stairs else .01) for k in range(1,t.N+1)]
     out.append(Primitive('under_platform',front,front+14,-2,2,0,.1))
-    out.append(Primitive('platform',front,front+14,-t.W/2,t.W/2,high,.01))
+    out.append(Primitive('platform',front,front+14,-t.W/2,t.W/2,high,high if t.kind=='stairs' and t.solid_stairs else .01))
     return tuple(out)
 
 
@@ -114,4 +116,5 @@ def terrain_from_case(c):
     task=c['task']
     return Terrain('flat' if task.startswith('F_') else 'platform' if task.startswith('P_') else 'stairs',
                    N=int(c.get('stairs',c.get('N',0))), H=float(c.get('height',c.get('H',0))),
-                   W=float(c.get('width',c.get('W',4))),rise=float(c.get('rise',.2)),mode=c.get('encoding',c.get('mode','G')))
+                   W=float(c.get('width',c.get('W',4))),rise=float(c.get('rise',.2)),mode=c.get('encoding',c.get('mode','G')),
+                   solid_stairs=c.get('solid_stairs',False))

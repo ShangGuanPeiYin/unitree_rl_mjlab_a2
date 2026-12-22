@@ -31,6 +31,12 @@ def _generator(terrains,origins,seed):
                                     pos=np.array(p.center)+origins[tid]+shift,size=p.half,
                                     contype=1,conaffinity=1,condim=3,friction=(.6,.005,.0001),
                                     rgba=(.3,.5,.7,1.))
+                    if t.solid_stairs and t.kind == 'stairs':
+                        # Override the foot's soft (20 ms) contact on this tile only.
+                        # 10 ms is twice the physics step, MuJoCo's refsafe limit.
+                        g.priority = 2
+                        g.solref[:] = (.010, .75)
+                        g.solimp[:] = (.99, .999, .001, .5, 2.)
                     geometries.append(TerrainGeometry(geom=g,color=(.3,.5,.7,1.)))
             return TerrainOutput(origin=shift,geometries=geometries)
     return TerrainGeneratorCfg(seed=seed,size=(32.,12.*len(terrains)),num_rows=1,num_cols=1,

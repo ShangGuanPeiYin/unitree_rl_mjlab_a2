@@ -53,6 +53,20 @@ def flight_metrics(table, mask):
     return row
 
 
+def quality_metrics(table, mask):
+    row = dict(completed=int(table['completed'][mask].sum()),
+               completion_rate=float(table['completed'][mask].float().mean()),
+               quality_success_rate=float(table['success'][mask].float().mean()),
+               steps_mean=table['steps'][mask].float().mean(0).tolist())
+    for key in ('penetration', 'unsafe', 'nonfoot', 'body', 'bounds', 'timeout', 'physical'):
+        row[key] = int(table[key][mask].sum())
+    active = mask & (table['frames'] > 0)
+    if active.any():
+        for key in ('under', 'speed', 'slip'):
+            row[key] = float(table[key][active].mean())
+    return row
+
+
 def summarize(reports):
     if not reports:
         return {}
@@ -74,11 +88,15 @@ def summarize(reports):
                 if key in table:
                     row[key] = int(table[key][mask].sum())
             row['progress'] = float((table['steps_down'][mask] / table['levels'][mask]).mean())
+            if 'completed' in table:
+                row.update(quality_metrics(table, mask))
             row['by_level'] = {}
             for n in table['levels'][mask].unique():
                 selected = mask & (table['levels'] == n)
                 row['by_level'][str(int(n))] = dict(episodes=int(selected.sum()),
                                                      success=int(table['success'][selected].sum()))
+                if 'completed' in table:
+                    row['by_level'][str(int(n))].update(quality_metrics(table, selected))
                 if 'flight_stats' in table:
                     row['by_level'][str(int(n))].update(flight_metrics(table, selected))
         result[name] = row
@@ -100,8 +118,38 @@ def score(report):
     return result
 
 
+def quality_gate(report, transfer, stage, final):
+    # No credit for mere arrival. Each length and delay cohort must pass.
+    cohorts = ([report['by_delay'][key] for key in ('nominal', 'delayed')]
+               if stage['delay_ms'] else [report['tasks']])
+    thresholds = transfer['final_levels' if final else 'quality_levels']
+    floor = transfer['min_delayed_flat' if stage['delay_ms'] else 'min_flat']
+    strict, promotion, rates = [], [], []
+    cleared = True
+    for tasks in cohorts:
+        for role in ROLES[:-1]:
+            row = tasks.get(role, {})
+            n = row.get('episodes', 0)
+            strict.append(row['success']/n if n else 0.)
+            promotion.append(row['promotion_success']/n if n else 0.)
+        groups = tasks.get('descend', {}).get('by_level', {})
+        for length, threshold in zip(stage['levels'], thresholds, strict=True):
+            row = groups.get(str(length), {})
+            rate = row['success']/row['episodes'] if row.get('episodes') else 0.
+            cleared &= rate >= threshold and row.get('penetration', 0) == 0
+            rates.append(rate)
+    flat = min(strict if final else promotion)
+    return dict(score=sum(rates)/len(rates), descent_min=min(rates),
+                flat_min=min(strict), promotion_flat_min=min(promotion),
+                gate='final' if final else 'promotion',
+                strict_passed=cleared and min(strict) >= floor,
+                passed=cleared and flat >= floor)
+
+
 def descent_gate(report, transfer, stage, *, final=False):
     """Require every stair length, including the hardest, to pass independently."""
+    if 'quality_levels' in transfer:
+        return quality_gate(report, transfer, stage, final)
     tasks = report['tasks']
     flight = tasks['descend']
     rows = [tasks[k] for k in ROLES[:-1]]
@@ -126,8 +174,27 @@ def descent_gate(report, transfer, stage, *, final=False):
                 passed=flat >= floor and cleared)
 
 
+def save_replay(path, reports, slots, commands, frames):
+    """One quality pass per length, or a clearly flagged diagnostic if none passed."""
+    rows = {k: torch.cat([r[k] for r in reports]).cpu() for k in reports[0]}
+    clips = {}
+    for n in (5, 10, 20):
+        ids = (rows['levels'] == n).nonzero().flatten().tolist()
+        if not ids:
+            continue
+        i = max(ids, key=lambda j: (bool(rows['success'][j]), int(rows['steps'][j].min()),
+                                    bool(rows['completed'][j]), -float(rows['under'][j])))
+        slot = int(rows['ids'][i])
+        index = int((slots == slot).nonzero().item())
+        end = int(rows['duration'][i])
+        clips[n] = dict(slot=slot, command=commands[index].cpu(),
+                        trajectory=torch.stack([frame[index] for frame in frames[:end]]).cpu(),
+                        report={k: v[i].tolist() for k, v in rows.items()})
+    _save(path, clips)
+
+
 @torch.no_grad()
-def evaluate(env, model):
+def evaluate(env, model, *, replay=None):
     """Score exactly the first deterministic episode per slot, even with async resets."""
     state = env.generator.get_state()
     env.generator.manual_seed(92461)
@@ -135,8 +202,15 @@ def evaluate(env, model):
     reports = []
     try:
         obs = env.reset()
+        if replay is not None:
+            slots = (env.role == DESCEND).nonzero().flatten()
+            commands = env.command[slots].clone()
+            frames = []
         pending = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
         for _ in range(int(env.deadline.max())):
+            if replay is not None:
+                # Pre-step only. Never splice an automatically reset pose into a clip.
+                frames.append(torch.cat((env.sim.data.qpos[slots], env.gait.count[slots]), 1))
             obs, _, done, report = env.step(model(obs))
             first = pending[report['ids']]
             if first.any():
@@ -146,6 +220,8 @@ def evaluate(env, model):
                 break
         if pending.any():
             raise RuntimeError('incomplete P3 probe')
+        if replay is not None:
+            save_replay(replay, reports, slots, commands, frames)
         result = summarize(reports)
         report = dict(score=score(result), tasks=result)
         if 'delayed' in reports[0]:
@@ -210,6 +286,7 @@ def train(args):
     source = _load(args.checkpoint)
     warm = source['schema'] == SCHEMA
     transfer = cfg.get('transfer')
+    quality = 'height_reward' in cfg
     if source['schema'] != P2_SCHEMA and not warm:
         raise ValueError('expected a P2 or P3 training checkpoint')
     if transfer and not warm:
@@ -253,6 +330,8 @@ def train(args):
         stage = cfg['stages'][idx]
         name = stage['name']
         best = out/name/'best.pt'
+        # Ungated checkpoints can support diagnostics/recovery, never promotion.
+        candidate = out/name/'candidate.pt' if quality else best
         env = MobilityEnv(stage, cfg, args.num_envs, args.seed + idx)
         try:
             if resume is not None:
@@ -270,30 +349,46 @@ def train(args):
             def gate():
                 number = progress['round']
                 print(f'P3 {name} R{number} probe', flush=True)
-                report = evaluate(env, model)
+                replay = None
+                if quality and idx == 0:
+                    import mujoco
+                    replay = out/name/f'replay_{number:06d}.pt'
+                    replay.parent.mkdir(parents=True, exist_ok=True)
+                    if not (replay.parent/'scene.mjb').exists():
+                        mujoco.mj_saveModel(env.sim.mj_model, str(replay.parent/'scene.mjb'))
+                report = evaluate(env, model, replay=replay) if replay else evaluate(env, model)
                 if transfer:
                     report.update(descent_gate(report, transfer, stage,
                                                final=idx == len(cfg['stages']) - 1))
+                if quality and idx == 0:
+                    _save(out/name/f'review_{number:06d}.pt', dict(schema=SCHEMA, run_id=run_id,
+                          stage=name, round=number, model=model.state_dict()))
                 metric = report['score']
                 best_so_far = progress['best']
                 passed = report.get('passed', False)
+                if quality:
+                    progress['consecutive'] = progress.get('consecutive', 0) + 1 if passed else 0
                 if best_so_far is None or (passed, metric) > (best_so_far['passed'], best_so_far['score']):
                     progress['best'] = dict(round=number, score=metric, passed=passed)
-                    _save(best, dict(schema=SCHEMA, run_id=run_id, stage=name, round=number,
+                    _save(best if passed else candidate, dict(schema=SCHEMA, run_id=run_id, stage=name, round=number,
                                      score=metric, model=model.state_dict()))
                 elif (metric < best_so_far['score'] - .08 or (best_so_far['passed'] and not passed)) and progress['rollbacks'] < 2:
-                    model.load_state_dict(_load(best)['model'])
+                    restore = best if best_so_far['passed'] else candidate
+                    model.load_state_dict(_load(restore)['model'])
                     learner.reset_optimizer(learner.lr * .5)
                     progress['rollbacks'] += 1
                     report['rollback'] = dict(to=progress['best']['round'], lr=learner.lr)
                 atomic_json(out/name/f'eval_{number:06d}.json', report)
                 print('P3 probe', name, number, json.dumps(report), flush=True)
 
+            def promoted():
+                return progress['best']['passed'] and (not quality or progress['consecutive'] >= 2)
+
             if progress['best'] is None:
                 gate()
                 snapshot()
             while progress['round'] < stage['rounds']:
-                if transfer and progress['round'] >= stage['minimum'] and progress['best']['passed']:
+                if transfer and progress['round'] >= stage['minimum'] and promoted():
                     break
                 row = update(env, learner)
                 progress['round'] += 1
@@ -305,14 +400,16 @@ def train(args):
                 if number % cfg['eval_interval'] == 0 or number == stage['rounds']:
                     gate()
                 snapshot()
-            model.load_state_dict(_load(best)['model'])
-            if transfer and not progress['best']['passed']:
+            restore = best if progress['best']['passed'] else candidate
+            model.load_state_dict(_load(restore)['model'])
+            if transfer and not promoted():
                 progress['blocked'] = name
                 learner.reset_optimizer(learner.lr)
                 snapshot()
-                print('P3 held at', name, 'stage budget exhausted, restored best', progress, flush=True)
+                print('P3 held at', name, 'stage budget exhausted, restored', restore.name, progress, flush=True)
                 return
             learner.reset_optimizer(args.lr)
+            progress.pop('consecutive', None)
             progress.update(stage=idx+1, round=0, best=None, rollbacks=0)
             snapshot(next_stage=True)
         finally:

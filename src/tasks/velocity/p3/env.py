@@ -8,6 +8,9 @@ from ..v10.env import V10Env
 from ..v10.p2_delay import P2Delay
 from ..v10.spec import DT
 from .course import DESCEND, SPIN, probe_draws, sample
+from .gait import FootTransfers
+from .quality import DescentQuality, qualified, through_tread
+from .rewards import height_reward
 from .rewards import landing, reward, step_credit, descent_credit, descent_rate, motion_window
 
 
@@ -44,6 +47,11 @@ class MobilityEnv(V10Env):
         self.streak = torch.zeros_like(self.role)
         self.deadline = torch.zeros_like(self.role)
         self.transfer = config.get('transfer')
+        self.height_cfg = config.get('height_reward')
+        if self.height_cfg:
+            self.gait = FootTransfers(num_envs, device)
+            self.quality = DescentQuality(num_envs, device)
+            self.final_gate = stage['name'] == config['stages'][-1]['name']
         self.long_descent = 'down_overspeed' in config['rewards']
         if self.long_descent:
             self.alpha = -math.expm1(-DT / config['rewards']['vertical_tau'])
@@ -62,7 +70,8 @@ class MobilityEnv(V10Env):
         # Reduce only the rise of the introductory single drops.
         self.rise = stage.get('rise', .2)
         pool = [dict(task='F_WALK')] + [
-            dict(task='S_ROUTE', stairs=k, width=1.2, rise=self.rise) for k in stage['levels']]
+            dict(task='S_ROUTE', stairs=k, width=1.2, rise=self.rise,
+                 solid_stairs=config.get('solid_stairs', False)) for k in stage['levels']]
         super().__init__(num_envs, 'P1', seed, device, case_pool=pool, capture_metrics=False)
         self.body_ids = self.contacts.body_link_mask.nonzero().flatten()
         self.front_ids = [i for i, name in enumerate(self.contacts.link_names)
@@ -74,9 +83,19 @@ class MobilityEnv(V10Env):
                 raise RuntimeError('expected two rear calf contact links')
             self.sample_contacts = monitor_rear(self.sample_contacts, self.contacts, rear,
                                                 self.rear_hit, self.rear_long)
+        if self.height_cfg:
+            self._sample_physics = self.sample_contacts
+            self.sample_contacts = self._check_treads
         if stage['delay_ms']:
             self.delay = P2Delay(num_envs, device, capacity_ms=(10, 10, 10))
             self.reset()
+
+    def _check_treads(self, *args, **kwargs):
+        self._sample_physics(*args, **kwargs)
+        if kwargs.get('physics_dt') is not None:
+            feet = self.robot.data.site_pos_w[:, self.foot_ids] - self.origins[self.tile_ids, None]
+            self.quality.penetrated |= (self.role == DESCEND) & through_tread(
+                feet, self.levels, self.rise)
 
     def _map_packet_transform(self):
         return None
@@ -110,6 +129,9 @@ class MobilityEnv(V10Env):
         self.marker[ids] = x
         self.depth[ids] = self.idle[ids] = 0
         self.front_contact[ids] = False
+        if self.height_cfg:
+            self.gait.reset(ids)
+            self.quality.reset(ids)
         if self.long_descent:
             self.filtered_vz[ids] = 0
             self.flight_stats[ids] = 0
@@ -181,6 +203,20 @@ class MobilityEnv(V10Env):
         valid = (feet[:, :, 0] < 0) | (feet[:, :, 2] > .032 + .5*self.rise) | ~down[:, None]
         self.contact_state = self.filter.update(self.contacts.foot_force, tops, valid)
         support = self.contact_state['safe_support']
+        if self.height_cfg:
+            # Exclude the flat approach and exit from speed/support averages.
+            flight = down & (x >= 0) & (x < .2 * (self.levels - 1))
+            surface = self.contacts.geom_top[self.contacts.support_geom.clamp_min(0)]
+            valid_steps = self.gait.step(feet, self.contact_state['contact_raw'],
+                                         support & self.contacts.support, surface,
+                                         self.levels, self.rise)
+            slip_speed = data.site_lin_vel_w[:, self.foot_ids, :2].norm(dim=2)
+            unsafe = self.quality.step(
+                down, flight, roll, pitch, z-height, velocity.norm(dim=1),
+                data.root_link_lin_vel_w[:, 2], support, slip_speed,
+                self.quality.penetrated)
+            fell = torch.where(down, unsafe, fell)
+            physical = body | nonfoot | bounds | fell
         stalled = torch.zeros_like(down)
         contact = self.contacts.nonfoot_duration > 0
         if self.transfer:
@@ -195,7 +231,11 @@ class MobilityEnv(V10Env):
             self.best, gained = step_credit(feet, support, self.levels, self.best, self.rise)
         ready = down & landing(pos, feet, support, velocity, angular, gravity, yaw)
         self.streak = torch.where(ready, self.streak + 1, 0)
-        landed = (self.streak >= 5) & ~physical
+        landed = (self.streak >= (10 if self.height_cfg else 5)) & ~physical
+        if self.height_cfg:
+            metrics = self.quality.metrics()
+            good = qualified(landed, self.gait.count, self.levels, command=self.command[:, 0].abs(),
+                             **metrics, final=self.final_gate)
         expired = (self.age >= self.deadline) | stalled
         timeout = expired & down & ~landed & ~physical
         done = expired | physical | landed
@@ -205,7 +245,13 @@ class MobilityEnv(V10Env):
             self.config['rewards'], self.command, down, velocity, angular, gravity,
             actual - previous, data.joint_vel[:, self.joint_ids], slip, y, yaw,
             data.root_link_pos_w[:, 0] - before, gained, landed, physical | timeout)
-        if self.transfer:
+        if self.height_cfg:
+            descent = height_reward(
+                self.height_cfg, self.command, velocity, angular[:, 2], self.rise,
+                self.quality.vz, valid_steps, support, self.quality.ticks[:, 5],
+                slip_speed, good, physical | timeout)
+            rewards = torch.where(down, descent, rewards)
+        elif self.transfer:
             control = {}
             if self.long_descent:
                 vz = data.root_link_lin_vel_w[:, 2]
@@ -229,13 +275,20 @@ class MobilityEnv(V10Env):
         limits = self.config['flat_limits']
         flat_ok, promotion_ok = flat_outcomes(
             rmse, self.role[ids] == SPIN, drift, physical[ids], limits, self.transfer)
-        success = torch.where(down[ids], landed[ids], flat_ok)
+        accepted = good[ids] if self.height_cfg else landed[ids]
+        success = torch.where(down[ids], accepted, flat_ok)
         report = dict(ids=ids, role=self.role[ids], levels=self.levels[ids],
-                      promotion_success=torch.where(down[ids], landed[ids], promotion_ok),
+                      promotion_success=torch.where(down[ids], accepted, promotion_ok),
                       success=success, timeout=timeout[ids], physical=physical[ids],
                       front_contact=self.front_contact[ids], stalled=stalled[ids] & timeout[ids],
                       steps_down=self.best[ids], rmse=rmse[:, 0], yaw_rmse=rmse[:, 1],
                       duration=self.age[ids], drift=drift)
+        if self.height_cfg:
+            report.update(completed=landed[ids], steps=self.gait.count[ids],
+                          unsafe=unsafe[ids], nonfoot=nonfoot[ids], body=body[ids],
+                          bounds=bounds[ids], **{key: v[ids] for key, v in metrics.items()})
+            if self.delay is not None:
+                report['delayed'] = (self.delay.base[ids] > 0).any(1)
         if self.long_descent:
             # Reasons can overlap. Depth uses the base projection, not foot credit.
             report.update(body=body[ids], nonfoot=nonfoot[ids], bounds=bounds[ids],
