@@ -15,6 +15,8 @@ class Terrain:
 
     solid_stairs: bool = field(default=False, repr=False)
 
+    continuous: bool = False
+
     def __post_init__(self):
         if self.mode not in spec.SCENARIO_ENCODINGS:
             raise ValueError(f'Unsupported terrain encoding {self.mode!r}: V10 supports only G (ground below platform)')
@@ -37,6 +39,14 @@ class Primitive:
 
 @lru_cache(None)
 def primitives(t):
+    if t.continuous:
+        # No catch floor outside the 80 cm corridor. Same boxes for map and collision.
+        if t.kind != 'stairs' or not t.solid_stairs or not 1 <= t.N <= 20 or not 0 < t.rise <= .2:
+            raise ValueError('invalid continuous staircase')
+        return (Primitive('approach_ground', -5., 0., -.4, .4, 0., .1),
+                *(Primitive(f'tread_{i}', (i-1)*.2, i*.2, -.4, .4, i*t.rise, i*t.rise)
+                  for i in range(1, t.N+1)),
+                Primitive('platform', t.N*.2, t.N*.2+5., -.4, .4, t.N*t.rise, t.N*t.rise))
     if t.kind=='flat': return (Primitive('ground',-2,22,-4,4,0,.1),)
     front = .2*t.N if t.kind=='stairs' else 0.
     high = t.rise*t.N if t.kind=='stairs' else t.H
@@ -109,6 +119,7 @@ def corridor(points,t):
     if t.kind=='flat':return (x>=-2)&(x<=22)&(y.abs()<=4)
     if t.kind=='platform':return (x>=0)&(x<=14)&(y.abs()<=t.W/2)
     front=.2*t.N
+    if t.continuous:return (x>=-5)&(x<=front+5)&(y.abs()<=.4)
     return (x>=-2)&(x<=front+14)&torch.where(x<0,y.abs()<=2,torch.where(x<front,y.abs()<=.4,y.abs()<=t.W/2))
 
 
@@ -117,4 +128,4 @@ def terrain_from_case(c):
     return Terrain('flat' if task.startswith('F_') else 'platform' if task.startswith('P_') else 'stairs',
                    N=int(c.get('stairs',c.get('N',0))), H=float(c.get('height',c.get('H',0))),
                    W=float(c.get('width',c.get('W',4))),rise=float(c.get('rise',.2)),mode=c.get('encoding',c.get('mode','G')),
-                   solid_stairs=c.get('solid_stairs',False))
+                   solid_stairs=c.get('solid_stairs',False), continuous=c.get('continuous',False))

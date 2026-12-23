@@ -37,6 +37,11 @@ def _generator(terrains,origins,seed):
                         g.priority = 2
                         g.solref[:] = (.010, .75)
                         g.solimp[:] = (.99, .999, .001, .5, 2.)
+                    if t.continuous:
+                        # Use the nominal compliant contact, not P3's near-rigid
+                        # override which produced kN spikes even on level ground.
+                        g.solref[:] = (.020, 1.)
+                        g.solimp[:] = (.90, .95, .001, .5, 2.)
                     geometries.append(TerrainGeometry(geom=g,color=(.3,.5,.7,1.)))
             return TerrainOutput(origin=shift,geometries=geometries)
     return TerrainGeneratorCfg(seed=seed,size=(32.,12.*len(terrains)),num_rows=1,num_cols=1,
@@ -45,6 +50,7 @@ def _generator(terrains,origins,seed):
 
 class V10Env:
     p1_training_profile = None
+    physics_hz = 200
 
     def __init__(self,num_envs=1024,course='D1',seed=42,device='cuda:0',cases=None,auto_reset=True,setup_enabled=False,setup_tail_only=False,case_pool=None,capture_metrics=True,domain=None,p1_training_profile=None,max_stairs=None):
         if p1_training_profile is not None and (
@@ -91,6 +97,9 @@ class V10Env:
         self._origins=np.asarray([(0.,12.*i,0.) for i in range(len(self.terrains))])
         self.origins=torch.tensor(self._origins,dtype=torch.float32,device=self.device)
         cfg=env_cfg(num_envs,seed);cfg.scene.terrain.terrain_generator=_generator(self.terrains,self._origins,seed)
+        if self.physics_hz != 200:
+            cfg.decimation = self.physics_hz // 50
+            cfg.sim.mujoco.timestep = 1 / self.physics_hz
         self.physics=ManagerBasedRlEnv(cfg,str(device));self.cfg=self.physics.cfg
         self.sim=self.physics.sim;self.scene=self.physics.scene;self.action_manager=self.physics.action_manager
         self.robot=self.scene['robot'];self.action_term=self.action_manager.get_term('joint_pos')
@@ -310,13 +319,13 @@ class V10Env:
         else:
             self.delay.issue(actions)
         body_hit=torch.zeros(self.num_envs,dtype=torch.bool,device=self.device);long_hit=body_hit.clone()
-        for substep in range(4):
+        for substep in range(self.cfg.decimation):
             if self.delay is not None:
                 self.action_manager.process_action(self.delay.action_for_substep(substep))
             self.physics._sim_step_counter+=1
             self.action_manager.apply_action();self.scene.write_data_to_sim();self.sim.step();self.sim.forward()
-            self.scene.update(dt=.005)
-            self.sample_contacts(self.tile_ids,physics_dt=.005)
+            self.scene.update(dt=self.cfg.sim.mujoco.timestep)
+            self.sample_contacts(self.tile_ids,physics_dt=self.cfg.sim.mujoco.timestep)
             body_hit|=(self.contacts.link_force[:,self.body_ids].norm(dim=-1)>0).any(-1)
             long_hit|=(self.contacts.nonfoot_duration>=.1-1e-6).any(-1)
         actual=self.action_manager.action.detach().clone()
