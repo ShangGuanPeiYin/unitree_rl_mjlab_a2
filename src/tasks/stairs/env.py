@@ -4,6 +4,7 @@ import torch
 from ..velocity.v07.events import euler_heading
 from ..velocity.v10.env import V10Env
 from .audit import Route
+from .descent import PROFILES, Transfer
 
 
 def scene_case(route):
@@ -27,7 +28,16 @@ def steering(lateral, yaw):
 class StairsEnv(V10Env):
     physics_hz = 200
 
-    def __init__(self, route: Route, num_envs, seed=42, device='cuda:0', physics_hz=200):
+    def __init__(self, route: Route, num_envs, seed=42, device='cuda:0', physics_hz=200,
+                 *, profile='baseline', paired=False):
+        if profile not in PROFILES or (profile != 'baseline' and route.direction != -1):
+            raise ValueError('invalid training profile for route')
+        self.profile = profile
+        self.transfer = None if profile == 'baseline' else Transfer(route, num_envs, device)
+        self.legacy_map = None
+        if paired:
+            from ..velocity.v09.map import HeightMap
+            self.legacy_map = HeightMap(num_envs, device, self.query_surface)
         if physics_hz not in (200, 500, 1000):
             raise ValueError("unsupported timestep")
         self.route, self.physics_hz = route, physics_hz
@@ -48,6 +58,12 @@ class StairsEnv(V10Env):
     def query_surface(self, points, tile_ids):
         return surface(points, self.route)
 
+    def _steering(self, y, yaw):
+        if self.legacy_map is not None and self.route.direction == 1:
+            # Pure forward commands select the exact frozen P2 branch in P3.
+            return torch.zeros_like(y), torch.zeros_like(yaw)
+        return steering(y, yaw)
+
     def _reset_ids(self, ids):
         if not len(ids):
             return
@@ -61,10 +77,19 @@ class StairsEnv(V10Env):
         root.zero_()
         offset, angle = (torch.rand(2, len(ids), device=self.device, generator=self.gen)*2-1)
         root[:, 0] = -3 if r.direction == 1 else r.length+3
+        if self.transfer is not None:
+            self.transfer.reset(ids)
+        if self.profile == 'specialist':
+            # No mid-flight teleportation. Full approaches/exits also train flat gait.
+            fraction = .65 if r.levels == 5 else .20
+            sample = torch.rand(2, len(ids), device=self.device, generator=self.gen)
+            distance = torch.where(sample[0] < fraction, .5 + .5*sample[1], 3.)
+            root[:, 0] = r.length + distance
+            self.command[ids, 0] = -torch.where(distance <= .55, r.speed, .35)
         root[:, 1] = .08*offset
         root[:, 2] = .4 + (r.rise*r.levels if r.direction == -1 else 0.)
         yaw = angle * .08726646
-        self.command[ids, 1], self.command[ids, 2] = steering(root[:, 1], yaw)
+        self.command[ids, 1], self.command[ids, 2] = self._steering(root[:, 1], yaw)
         root[:, 3], root[:, 6] = (yaw/2).cos(), (yaw/2).sin()
         self.robot.write_root_state_to_sim(root, ids)
         joints = self.robot.data.default_joint_pos[ids].clone()
@@ -80,6 +105,9 @@ class StairsEnv(V10Env):
         self.map_cache.grid[..., 0] = ((torch.arange(40, device=self.device)+.5)*.05-1)[:, None]
         self.map_cache.reset(self.robot.data.root_link_pos_w, euler_heading(
             self.robot.data.root_link_quat_w)[2], self.tile_ids, ids)
+        if self.legacy_map is not None:
+            self.legacy_map.reset(self.map_cache.sample_position, self.map_cache.sample_yaw,
+                                  self.tile_ids, ids)
         self.history_cache.reset(self._proprio(), ids)
 
     @torch.no_grad()
@@ -123,16 +151,22 @@ class StairsEnv(V10Env):
         reached = post >= 3
         done = failed | reached | (self.age >= r.deadline)
         reward = .02*rate - 2*failed.float()
+        near = (x >= -.55) & (x <= r.length+.55)
+        info = dict(failed=failed, reached=reached & ~failed)
+        if self.transfer is not None:
+            extra, info['descent'] = self.transfer.reward(
+                self.profile, feet, load, v, near, slip, failed, reached, self.peak)
+            reward += extra
         if not torch.isfinite(reward).all():
             raise FloatingPointError("nonfinite reward")
-        info = dict(failed=failed, reached=reached & ~failed)
         if record:
             info['frame'] = torch.cat((pos, torch.stack((roll, pitch, yaw), 1), v,
                                        feet.flatten(1), load, self.peak, d.root_link_ang_vel_b,
                                        failed[:, None].float()), 1)
-        near = (x >= -.55) & (x <= r.length+.55)
+        if self.legacy_map is not None:
+            self.legacy_map.update(pos, yaw, self.tile_ids)
         self.command[:, 0] = r.direction*torch.where(near, r.speed, .35)
-        self.command[:, 1], self.command[:, 2] = steering(y, yaw)
+        self.command[:, 1], self.command[:, 2] = self._steering(y, yaw)
         self._build_observation(True)
         ids = done.nonzero().flatten()
         if len(ids):

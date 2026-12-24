@@ -29,22 +29,37 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('output', type=Path)
     parser.add_argument('--checkpoint', type=Path)
+    parser.add_argument('--p3', type=Path, help='trusted original P3 checkpoint for combined evaluation')
+    parser.add_argument('--rise', type=float, default=.20)
+    parser.add_argument('--speed', type=float, default=.25)
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--count', type=int, default=500)
     parser.add_argument('--seed', type=int, default=93517)
     parser.add_argument('--levels', type=int, default=5)
     parser.add_argument('--direction', type=int, choices=(-1, 1), default=-1)
     args = parser.parse_args()
+    if args.p3 and not args.checkpoint:
+        parser.error('--p3 requires --checkpoint')
     if args.checkpoint:
         raw = args.checkpoint.read_bytes()
         state = torch.load(io.BytesIO(raw), map_location='cpu', weights_only=True)
         model = V10ActorCritic()
         model.load_state_dict(state['model'], strict=True)
         model.to(args.device).eval()
-        route = Route(args.direction, args.levels)
-        env = StairsEnv(route, args.count, args.seed, args.device, state['manifest']['physics_hz'])
+        controller = None
+        if args.p3:
+            from src.tasks.velocity.p3.model import P3Model
+            from src.tasks.stairs.controller import StairController
+            p3_raw = args.p3.read_bytes()
+            controller = StairController(P3Model.from_checkpoint(io.BytesIO(p3_raw), args.device),
+                                         model.actor, args.count, args.device)
+        route = Route(args.direction, args.levels, args.rise, args.speed)
+        env = StairsEnv(route, args.count, args.seed, args.device, state['manifest']['physics_hz'],
+                        paired=controller is not None)
         try:
-            result = probe(env, model, args.output, args.seed, args.count)
+            result = probe(env, model, args.output, args.seed, args.count, controller)
+            if args.p3:
+                (args.output/'p3.sha256').write_text(hashlib.sha256(p3_raw).hexdigest()+'\n')
             digest = hashlib.sha256(raw).hexdigest()
             (args.output/'checkpoint.sha256').write_text(digest+'\n')
             print(json.dumps(result))

@@ -5788,3 +5788,10 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - a2 环境 bash scripts/check.sh cpu 3 通过。新任务、v10 环境契约与记录、P3 合计 83 通过。CPU MuJoCo Warp 200/500/1000 Hz 双向实体台阶及局部重置通过。R375 #498 读出 287 帧，峰值垂向速度绝对值 2.145 m/s，独立拒绝。旧版接触参数在平地即产生 kN 峰值，连续场景改用 solref .02/1、solimp .9/.95，三频率 125 帧同种子平地峰值约 268/272/274 N。选择 500 Hz 作为长训起点，非实机标定。
 - CPU 4 例种子 4711 初始步态、5 级 4 cm。加小幅纠偏前 4 例越界，之后均到达出楼 3 m，但滑移、被动换阶均 4 例，严格成功 0。CPU 8 环境 8 步单次 PPO 工程验证，value 0.011744，KL 0.021924，保存并回读动作一致。证据 logs/a2_stairs/preflight/。独立静态审查者已复核主要修复。
 - 用户指定任一空闲单卡、8196 并行倒退下楼、最多 5000 轮。提交时 GPU 忙，尚未验证 CUDA、8196 显存、正式训练、20 cm 策略通行和实机。实际队列、训练和评估状态以隔离输出为准。
+
+## 2026-12-24 基于 6528e65 的倒退下楼专项和 P3 双向组合评估
+
+- src/tasks/stairs/descent.py、env.py、learn.py 与 scripts/train_stairs.py 实现逐足主动卸载和相邻换阶去重、前后组共同进度、支撑滑移与下降速度约束、近入口重置、四档对照配置及逐步统计。5 级 4～20 cm 后升到 20 级，独立完整路线连续两次通过才晋级。保持原 audit.py。
+- src/tasks/stairs/controller.py、scripts/evaluate_stairs.py、docs/continuous_stairs.md、tests/test_descent_specialist.py 增加原 P3 和专项的双地图组合评估、纯正向上楼、切换记录和回归。保留原有权重及入口。独立静态审查后修复上楼纠偏触发 P3 混合、失支撑及下降超速完成奖励、地图部分无效和切换统计，复核无阻塞。
+- 在 6528e65 加本次文件的隔离目录 logs/a2_stairs/specialist_verify_1224 运行 a2 环境 bash scripts/check.sh cpu 3 通过，楼梯和 P3 回归 78 通过，CPU 200/500/1000 Hz 双向仿真检查通过。首次冒烟缺少 P3 路径，补齐本地引用后重测通过。8 环境 24 步 PPO 更新 KL 0.04515，实际原 P3 omni/best.pt 多指令动作一致，正向 15 帧与冻结分支一致。未纳入并行修改的仿真接触配置。未验证完整组合通行、CUDA、策略性能及实机。
+- 用户授权空闲单卡、8196 环境、500 Hz、最多 5000 轮，专项独立目录排队。GPU 训练状态以对应队列、manifest 和实际更新为准。
