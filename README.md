@@ -1,6 +1,14 @@
 # Unitree RL Mjlab
 
 
+## A2 · Continuous reverse stair descent
+
+The current goal is controlled backward descent on five solid steps with a 20 cm tread, while retaining the original P3 flat-motion and forward-ascent policies. The simulator uses MuJoCo, a local height map and five frames of proprioception. A separate PPO expert learns active foot transfers with penalties for sliding, impacts and loss of support.
+
+**Implemented.** CPU evaluation on 4 cm steps with corrected contacts gave 47/64 passes for the R1300 expert and 46/64 for planned P3 handoff. The trainer protects stage-best checkpoints, resets Adam and exploration limits on promotion, and checks available memory before shared-GPU runs.
+
+**Training plan.** Warm-start R1300 with fresh Adam, progress through 4, 8, 12, 16, 18 and 20 cm steps, and require two passing probes at each height. The budget is 1,000 updates per stage and 4,000 overall. Full-height success and hardware transfer remain unverified. See [training and evaluation](docs/continuous_stairs.md).
+
 ## ✳️ Overview
 Unitree RL Mjlab is a reinforcement learning project built upon the
 [mjlab](https://github.com/mujocolab/mjlab.git), using MuJoCo as its 

@@ -307,3 +307,53 @@ def test_nonfoot_and_support_terminate_only_affected_worlds(monkeypatch):
         assert env.transfer.under[2] == 0
     finally:
         env.close()
+
+
+def test_promotion_after_rollback_refreshes_optimizer(tmp_path):
+    from scripts.train_stairs import StageGuard, next_stage_optimizer, rollback
+    model = TinyModel()
+    candidate = tmp_path/'candidate_0.pt'
+    torch.save(dict(model=model.state_dict()), candidate)
+    guard = StageGuard(110)
+    route = curriculum()[0]
+    for passed in (60, 60):
+        action = guard.observe(route, dict(passed=passed, count=128))
+    assert action == 'rollback'
+    old, lr, cap = rollback(model, candidate, 3e-5, .20)
+    assert (lr, cap) == (1.5e-5, .14)
+    model.std.sum().backward()
+    old.step()
+    assert old.state
+    for passed in (116, 117):
+        guard.observe(route, dict(passed=passed, count=128))
+    assert guard.streak == 2
+    promoted = model.std.detach().clone()
+    new, lr, cap = next_stage_optimizer(model)
+    assert (lr, cap) == (3e-5, .20)
+    assert new is not old and not new.state and new.param_groups[0]['lr'] == lr
+    torch.testing.assert_close(model.std, promoted)
+
+
+def test_shared_gpu_options_and_gate(monkeypatch):
+    from scripts import train_stairs as trainer
+    uuid = 'GPU-f948f612-bdc7-7c1c-0e5f-a2bb0584c03d'
+    base = ['out', '--hz', '500']
+    flags = ['--gpu-uuid', uuid, '--memory-fraction']
+    default = trainer.parse_args(base)
+    assert default.gpu_uuid is default.memory_fraction is None
+    assert trainer.parse_args(base+flags+['.9']).memory_fraction == .9
+    for args in [flags[:2], flags[2:]+['.42'], ['--gpu-uuid', '../other', '--memory-fraction', '.42'],
+                 *(flags+[v] for v in ['nan', 'inf', '0', '-.1', '.901'])]:
+        with pytest.raises(SystemExit):
+            trainer.parse_args(base+args)
+    minimum = int(24564*.42)+2048
+    for free in [minimum-1, minimum]:
+        monkeypatch.setattr(trainer.subprocess, 'check_output',
+                            lambda *a, **kw: f'{uuid}, {free}, 24564')
+        if free < minimum:
+            with pytest.raises(RuntimeError, match='insufficient'):
+                trainer.shared_memory_gate(uuid, .42)
+        else:
+            assert trainer.shared_memory_gate(uuid, .42)['required_mib'] == minimum
+    with pytest.raises(RuntimeError, match='UUID mismatch'):
+        trainer.shared_memory_gate(uuid[:-1]+'a', .42)

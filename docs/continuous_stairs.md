@@ -61,3 +61,18 @@ python -m scripts.evaluate_stairs logs/a2_stairs/paired_down --p3 "$base" --chec
 ```
 
 评估默认 20 cm、0.25 m/s、500 例。4 cm 复评添加 --rise 0.04 --speed 0.20。种子 93517 已用于切换方案选择，后续独立验收须另用未参与调参的新种子。省略 --p3 时仅运行专家，不提供原有上楼能力。组合控制器目前用于仿真评估，尚未验证传感器、实机或部署切换。
+
+## Batch 2 共享卡与阶段晋级
+
+不指定设备参数时沿用空闲单卡排队。共享模式必须同时传入 --gpu-uuid 和 --memory-fraction，后者取值为 (0, 0.90]。指定物理卡加锁后核对源码、UUID 和实时空闲显存。空闲显存低于 floor(总显存 MiB × 比例) + 2048 MiB 就拒绝启动。锁冲突直接退出。比例只约束 PyTorch 分配器，Warp、CUDA 上下文等开销另计。OOM 不自动缩减并行数。
+
+成功晋级后保留模型权重，为下一阶段新建 Adam，学习率恢复到 3e-5，标准差上限恢复到 0.20。不会将已学习的标准差强行放大到上限。manifest.json 和检查点中的 stage_entries 记录各阶段起始更新号、学习率、上限和优化器状态。dry_run_passed 记录 12 步中的终止次数。
+
+以下命令仅用于新的、尚不存在的输出目录。Stage 0–5 均为五级楼梯。
+
+```bash
+python -Bu -m scripts.train_stairs logs/a2_stairs/down_stage0_5_r1300_gpu1 \
+  --hz 500 --profile specialist --resume logs/a2_stairs/down_276c8cc_gpu0/candidate_0.pt \
+  --reset-optimizer --start-stage 0 --end-stage 5 --stage-budget 1000 --rounds 4000 \
+  --gpu-uuid GPU-f948f612-bdc7-7c1c-0e5f-a2bb0584c03d --memory-fraction 0.42
+```

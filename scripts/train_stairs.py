@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -22,6 +23,29 @@ def candidates():
     return [uuid for uuid, used, total, util in rows(
         '--query-gpu=uuid,memory.used,memory.total,utilization.gpu')
         if uuid not in busy and int(total)-int(used) >= 22000 and int(util) < 5]
+
+
+def shared_memory_gate(uuid, fraction):
+    if not 0 < fraction <= .90:
+        raise ValueError('invalid memory fraction')
+    raw = subprocess.check_output(
+        ['nvidia-smi', '-i', uuid, '--query-gpu=uuid,memory.free,memory.total',
+         '--format=csv,noheader,nounits'], text=True, timeout=15)
+    identity, free, total = (part.strip() for part in raw.strip().split(','))
+    free, total = int(free), int(total)
+    if identity != uuid or not 0 <= free <= total or total <= 0:
+        raise RuntimeError('invalid GPU memory telemetry or UUID mismatch')
+    required = int(total*fraction)+2048
+    if free < required:
+        raise RuntimeError(f'insufficient GPU memory: {free} MiB free, {required} MiB required')
+    return dict(free_mib=free, total_mib=total, required_mib=required)
+
+
+def next_stage_optimizer(model):
+    import torch
+    lr, max_std = 3e-5, .20
+    model.constrain_std(max_std)
+    return torch.optim.Adam(model.parameters(), lr=lr), lr, max_std
 
 
 def save(torch, path, payload):
@@ -162,9 +186,13 @@ def run_stage(env, validation, model, optimizer, out, manifest, stage, completed
 
 
 def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_sha=None,
-          reset_optimizer=False, start_stage=0, end_stage=8, stage_budget=1000):
+          reset_optimizer=False, start_stage=0, end_stage=8, stage_budget=1000,
+          memory_fraction=None, admission=None):
     os.environ['CUDA_VISIBLE_DEVICES'] = uuid
     import torch
+    if memory_fraction is not None:
+        torch.cuda.init()
+        torch.cuda.set_per_process_memory_fraction(memory_fraction, 0)
     from scripts.check_stairs import check
     from src.tasks.stairs.descent import curriculum
     from src.tasks.stairs.env import StairsEnv
@@ -182,6 +210,8 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
     optimizer, lr, max_std, source = warm_start(model, resume, resume_sha, reset_optimizer)
     stages = curriculum()
     manifest = dict(seed=seed, stage_seeds=[seed+i for i in range(len(stages))], probe_seed=4711, worlds=worlds, max_updates=rounds, steps=24,
+                    shared_gpu=memory_fraction is not None, memory_fraction=memory_fraction,
+                    admission=admission, stage_entries=[],
                     physics_hz=hz, control_hz=50, gpu=uuid, gait_sha256=BLIND_SHA,
                     stages=list(map(asdict, stages)), lr=lr, max_std=max_std, profile=profile, evaluation_interval=[25, 100],
                     start_stage=start_stage, end_stage=end_stage, stage_budget=stage_budget,
@@ -194,6 +224,14 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
     reports = []
     for stage in range(start_stage, end_stage+1):
         route = stages[stage]
+        entry = dict(stage=stage, update=completed, lr=lr, max_std=max_std,
+                     fresh_adam=not optimizer.state)
+        manifest['stage_entries'].append(entry)
+        manifest.update(lr=lr, max_std=max_std)
+        temp = out/'manifest.partial'
+        temp.write_text(json.dumps(manifest, indent=2))
+        temp.replace(out/'manifest.json')
+        print(json.dumps(dict(event='stage_start', **entry)), flush=True)
         env = StairsEnv(route, worlds, seed=seed+stage, physics_hz=hz, profile=profile, training=True)
         validation = None
         try:
@@ -202,10 +240,14 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
             # Full-size dry run before any update. No terminal success required.
             with torch.no_grad():
                 obs = env.observe()
+                early = 0
                 for _ in range(12):
                     obs, _, done, info = env.step(model.actor(obs), record=True)
+                    early += int(done.sum())
                     if not torch.isfinite(info['frame']).all() or done.all():
                         raise RuntimeError('invalid start')
+            print(json.dumps(dict(event='dry_run_passed', stage=stage, worlds=env.num_envs,
+                                  steps=12, terminations=early)), flush=True)
             del obs, done, info
             env.reset()
             validation = StairsEnv(route, 128, seed=4711, physics_hz=hz)
@@ -225,6 +267,10 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
             print("stage released", torch.cuda.mem_get_info(), flush=True)
         if stop:
             break
+        if passed and stage < end_stage:
+            optimizer, lr, max_std = next_stage_optimizer(model)
+            print(json.dumps(dict(event='reset_adam', stage=stage+1, lr=lr,
+                                  max_std=max_std)), flush=True)
     summary = dict(updates=completed, promoted=promoted, complete=promoted == end_stage-start_stage+1,
                    stop=stop or 'promoted', stages=reports)
     (out/'finished.json').write_text(json.dumps(summary))
@@ -243,7 +289,16 @@ def parse_args(argv=None):
     parser.add_argument('--start-stage', type=int, default=0, choices=range(9))
     parser.add_argument('--end-stage', type=int, default=8, choices=range(9))
     parser.add_argument('--stage-budget', type=int, default=1000)
+    parser.add_argument('--gpu-uuid')
+    parser.add_argument('--memory-fraction', type=float)
     args = parser.parse_args(argv)
+    if (args.gpu_uuid is None) != (args.memory_fraction is None):
+        parser.error('--gpu-uuid and --memory-fraction must be supplied together')
+    if args.gpu_uuid is not None:
+        if not re.fullmatch(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', args.gpu_uuid):
+            parser.error('expected a full lowercase NVIDIA GPU UUID')
+        if not 0 < args.memory_fraction <= .90:
+            parser.error('expected 0 < memory fraction <= 0.90')
     if args.start_stage > args.end_stage or args.stage_budget < 1:
         parser.error('invalid stage range or budget')
     if args.reset_optimizer and not args.resume:
@@ -256,33 +311,41 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     resume = args.resume.resolve() if args.resume else None
-    options = dict(start_stage=args.start_stage, end_stage=args.end_stage,
+    options = dict(memory_fraction=args.memory_fraction, start_stage=args.start_stage, end_stage=args.end_stage,
                    stage_budget=args.stage_budget, reset_optimizer=args.reset_optimizer,
                    resume_sha=hashlib.sha256(resume.read_bytes()).hexdigest() if resume else None)
     args.output.mkdir(parents=True, exist_ok=False)
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     (args.output/'queue.json').write_text(json.dumps(dict(
-        revision=revision, worlds=8196, seed=42, max_updates=args.rounds,
+        revision=revision, gpu=args.gpu_uuid, worlds=8196, seed=42, max_updates=args.rounds,
         hz=args.hz, profile=args.profile, pid=os.getpid(), direction=-1, resume=str(resume) if resume else None, **options)))
     previous = []
     while True:
-        free = candidates()
-        ready = [x for x in free if x in previous]
-        print(time.ctime(), 'idle', free, flush=True)
+        if args.gpu_uuid:
+            ready = [args.gpu_uuid]
+        else:
+            free = candidates()
+            ready = [x for x in free if x in previous]
+            print(time.ctime(), 'idle', free, flush=True)
         if ready:
             uuid = ready[0]
             with Path(f'/tmp/a2_physical_{uuid}.lock').open('a+') as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    if args.gpu_uuid:
+                        raise RuntimeError(f'physical GPU lock busy: {uuid}')
                     previous = []
                     time.sleep(60)
                     continue
-                if uuid in candidates():
+                if args.gpu_uuid or uuid in candidates():
                     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != revision:
                         raise RuntimeError('revision changed while queued')
                     subprocess.run(['git', 'diff', '--exit-code', 'HEAD', '--', 'src',
                                     'scripts/check_stairs.py', 'scripts/train_stairs.py'], check=True)
+                    if args.gpu_uuid:
+                        options['admission'] = shared_memory_gate(uuid, args.memory_fraction)
+                        print('shared GPU admission', options['admission'], flush=True)
                     print('selected', uuid, flush=True)
                     train(args.output, uuid, args.rounds, 8196, 42, args.hz, args.profile,
                           resume=resume, **options)

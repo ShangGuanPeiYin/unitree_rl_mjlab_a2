@@ -5803,3 +5803,10 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - src/tasks/stairs/controller.py、learn.py、scripts/evaluate_stairs.py 对已知下楼路线从上平台开始使用专家，保留出楼切回、普通平地及正向模式，--map-only 复现原组合。原模式的混合结束位置按地图重建估计约 x=1.46～1.49 m，不能将全部退化归于 10 帧插值本身。
 - src/tasks/stairs/env.py、descent.py 对训练加瞬态碰撞、线性和锚点滑移、全程摆动净空和失支撑梯度，40 N 或连续 9 帧失支撑同帧终止，移除完成奖励。scripts/train_stairs.py、learn.py 支持新预算热启动、可选重置 Adam、阶段范围、单阶段止损、分级晋级、连续退化自动回滚、学习率与噪声上限收紧。详见 docs/continuous_stairs.md。
 - a2 CPU 下 bash scripts/check.sh cpu 3 项，tests/test_continuous_stairs.py 和 tests/test_descent_specialist.py 42 项通过。python -m scripts.check_stairs 200/500/1000 Hz 双向均通过。8 环境 24 步 CPU 冒烟从 R1300 更新一次，value 0.005024、KL 0.185746，注入 40 N、39.99 N、第 9 帧缺支撑分别终止、继续、终止。独立静态审查后补充 Adam、回滚循环、实际终止和切换测试并复核。没有启动 GPU 训练，未验证新奖励训练效果与实机。
+
+## 2026-12-26 Batch 2 跨阶段重置和共享 GPU 启动
+
+- 日期更正：上条 Batch 1 的实际执行日期为 2026-12-26。
+- scripts/train_stairs.py 在晋级进入下一阶段时重建 Adam，重置学习率 3e-5 及标准差上限 0.20，保留模型并记录 stage_entries。显式共享模式校验成对参数、卡锁、源码、物理 UUID 和空闲显存，初始化 CUDA 后限制 PyTorch 分配比例，默认仍排队。新增 12 步 dry-run 终止统计。
+- tests/test_descent_specialist.py 覆盖回滚后晋级、未配对参数、非法比例、设备错误与空闲显存安全边界。README.md、docs/continuous_stairs.md 更新当前目标、技术路线与启动方法。
+- a2 环境 bash scripts/check.sh cpu 3 项通过，两套楼梯单测 44 项通过。提交前仅 CPU 验证，GPU 1 正式运行将使用 logs/a2_stairs/down_stage0_5_r1300_gpu1 的独立记录。不涉及同级工作树和原有未提交修改。
