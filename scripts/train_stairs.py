@@ -128,6 +128,8 @@ def run_stage(env, validation, model, optimizer, out, manifest, stage, completed
     import torch
     from src.tasks.stairs.learn import collect, update, probe
     route, start = env.route, completed
+    if stage == 0 and manifest.get("continue_stage_zero"):
+        start = 0
     rounds, stage_budget = manifest['max_updates'], manifest['stage_budget']
     end_stage = manifest['end_stage']
     promoted, stop = False, None
@@ -187,7 +189,7 @@ def run_stage(env, validation, model, optimizer, out, manifest, stage, completed
 
 def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_sha=None,
           reset_optimizer=False, start_stage=0, end_stage=8, stage_budget=1000,
-          memory_fraction=None, admission=None):
+          memory_fraction=None, admission=None, continue_stage_zero=False):
     os.environ['CUDA_VISIBLE_DEVICES'] = uuid
     import torch
     if memory_fraction is not None:
@@ -211,7 +213,7 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
     stages = curriculum()
     manifest = dict(seed=seed, stage_seeds=[seed+i for i in range(len(stages))], probe_seed=4711, worlds=worlds, max_updates=rounds, steps=24,
                     shared_gpu=memory_fraction is not None, memory_fraction=memory_fraction,
-                    admission=admission, stage_entries=[],
+                    admission=admission, stage_entries=[], continue_stage_zero=continue_stage_zero,
                     physics_hz=hz, control_hz=50, gpu=uuid, gait_sha256=BLIND_SHA,
                     stages=list(map(asdict, stages)), lr=lr, max_std=max_std, profile=profile, evaluation_interval=[25, 100],
                     start_stage=start_stage, end_stage=end_stage, stage_budget=stage_budget,
@@ -220,6 +222,10 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
                     revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip())
     (out/'manifest.json').write_text(json.dumps(manifest, indent=2))
     completed = promoted = 0
+    if continue_stage_zero:
+        if source["stage"] != 0 or not 0 <= source["update"] < min(rounds, stage_budget):
+            raise ValueError("expected stage 0 checkpoint with remaining budget")
+        completed = source["update"]
     stop = None
     reports = []
     for stage in range(start_stage, end_stage+1):
@@ -280,6 +286,9 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('output', type=Path)
+    parser.add_argument("--num-envs", type=int, default=4096)
+    parser.add_argument("--continue-stage-zero", action="store_true",
+                        help="count prior stage 0 updates against both budgets")
     parser.add_argument('--rounds', type=int, default=5000, choices=range(1, 5001), metavar='N')
     parser.add_argument('--hz', type=int, required=True, choices=(200, 500, 1000))
     parser.add_argument('--profile', choices=('baseline', 'transfer', 'support', 'specialist'),
@@ -292,6 +301,10 @@ def parse_args(argv=None):
     parser.add_argument('--gpu-uuid')
     parser.add_argument('--memory-fraction', type=float)
     args = parser.parse_args(argv)
+    if args.num_envs < 1:
+        parser.error("positive --num-envs required")
+    if args.continue_stage_zero and (not args.resume or args.reset_optimizer or args.start_stage):
+        parser.error("--continue-stage-zero requires --resume, stage 0 and retained optimizer")
     if (args.gpu_uuid is None) != (args.memory_fraction is None):
         parser.error('--gpu-uuid and --memory-fraction must be supplied together')
     if args.gpu_uuid is not None:
@@ -312,12 +325,13 @@ def main():
     args = parse_args()
     resume = args.resume.resolve() if args.resume else None
     options = dict(memory_fraction=args.memory_fraction, start_stage=args.start_stage, end_stage=args.end_stage,
+                   continue_stage_zero=args.continue_stage_zero,
                    stage_budget=args.stage_budget, reset_optimizer=args.reset_optimizer,
                    resume_sha=hashlib.sha256(resume.read_bytes()).hexdigest() if resume else None)
     args.output.mkdir(parents=True, exist_ok=False)
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     (args.output/'queue.json').write_text(json.dumps(dict(
-        revision=revision, gpu=args.gpu_uuid, worlds=8196, seed=42, max_updates=args.rounds,
+        revision=revision, gpu=args.gpu_uuid, worlds=args.num_envs, seed=42, max_updates=args.rounds,
         hz=args.hz, profile=args.profile, pid=os.getpid(), direction=-1, resume=str(resume) if resume else None, **options)))
     previous = []
     while True:
@@ -347,7 +361,7 @@ def main():
                         options['admission'] = shared_memory_gate(uuid, args.memory_fraction)
                         print('shared GPU admission', options['admission'], flush=True)
                     print('selected', uuid, flush=True)
-                    train(args.output, uuid, args.rounds, 8196, 42, args.hz, args.profile,
+                    train(args.output, uuid, args.rounds, args.num_envs, 42, args.hz, args.profile,
                           resume=resume, **options)
                     return
         previous = free

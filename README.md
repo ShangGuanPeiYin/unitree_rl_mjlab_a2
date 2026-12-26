@@ -7,7 +7,7 @@ The current goal is controlled backward descent on five solid steps with a 20 cm
 
 **Implemented.** CPU evaluation on 4 cm steps with corrected contacts gave 47/64 passes for the R1300 expert and 46/64 for planned P3 handoff. The trainer protects stage-best checkpoints, resets Adam and exploration limits on promotion, and checks available memory before shared-GPU runs.
 
-**Training status (2026-12-26).** The [PPO trainer](scripts/train_stairs.py) started Stage 0 from R1300 with a fresh Adam optimizer. The run manifest and initial checkpoint are under `logs/a2_stairs/down_stage0_5_r1300_gpu1/`. A checkpoint records training state, not a passing evaluation.
+**Training status (2026-12-26).** Reduce GPU 1 memory use from 8,196 to 4,096 environments. Resume from `logs/a2_stairs/down_stage0_5_r1300_gpu1/latest.pt` at update 550 with `--num-envs 4096 --continue-stage-zero`. Retain model, Adam and budgets. Restart simulation and probe history in a new directory.
 
 **Acceptance plan.** Progress through 4, 8, 12, 16, 18 and 20 cm risers on the same five-step course. Require two consecutive passing probes at each height. The budget is 1,000 updates per stage and 4,000 overall. Full-height success and hardware transfer remain unverified. See [training and evaluation](docs/continuous_stairs.md).
 
@@ -27,7 +27,7 @@ The current goal is controlled backward descent on five solid steps with a 20 cm
       [Done] GPU admission and Stage 0 warm start (fresh Adam)
                                   │
                                   ↓
-       [In progress] PPO curriculum on five steps (4 to 20 cm)
+          [In progress] Stage 0 restart with 4,096 worlds
                                   │
                                   ↓
      [Stage gate] Two consecutive passes, rollback on regression

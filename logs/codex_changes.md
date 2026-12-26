@@ -5816,3 +5816,6 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 
 - 依据 logs/a2_stairs/down_stage0_5_r1300_gpu1/manifest.json 和初始检查点，将 README.md 中 Stage 0 的 GPU 准入与 R1300 热启动改为已完成，区分 PPO 课程进展和待验收目标，明确连续两次探测要求。
 - 核对流程图连线、介绍链接和课程状态，a2 环境 bash scripts/check.sh cpu 通过 3 项。仅更新文档，未运行 CUDA、物理仿真、训练、独立评估或实机测试。
+
+### 2026-12-26 · Stage 0 shared GPU restart
+README.md and scripts/train_stairs.py document and configure 4096 environments to reduce memory use. Continue stage zero from update 550 with Adam and both budget counters retained. Simulation and probe history reset. CPU check 3 passed, continuous stairs 26 passed. CUDA restart and independent evaluation pending at commit.
