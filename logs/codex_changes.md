@@ -5795,3 +5795,11 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - src/tasks/stairs/controller.py、scripts/evaluate_stairs.py、docs/continuous_stairs.md、tests/test_descent_specialist.py 增加原 P3 和专项的双地图组合评估、纯正向上楼、切换记录和回归。保留原有权重及入口。独立静态审查后修复上楼纠偏触发 P3 混合、失支撑及下降超速完成奖励、地图部分无效和切换统计，复核无阻塞。
 - 在 6528e65 加本次文件的隔离目录 logs/a2_stairs/specialist_verify_1224 运行 a2 环境 bash scripts/check.sh cpu 3 通过，楼梯和 P3 回归 78 通过，CPU 200/500/1000 Hz 双向仿真检查通过。首次冒烟缺少 P3 路径，补齐本地引用后重测通过。8 环境 24 步 PPO 更新 KL 0.04515，实际原 P3 omni/best.pt 多指令动作一致，正向 15 帧与冻结分支一致。未纳入并行修改的仿真接触配置。未验证完整组合通行、CUDA、策略性能及实机。
 - 用户授权空闲单卡、8196 环境、500 Hz、最多 5000 轮，专项独立目录排队。GPU 训练状态以对应队列、manifest 和实际更新为准。
+
+## 2026-12-24 Batch 1 连续楼梯 CPU 复评、训练保护与组合切换
+
+- 以 276c8cc 为基准。保留 src/tasks/velocity/v10/env.py、scripts/check_stairs.py、tests/test_continuous_stairs.py 中的连续地形 priority 0 和足端 1。audit.py 未改。历史 R5000 非足碰撞峰值中位 373.30 N，滑移 47/128，126/128 为 R4700。
+- Phase 0 在训练代码改动前启动 CPU 两组探测。R1300 candidate_0.pt 的 SHA256 为 e3f0da72ffcd992d3303fc6da871a0c52e1f9904d2d625d670da32fd541e1cbf。500 Hz、种子 93517、5 级 4 cm、倒退 0.20 m/s。logs/a2_stairs/eval_cand0_fixed_{solo,p3,p3_early} 的通过数分别 47、29、46，各 64 例。两组组合 entered 和 returned 均为 64。按非足、滑移、被动、持续失支撑、跳级或回踩的顺序分别为 8/7/3/5/0、8/17/12/13/1、8/8/3/5/0。连续 9 帧失支撑起点 x 在 [0.85,1.25] m 的回合数分别 2、4、2。三组脚本正常退出，离线复算通过数相同。该种子已用于方案选择。
+- src/tasks/stairs/controller.py、learn.py、scripts/evaluate_stairs.py 对已知下楼路线从上平台开始使用专家，保留出楼切回、普通平地及正向模式，--map-only 复现原组合。原模式的混合结束位置按地图重建估计约 x=1.46～1.49 m，不能将全部退化归于 10 帧插值本身。
+- src/tasks/stairs/env.py、descent.py 对训练加瞬态碰撞、线性和锚点滑移、全程摆动净空和失支撑梯度，40 N 或连续 9 帧失支撑同帧终止，移除完成奖励。scripts/train_stairs.py、learn.py 支持新预算热启动、可选重置 Adam、阶段范围、单阶段止损、分级晋级、连续退化自动回滚、学习率与噪声上限收紧。详见 docs/continuous_stairs.md。
+- a2 CPU 下 bash scripts/check.sh cpu 3 项，tests/test_continuous_stairs.py 和 tests/test_descent_specialist.py 42 项通过。python -m scripts.check_stairs 200/500/1000 Hz 双向均通过。8 环境 24 步 CPU 冒烟从 R1300 更新一次，value 0.005024、KL 0.185746，注入 40 N、39.99 N、第 9 帧缺支撑分别终止、继续、终止。独立静态审查后补充 Adam、回滚循环、实际终止和切换测试并复核。没有启动 GPU 训练，未验证新奖励训练效果与实机。

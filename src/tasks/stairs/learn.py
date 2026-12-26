@@ -44,7 +44,7 @@ def collect(env, model, steps=24):
                  **{k: float(v)/(steps*env.num_envs) for k, v in totals.items()}))
 
 
-def update(model, optimizer, storage, batch, *, epochs=4, micro=2048):
+def update(model, optimizer, storage, batch, *, epochs=4, micro=2048, max_std=.20):
     count = len(batch['actions'])
     device = batch['actions'].device
     stats = torch.zeros(3, device=device)
@@ -68,7 +68,7 @@ def update(model, optimizer, storage, batch, *, epochs=4, micro=2048):
                 stats += torch.stack((policy, critic, (ratio-1-delta).mean())).detach()*len(chunk)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             optimizer.step()
-            model.constrain_std(.20)
+            model.constrain_std(max_std)
     out = dict(zip(('policy', 'value', 'kl'), (stats/(count*epochs)).tolist()))
     if not all(map(math.isfinite, out.values())):
         raise FloatingPointError(out)
@@ -78,7 +78,7 @@ def update(model, optimizer, storage, batch, *, epochs=4, micro=2048):
 @torch.no_grad()
 def probe(env, model, directory, seed=4711, count=128, controller=None):
     """One first episode per fixed world, no retries, no policy updates."""
-    if env.profile != 'baseline':
+    if env.transfer is not None:
         raise ValueError('probes must start on the complete route without shaping')
     if not 0 < count <= env.num_envs:
         raise ValueError("invalid probe size")
@@ -112,7 +112,8 @@ def probe(env, model, directory, seed=4711, count=128, controller=None):
                    passed=sum(r['passed'] for r in results),
                    reasons=dict(Counter(k for r in results for k in r['failures'])))
     if controller is not None:
-        summary.update(entered=int(entered.sum()), returned=int((entered & (last_mix == 0)).sum()))
+        summary.update(planned_descent=controller.planned_descent,
+                       entered=int(entered.sum()), returned=int((entered & (last_mix == 0)).sum()))
     np.savez_compressed(directory/'traces.npz', frames=data, lengths=lengths)
     (directory/'results.json').write_text(json.dumps(dict(summary=summary, cases=results)))
     env.gen.set_state(rng)

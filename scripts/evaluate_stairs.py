@@ -30,6 +30,7 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--checkpoint', type=Path)
     parser.add_argument('--p3', type=Path, help='trusted original P3 checkpoint for combined evaluation')
+    parser.add_argument('--map-only', action='store_true', help='use reactive P3 entry without a planned approach')
     parser.add_argument('--rise', type=float, default=.20)
     parser.add_argument('--speed', type=float, default=.25)
     parser.add_argument('--device', default='cpu')
@@ -38,6 +39,8 @@ def main():
     parser.add_argument('--levels', type=int, default=5)
     parser.add_argument('--direction', type=int, choices=(-1, 1), default=-1)
     args = parser.parse_args()
+    if args.map_only and not args.p3:
+        parser.error('--map-only requires --p3')
     if args.p3 and not args.checkpoint:
         parser.error('--p3 requires --checkpoint')
     if args.checkpoint:
@@ -52,7 +55,8 @@ def main():
             from src.tasks.stairs.controller import StairController
             p3_raw = args.p3.read_bytes()
             controller = StairController(P3Model.from_checkpoint(io.BytesIO(p3_raw), args.device),
-                                         model.actor, args.count, args.device)
+                                         model.actor, args.count, args.device,
+                                         planned_descent=args.direction == -1 and not args.map_only)
         route = Route(args.direction, args.levels, args.rise, args.speed)
         env = StairsEnv(route, args.count, args.seed, args.device, state['manifest']['physics_hz'],
                         paired=controller is not None)

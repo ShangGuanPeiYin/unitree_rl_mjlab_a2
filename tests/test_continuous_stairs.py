@@ -140,3 +140,20 @@ def test_busy_gpu_not_selected(monkeypatch):
 
     monkeypatch.setattr(train_stairs.subprocess, 'check_output', reply)
     assert train_stairs.candidates() == ['GPU-B']
+
+
+def test_original_foot_priority_on_solid_stairs():
+    import mujoco
+    from src.tasks.velocity.v10.env import _generator
+    spec = mujoco.MjSpec()
+    spec.worldbody.add_body(name='terrain')
+    routes = [terrain_from_case(scene_case(Route(levels=20)))]
+    cfg = _generator(routes, np.zeros((1, 3)), 42)
+    cfg.sub_terrains['v07_atlas'].function(0., spec, np.random.default_rng(42))
+    model = spec.compile()
+    expected = {'v10_0_approach_ground', 'v10_0_platform'} | {
+        f'v10_0_tread_{k}' for k in range(1, 21)}
+    assert {model.geom(i).name for i in range(model.ngeom)} == expected
+    assert (model.geom_priority == 0).all()
+    np.testing.assert_allclose(model.geom_solref, np.tile([.02, 1.], (len(expected), 1)))
+    np.testing.assert_allclose(model.geom_solimp, np.tile([.90, .95, .001, .5, 2.], (len(expected), 1)))

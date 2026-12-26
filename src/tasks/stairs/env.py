@@ -29,11 +29,11 @@ class StairsEnv(V10Env):
     physics_hz = 200
 
     def __init__(self, route: Route, num_envs, seed=42, device='cuda:0', physics_hz=200,
-                 *, profile='baseline', paired=False):
+                 *, profile='baseline', paired=False, training=False):
         if profile not in PROFILES or (profile != 'baseline' and route.direction != -1):
             raise ValueError('invalid training profile for route')
         self.profile = profile
-        self.transfer = None if profile == 'baseline' else Transfer(route, num_envs, device)
+        self.transfer = Transfer(route, num_envs, device) if training or profile != 'baseline' else None
         self.legacy_map = None
         if paired:
             from ..velocity.v09.map import HeightMap
@@ -131,7 +131,8 @@ class StairsEnv(V10Env):
         support = self.contact_state['safe_support']
         margin = (fx - (fx/.2).round().clamp(0, r.levels-1)*.2).abs()
         unsafe = ((.04-margin).relu() * support).sum(1)
-        slip = (d.site_lin_vel_w[:, self.foot_ids, :2].square().sum(2)*support).sum(1)
+        foot_xy = d.site_lin_vel_w[:, self.foot_ids, :2]
+        slip = (foot_xy.square().sum(2)*support).sum(1)
         # The policy observes body-frame commands. Never project pitch into vx.
         body_xy = torch.stack((yaw.cos()*v[:, 0]+yaw.sin()*v[:, 1],
                                -yaw.sin()*v[:, 0]+yaw.cos()*v[:, 1]), 1)
@@ -142,21 +143,26 @@ class StairsEnv(V10Env):
                 - .03*d.root_link_ang_vel_b.square().sum(1)
                 - .012*(actual-previous).square().sum(1) - .6*slip - 3*unsafe
                 - 2*(v[:, 2].abs()-.5).relu().square()
-                - (self.peak[:, 1]/900-1).relu().square()
-                - (self.peak[:, 0]/80).clamp(max=3))
+                - (self.peak[:, 1]/900-1).relu().square())
         failed = (body | sustained | (y.abs() > .30) | ~valid.all(1)
                   | (roll.abs() > .85) | (pitch.abs() > 1.22) | (yaw.abs() > .65)
                   | (z < -.05) | (fz < height-.01).any(1))
         post = r.direction*(x-(r.length if r.direction > 0 else 0.))
         reached = post >= 3
-        done = failed | reached | (self.age >= r.deadline)
-        reward = .02*rate - 2*failed.float()
         near = (x >= -.55) & (x <= r.length+.55)
-        info = dict(failed=failed, reached=reached & ~failed)
+        info = {}
         if self.transfer is not None:
-            extra, info['descent'] = self.transfer.reward(
-                self.profile, feet, load, v, near, slip, failed, reached, self.peak)
-            reward += extra
+            extra, metrics = self.transfer.reward(
+                feet, load, v, near, slip, self.peak, self.command, height,
+                (foot_xy.norm(dim=-1)*support).sum(1), self.profile)
+            failed = failed | metrics['nonfoot_fail'] | metrics['under_fail']
+            info['descent'] = metrics
+        else:
+            # Preserve full evaluation trajectories for independent offline grading.
+            extra = -.02*(self.peak[:, 0]/80).clamp(max=3)
+        done = failed | reached | (self.age >= r.deadline)
+        reward = .02*rate + extra - 2*failed.float()
+        info.update(failed=failed, reached=reached & ~failed)
         if not torch.isfinite(reward).all():
             raise FloatingPointError("nonfinite reward")
         if record:

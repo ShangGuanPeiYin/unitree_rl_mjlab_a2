@@ -2,10 +2,28 @@
 from pathlib import Path
 import json
 
+import numpy as np
 import torch
 
 from src.tasks.stairs.audit import Route, archive498
 from src.tasks.stairs.env import StairsEnv
+
+
+def check_contacts(model):
+    """Verify the compiled pair on every approach, step and platform."""
+    feet = {f'robot/{leg}_foot_collision' for leg in ('FL', 'FR', 'RL', 'RR')}
+    terrain = {model.geom(i).name for i in range(model.ngeom)
+               if model.geom(i).name.startswith('terrain_')}
+    if not terrain:
+        raise RuntimeError('missing terrain')
+    for name in terrain | feet:
+        geom = model.geom(name)
+        foot = name in feet
+        if geom.priority.item() != int(foot) or geom.condim.item() != 3:
+            raise RuntimeError(f'contact priority or dimension mismatch: {name}')
+        np.testing.assert_allclose(geom.friction, [.6, .005, .0001])
+        np.testing.assert_allclose(geom.solref, [.020, 1.])
+        np.testing.assert_allclose(geom.solimp, [.90, .95, .023 if foot else .001, .5, 2.])
 
 
 def check(device='cpu'):
@@ -19,6 +37,7 @@ def check(device='cpu'):
             route = Route(sign)
             env = StairsEnv(route, 4, physics_hz=hz, device=device)
             try:
+                check_contacts(env.sim.mj_model)
                 action = torch.zeros(4, 12, device=device)
                 if abs(env.sim.mj_model.opt.timestep*hz - 1) > 1e-6:
                     raise RuntimeError("timestep mismatch")

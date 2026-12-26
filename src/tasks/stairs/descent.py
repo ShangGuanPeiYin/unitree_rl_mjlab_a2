@@ -14,7 +14,7 @@ def curriculum():
 
 
 def advance_streak(route, passed, count, streak):
-    threshold = 90 if route.levels == 20 else 95
+    threshold = 90 if route.rise < .20 or route.levels == 20 else 95
     return streak + 1 if 100 * passed >= threshold * count else 0
 
 
@@ -79,23 +79,39 @@ class Transfer:
         both = self.active_levels[:, :2].any(1) & self.active_levels[:, 2:].any(1)
         return both.flip(1).long().cumprod(1).sum(1)
 
-    def reward(self, profile, feet, load, velocity, near, slip, failed, reached, peak):
+    def reward(self, feet, load, velocity, near, slip, peak, command, height, stance_speed,
+               profile="specialist"):
         active, passive, progress, support = self.step(feet, load)
-        self.clean &= ~failed & (peak[:, 0] < 30) & (peak[:, 1] < 1800)
-        self.under = (self.under+1)*(support < 2)
-        self.clean &= (self.under < 9) & (velocity[:, 2].abs() <= 1.2)
+        under = support < 2
+        self.under = (self.under+1)*under
         self.filtered_vz.lerp_(velocity[:, 2], .2)
         excess = (-self.filtered_vz - self.route.speed*self.route.rise/.2 - .1).relu()
         moving = (-velocity[:, 0] / self.route.speed).clamp(0, 1)
-        events = .15*active + .30*progress - .20*passive
-        # Existing env already charges .6 for slip and integrates rates at 50 Hz.
-        quality = .02*(near*(.5*moving*(support >= 2) - 3.*(support < 2)
-                             - 2*excess.square()) - .9*slip)
-        finish = reached & self.clean & (self.last == 0).all(1) & (self.covered() == self.route.levels)
+        events = .15*active + .30*progress - .50*passive
+        # Per-step penalties. stance_speed is summed over supporting feet.
+        nonfoot = peak[:, 0]
+        impact = -.02*25*((nonfoot-15)/30).clamp(0, 4)
+        displacement = (feet[..., :2]-self.anchor).norm(dim=-1)
+        drift = -.10*((displacement-.025).relu()*(self.stance > 0)).sum(1)
+        linear = -.02*2.5*stance_speed
+        support_cost = -.02*3*under*(1. + (self.under >= 5))
+        # Bounded per foot, no reward for standing still or unsupported flight.
+        target = torch.where(near, max(.04, self.route.rise*.4+.02), .035)
+        clearance = feet[..., 2] - .032 - height
+        swing = ((clearance / target[:, None]).clamp(0, 1)*(load < 5)).sum(1)
+        swing_reward = .02*.10*swing*(command[:, 0].abs() > .04)*(~under)
+        quality = (.02*(near*(.5*moving*(~under) - 2*excess.square()) - .9*slip)
+                   + impact + drift + linear + support_cost + swing_reward)
+        self.clean &= (nonfoot < 30) & (self.under < 9) & (velocity[:, 2].abs() <= 1.2)
         if profile == 'transfer':
-            quality = torch.zeros_like(quality)
-        total = events + quality + 2*finish.float()
-        return total, dict(active=active, passive=passive, paired=progress,
-                           short_support=(support < 2).float(), slip=slip,
-                           event_reward=events, quality_reward=quality,
-                           finish_bonus=2*finish.float())
+            quality = impact + support_cost + drift + linear + swing_reward
+        if profile == 'baseline':
+            events = torch.zeros_like(events)
+            quality = impact + support_cost
+            swing_reward, linear, drift = (torch.zeros_like(events) for _ in range(3))
+        return events + quality, dict(
+            active=active, passive=passive, paired=progress, short_support=under.float(),
+            slip=slip, event_reward=events, quality_reward=quality,
+            swing_reward=swing_reward, linear_slip=linear, anchor_slip=drift,
+            unclean=(~self.clean).float(), support_cost=support_cost, nonfoot_cost=impact,
+            nonfoot_fail=nonfoot >= 40, under_fail=self.under >= 9)
