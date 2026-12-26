@@ -5856,3 +5856,8 @@ tests/test_watch_your_step.py 增加实际 PPO 账本限额、评估边界和预
 - scripts/run_watch_your_step.sh 和 scripts/train_watch_your_step.py 使 EGL 跟随 CUDA 设备，默认 1，允许 0，保留逻辑与物理设备一致性核验、资源监测和互斥锁。tests/test_watch_your_step.py 增加训练坏环境隔离、严格评估、EGL 参数及计数测试。初测修正 CPU 测试替身重力字段，并按 c5f8e63 已生效门槛验证 9/20 拒绝和 10/20、13/20 接受，未改动课程实现。
 - a2 的 bash scripts/check.sh cpu 通过 34 项，pytest -q -p no:cacheprovider tests 通过 140 项，1 条既有 torch.jit 弃用警告。物理 GPU 0 使用 R1923 和 4 个真实上楼环境分别注入 qpos、qvel NaN 及接触与力矩异常，仅环境 1 连续两次终止并获得 −20，其他回合编号不变，观测、奖励、接触诊断有限，下一步正常。关闭自动重置验证严格异常。工程账本增加 16 样本至 1976158，无新增不确定费用。仅自审，未做独立评估、长期稳定性或实机验证。
 - 按用户明确授权先同步 4886a6f、c5f8e63。push-check 首次提示存在多个提交，已核验完整提交顺序、父链、变更和远端哈希后单独同步两项。修复提交按常规单提交检查推送，随后按指令从 R1923 启动 ppo_core_v11_level4_cuda0，运行结果另行汇报。
+
+## 2026-12-26T17:03:04+08:00 项目介绍和技术路线更新
+
+- 核对 model.py、curriculum.py 及 ppo_core_v11_level4_cuda1 的 latest.json 和 train.log，在 README.md 开头补充四足落脚点预测、局部观测、PPO 课程与验收流程图，标明中断的第 4 课及未验收阶段。
+- 核对流程图连线、介绍链接和课程状态，a2 环境 bash scripts/check.sh cpu 通过 34 项。仅更新文档，未运行 CUDA、物理仿真、训练、独立评估或实机测试。
