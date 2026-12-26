@@ -9,6 +9,34 @@ The current goal is controlled backward descent on five solid steps with a 20 cm
 
 **Training plan.** Warm-start R1300 with fresh Adam, progress through 4, 8, 12, 16, 18 and 20 cm steps, and require two passing probes at each height. The budget is 1,000 updates per stage and 4,000 overall. Full-height success and hardware transfer remain unverified. See [training and evaluation](docs/continuous_stairs.md).
 
+```text
+           [Done] R1300 weights + corrected MuJoCo contacts
+                                  │
+                                  ↓
+               [Done] CPU evaluation on five 4 cm steps
+                                  │
+                 ┌────────────────┴────────────────┐
+                 ↓                                 ↓
+         Expert only: 47/64             Planned P3 handoff: 46/64
+                 │                                 │
+                 └────────────────┬────────────────┘
+                                  │
+                                  ↓
+      [In progress] Stage 0–5 GPU admission and training checks
+                                  │
+                                  ↓
+      [Planned] Fresh Adam + PPO on 4 / 8 / 12 / 16 / 18 / 20 cm
+                                  │
+                                  ↓
+    [Planned] Two passing probes per stage, rollback on regression
+                                  │
+                                  ↓
+      [Planned] Held-out descent, ascent and flat-motion checks
+                                  │
+                                  ↓
+   [Deliverable] Validated expert checkpoint and evaluation traces
+```
+
 ## ✳️ Overview
 Unitree RL Mjlab is a reinforcement learning project built upon the
 [mjlab](https://github.com/mujocolab/mjlab.git), using MuJoCo as its 
