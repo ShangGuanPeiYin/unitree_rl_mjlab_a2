@@ -7,34 +7,36 @@ The current goal is controlled backward descent on five solid steps with a 20 cm
 
 **Implemented.** CPU evaluation on 4 cm steps with corrected contacts gave 47/64 passes for the R1300 expert and 46/64 for planned P3 handoff. The trainer protects stage-best checkpoints, resets Adam and exploration limits on promotion, and checks available memory before shared-GPU runs.
 
-**Training plan.** Warm-start R1300 with fresh Adam, progress through 4, 8, 12, 16, 18 and 20 cm steps, and require two passing probes at each height. The budget is 1,000 updates per stage and 4,000 overall. Full-height success and hardware transfer remain unverified. See [training and evaluation](docs/continuous_stairs.md).
+**Training status (2026-12-26).** The [PPO trainer](scripts/train_stairs.py) started Stage 0 from R1300 with a fresh Adam optimizer. The run manifest and initial checkpoint are under `logs/a2_stairs/down_stage0_5_r1300_gpu1/`. A checkpoint records training state, not a passing evaluation.
+
+**Acceptance plan.** Progress through 4, 8, 12, 16, 18 and 20 cm risers on the same five-step course. Require two consecutive passing probes at each height. The budget is 1,000 updates per stage and 4,000 overall. Full-height success and hardware transfer remain unverified. See [training and evaluation](docs/continuous_stairs.md).
 
 ```text
-           [Done] R1300 weights + corrected MuJoCo contacts
+          [Done] R1300 weights + corrected MuJoCo contacts
                                   │
                                   ↓
-               [Done] CPU evaluation on five 4 cm steps
+              [Done] CPU evaluation on five 4 cm steps
                                   │
                  ┌────────────────┴────────────────┐
                  ↓                                 ↓
-         Expert only: 47/64             Planned P3 handoff: 46/64
+         Expert only: 47/64            Planned P3 handoff: 46/64
                  │                                 │
                  └────────────────┬────────────────┘
                                   │
                                   ↓
-      [In progress] Stage 0–5 GPU admission and training checks
+      [Done] GPU admission and Stage 0 warm start (fresh Adam)
                                   │
                                   ↓
-      [Planned] Fresh Adam + PPO on 4 / 8 / 12 / 16 / 18 / 20 cm
+       [In progress] PPO curriculum on five steps (4 to 20 cm)
                                   │
                                   ↓
-    [Planned] Two passing probes per stage, rollback on regression
+     [Stage gate] Two consecutive passes, rollback on regression
                                   │
                                   ↓
       [Planned] Held-out descent, ascent and flat-motion checks
                                   │
                                   ↓
-   [Deliverable] Validated expert checkpoint and evaluation traces
+     [Planned] Validated expert checkpoint and evaluation traces
 ```
 
 ## ✳️ Overview

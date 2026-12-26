@@ -5811,3 +5811,8 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 - tests/test_descent_specialist.py 覆盖回滚后晋级、未配对参数、非法比例、设备错误与空闲显存安全边界。README.md、docs/continuous_stairs.md 更新当前目标、技术路线与启动方法。
 - a2 环境 bash scripts/check.sh cpu 3 项通过，两套楼梯单测 44 项通过。提交前仅 CPU 验证，GPU 1 正式运行将使用 logs/a2_stairs/down_stage0_5_r1300_gpu1 的独立记录。不涉及同级工作树和原有未提交修改。
 - 根据更新后的项目规范，README.md 开头补充技术路线流程图，核对节点顺序、状态、分支和汇合。仅文档变更。
+
+## 2026-12-26T17:03:04+08:00 项目介绍和技术路线更新
+
+- 依据 logs/a2_stairs/down_stage0_5_r1300_gpu1/manifest.json 和初始检查点，将 README.md 中 Stage 0 的 GPU 准入与 R1300 热启动改为已完成，区分 PPO 课程进展和待验收目标，明确连续两次探测要求。
+- 核对流程图连线、介绍链接和课程状态，a2 环境 bash scripts/check.sh cpu 通过 3 项。仅更新文档，未运行 CUDA、物理仿真、训练、独立评估或实机测试。
