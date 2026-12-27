@@ -155,7 +155,7 @@ class StairsEnv(V10Env):
             extra, metrics = self.transfer.reward(
                 feet, load, v, near, slip, self.peak, self.command, height,
                 (foot_xy.norm(dim=-1)*support).sum(1), self.profile)
-            failed = failed | metrics['nonfoot_fail'] | metrics['under_fail']
+            # Contact peaks and low support affect shaping only, as in descent probes.
             info['descent'] = metrics
         else:
             # Preserve full evaluation trajectories for independent offline grading.

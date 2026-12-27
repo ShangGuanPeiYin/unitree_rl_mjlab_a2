@@ -109,6 +109,8 @@ def probe(env, model, directory, seed=4711, count=128, controller=None):
     lengths = lengths.cpu().numpy()
     results = [evaluate(env.route, data[:n, i]) for i, n in enumerate(lengths)]
     summary = dict(seed=seed, route=asdict(env.route), count=count,
+                   acceptance='descent_v2' if env.route.direction < 0 else 'ascent_v1',
+                   diagnostics=dict(Counter(k for r in results for k in r['diagnostics'])),
                    passed=sum(r['passed'] for r in results),
                    reasons=dict(Counter(k for r in results for k in r['failures'])))
     if controller is not None:

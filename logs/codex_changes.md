@@ -5825,3 +5825,10 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 - 更新 README.md 的阶段状态与回放流程，未改训练代码或权重。8196 环境训练的 candidate_0.pt 核对为 Stage 0 第 200 轮，原固定探测 119/128。
 - logs/a2_stairs/r200_video/20261227_144921/ 保存本地复现脚本、权重摘要、配置、姿态和逐帧记录。首次 OSMesa 加载失败，改用 EGL 初始化 CPU 仿真后成功。种子 4711，500 Hz、控制 50 Hz，4 cm × 5 级、踏深 20 cm。三个示范回合均通过 audit，首个回合用于原速与半速视频。不据此推断泛化能力。
 - CPU 基础检查 3 项通过，两个 H.264 文件完整解码并抽帧核对。未启动训练或实机验证，视频与实验产物仅在本地保存。
+
+## 2026-12-27 倒退下楼改为 20 级双高度课程
+
+- README.md、docs/continuous_stairs.md、scripts/train_stairs.py 和 src/tasks/stairs/descent.py 将训练改为 20 级 15 cm → 20 级 20 cm。每档最多 5000 轮，合计最多 10000 轮，连续两次 ≥116/128 晋级。旧 4 cm 第 200 轮只用于热启动模型，重建 Adam。新课程不继承旧阶段计数。使用 4096 环境等待任一空闲单卡，500 Hz，种子 42。
+- scripts/check_stairs.py、scripts/evaluate_stairs.py 和 src/tasks/stairs/{audit,env,learn,descent}.py 将倒退下楼的足端滑移、非足端瞬态碰撞、支撑不足和被动换阶移到诊断项，保留软惩罚、机身触地和持续接触等物理失败、完整路线要求。正向上楼判定和 P3 权重保持原状。探测记录按回合统计的 diagnostics，与失败原因分开。
+- a2 环境 bash scripts/check.sh cpu 3 项、tests/test_continuous_stairs.py 与 tests/test_descent_specialist.py 共 48 项通过。scripts.check_stairs 通过历史反例和 20 级双向 200/500/1000 Hz 仿真。旧探测 119/128 按新标准重算 128/128，仅反映 4 cm 五级原轨迹评分变化。
+- logs/a2_stairs/down20_r200_20261227_150823/ 保存 CPU 日志和验证脚本。两档各从 R200 启动 8 环境、各完成一次 24 步 PPO 更新，数值有限、零提前终止，未覆盖全程。提交时尚未执行本轮 CUDA 训练、20 级独立评估、P3 全套回归或实机验证。

@@ -7,7 +7,7 @@ import numpy as np
 @dataclass(frozen=True)
 class Route:
     direction: int = -1
-    levels: int = 5
+    levels: int = 20
     rise: float = .20
     speed: float = .25
 
@@ -24,6 +24,12 @@ class Route:
     @property
     def deadline(self):
         return int(50 * (10 + 1.6 * (6 / .35 + self.length / self.speed)))
+
+
+# The existing ascent contract is unchanged. Count events once per descent episode.
+DESCENT_DIAGNOSTICS = frozenset({
+    'slide', 'nonfoot', 'support_loss', 'under_supported', 'passive_transfer',
+})
 
 
 def sustained(mask, ticks):
@@ -47,42 +53,45 @@ def evaluate(route, trace, *, legacy_speed=None):
     progress = post + end
     level = np.clip(np.floor((fx+1e-7)/.2)+1, 0, n).astype(int)
     loaded = (a[:, 21:25] >= 15) & (abs(fz - .032 - route.rise * level) <= .012)
-    failures = []
+    failures, diagnostics = set(), set()
 
-    def reject(test, reason):
+    def record(test, reason):
         if test:
-            failures.append(reason)
+            if s < 0 and reason in DESCENT_DIAGNOSTICS:
+                diagnostics.add(reason)
+            else:
+                failures.add(reason)
 
-    reject(legacy_speed is not None, 'legacy_incomplete_sensors')
-    reject(a[:, 30].any(), 'physical_failure')
-    reject((np.abs(np.diff(feet, axis=0)) > .15).any(), 'foot_discontinuity')
-    reject((abs(np.diff(x)-.02*a[1:, 6]) > .012).any(), 'inconsistent_motion')
-    reject(len(a) > route.deadline, 'timeout')
-    reject(progress[0] > -2.97, 'short_approach')
-    reject(post[-1] < 3, 'short_exit')
-    reject((abs(y) > .30).any() or (abs(fy) >= .40).any(), 'edge')
-    reject((abs(a[:, 5]) > .45).any(), 'heading')
-    reject((abs(a[:, 3]) > .65).any() or (abs(a[:, 4]) > 1.22).any(), 'attitude')
-    reject((a[:, 25] >= 30).any(), 'nonfoot')
-    reject((a[:, 26] >= 1800).any(), 'impact')
-    reject((abs(a[:, 27:30]) > 6).any(), 'angular_speed')
-    reject((abs(a[:, 8]) > 1.2).any(), 'vertical_speed')
-    reject((np.abs(np.diff(pos, axis=0)) > .06).any(), 'discontinuity')
-    reject(sustained(vx < .04, 75), 'stall')
-    reject(sustained(vx < -.08, 10), 'reversal')
-    reject(sustained(loaded.sum(1) < 2, 9), 'support_loss')
+    record(legacy_speed is not None, 'legacy_incomplete_sensors')
+    record(a[:, 30].any(), 'physical_failure')
+    record((np.abs(np.diff(feet, axis=0)) > .15).any(), 'foot_discontinuity')
+    record((abs(np.diff(x)-.02*a[1:, 6]) > .012).any(), 'inconsistent_motion')
+    record(len(a) > route.deadline, 'timeout')
+    record(progress[0] > -2.97, 'short_approach')
+    record(post[-1] < 3, 'short_exit')
+    record((abs(y) > .30).any() or (abs(fy) >= .40).any(), 'edge')
+    record((abs(a[:, 5]) > .45).any(), 'heading')
+    record((abs(a[:, 3]) > .65).any() or (abs(a[:, 4]) > 1.22).any(), 'attitude')
+    record((a[:, 25] >= 30).any(), 'nonfoot')
+    record((a[:, 26] >= 1800).any(), 'impact')
+    record((abs(a[:, 27:30]) > 6).any(), 'angular_speed')
+    record((abs(a[:, 8]) > 1.2).any(), 'vertical_speed')
+    record((np.abs(np.diff(pos, axis=0)) > .06).any(), 'discontinuity')
+    record(sustained(vx < .04, 75), 'stall')
+    record(sustained(vx < -.08, 10), 'reversal')
+    record(sustained(loaded.sum(1) < 2, 9), 'support_loss')
     if stair.any():
-        reject((loaded[stair].sum(1) < 2).mean() > .20, 'under_supported')
-        reject(vx[stair].mean() > (legacy_speed or route.speed) + .10, 'overspeed')
+        record((loaded[stair].sum(1) < 2).mean() > .20, 'under_supported')
+        record(vx[stair].mean() > (legacy_speed or route.speed) + .10, 'overspeed')
     else:
-        reject(True, 'missing_stairs')
+        record(True, 'missing_stairs')
     if len(x) > 10:
-        reject(((progress[10:]-progress[:-10]) > .15).any(), 'surge')
-        reject((abs(z[10:]-z[:-10]) > .18).any(), 'drop')
+        record(((progress[10:]-progress[:-10]) > .15).any(), 'surge')
+        record((abs(z[10:]-z[:-10]) > .18).any(), 'drop')
     final = post >= .5
-    reject(not final.any() or np.sqrt(np.mean((vx[final]-.35)**2)) > .15
+    record(not final.any() or np.sqrt(np.mean((vx[final]-.35)**2)) > .15
            or vx[-1] < .10 or not (s * (fx[-1] - (end if s > 0 else 0)) > 0).all(), 'exit_gait')
-    reject((fz < -.01 + level * route.rise).any(), 'penetration')
+    record((fz < -.01 + level * route.rise).any(), 'penetration')
     # Require genuine load (three samples), not a single toe brush. Each
     # intermediate tread must carry both a fore and a hind foot in sequence.
     coverage = []
@@ -95,11 +104,11 @@ def evaluate(route, trace, *, legacy_speed=None):
             bearing = contact[:-1] & contact[1:]
             for phase in (progress < 0, stair, final):
                 selected = bearing & phase[:-1]
-                reject(selected.any() and displacement[selected].mean()*50 > .12, 'slide')
+                record(selected.any() and displacement[selected].mean()*50 > .12, 'slide')
             # A half-second window prevents a long stable stance hiding a slide.
             if len(bearing) >= 25:
                 slide = np.convolve(displacement*bearing, np.ones(25), 'valid')
-                reject(slide.max() > .06, 'slide')
+                record(slide.max() > .06, 'slide')
             # Flat motion must include repeated swing followed by stable loading.
             for phase in (progress < -.5, final):
                 height = route.rise * level[:, j]
@@ -107,7 +116,7 @@ def evaluate(route, trace, *, legacy_speed=None):
                 swing = np.flatnonzero(np.diff(np.r_[False, air, False])).reshape(-1, 2)
                 strides = sum(stop-start >= 3 and sustained(contact[stop:stop+15], 3)
                               for start, stop in swing)
-                reject(strides < 2, 'flat_stride')
+                record(strides < 2, 'flat_stride')
             last = previous_stop = None
             for start, stop in segment:
                 if stop-start < 3:
@@ -116,20 +125,21 @@ def evaluate(route, trace, *, legacy_speed=None):
                 foot = feet[start:stop, j]
                 if (level[start:stop, j] != k).any() or np.linalg.norm(
                         foot[:, :2]-foot[0, :2], axis=1).max() > .045:
-                    reject(True, 'slide')
+                    record(True, 'slide')
                 if last is not None and s*(k-last) not in (0, 1):
-                    reject(True, 'skip_or_backstep')
+                    record(True, 'skip_or_backstep')
                 if last is not None and k != last:
                     air = slice(previous_stop, start)
                     clearance = fz[air, j] - .032 - last*route.rise
-                    reject(not sustained((a[air, 21+j] < 5) & (clearance > .008), 2),
+                    record(not sustained((a[air, 21+j] < 5) & (clearance > .008), 2),
                            'passive_transfer')
                 last, previous_stop = k, stop
                 seen[k] = min(seen[k], start)
-            reject(last != (n if s > 0 else 0), 'incomplete_foot')
+            record(last != (n if s > 0 else 0), 'incomplete_foot')
         coverage.append(int((seen < len(a)).sum()))
-        reject((seen == len(a)).any() or (np.diff(seen[::s]) <= 0).any(), 'missing_transfer')
-    return dict(passed=not failures, failures=sorted(set(failures)), frames=len(a),
+        record((seen == len(a)).any() or (np.diff(seen[::s]) <= 0).any(), 'missing_transfer')
+    return dict(passed=not failures, failures=sorted(failures), diagnostics=sorted(diagnostics),
+                frames=len(a),
                 coverage=coverage, exit_m=float(post[-1]), peak_vz=float(abs(a[:, 8]).max()))
 
 

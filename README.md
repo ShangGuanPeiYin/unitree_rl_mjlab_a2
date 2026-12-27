@@ -1,42 +1,42 @@
 # Unitree RL Mjlab
 
-
 ## A2 · Continuous reverse stair descent
 
-The current goal is controlled backward descent on five solid steps with a 20 cm tread, while retaining the original P3 flat-motion and forward-ascent policies. The simulator uses MuJoCo, a local height map and five frames of proprioception. A separate PPO expert learns active foot transfers with penalties for sliding, impacts and loss of support.
+The A2 task is to back down 20 solid steps without turning around or falling, then continue across the lower landing. Both courses use a 20 cm tread. The first has a 15 cm rise and the second a 20 cm rise. An independent PPO expert uses a local height map and five frames of proprioception. The original P3 controller remains available for flat motion and forward ascent.
 
-**Implemented.** CPU evaluation on 4 cm steps with corrected contacts gave 47/64 passes for the R1300 expert and 46/64 for planned P3 handoff. The trainer protects stage-best checkpoints, resets Adam and exploration limits on promotion, and checks available memory before shared-GPU runs.
+**Previous result.** Update 200 of the 8,196-world run passed 119/128 cases once on five 4 cm steps. Regrading the same traces under the new rules gives 128/128. Neither score measures performance on the new 20-step routes.
 
-**Stage 0 results.** The best 8,196-world checkpoint was update 200 of the R1300 warm start. It passed 119 of 128 cases in one fixed evaluation on 4 cm steps. The 4,096-world continuation from update 550 stopped at the 1,000-update stage budget without promotion. All three CPU demonstration rollouts of update 200 passed the gait audit. The full route and half-speed stair view use joint poses from the first rollout. These examples do not establish performance on higher stairs.
-
-**Acceptance plan.** Progress through 4, 8, 12, 16, 18 and 20 cm risers on the same five-step course. Require two consecutive passing probes at each height. The budget is 1,000 updates per stage and 4,000 overall. Full-height success and hardware transfer remain unverified. See [training and evaluation](docs/continuous_stairs.md).
+**Current work.** Queue 4,096 environments on one idle GPU with fresh Adam. Allow up to 5,000 updates per stage and 10,000 in total. Track sliding, non-foot contact, low support and passive transfers as diagnostics and soft training costs, without using them as automatic descent failures. Preserve physical failure and route checks. See [training and evaluation](docs/continuous_stairs.md).
 
 ```text
-          [Done] R1300 weights + corrected MuJoCo contacts
+             [Done] R200 checkpoint and CPU demonstration
                                   │
                                   ↓
-              [Done] CPU evaluation on five 4 cm steps
+                [Done] Two-stage course and CPU checks
+                                  │
+                                  ↓
+                 [In progress] Wait for one idle GPU
+                                  │
+                                  ↓
+               [Planned] Stage 0: 15 cm rise, 20 steps
+                                  │
+                                  ↓
+                Two consecutive probes at or above 90%
+                                  │
+                                  ↓
+               [Planned] Stage 1: 20 cm rise, 20 steps
+                                  │
+                                  ↓
+                Two consecutive probes at or above 90%
                                   │
                  ┌────────────────┴────────────────┐
                  ↓                                 ↓
-         Expert only: 47/64            Planned P3 handoff: 46/64
+       Held-out descent tests           P3 mobility and ascent
                  │                                 │
                  └────────────────┬────────────────┘
                                   │
                                   ↓
-      [Done] GPU admission and Stage 0 warm start (fresh Adam)
-                                  │
-                                  ↓
-           [Done] Stage 0 budget reached without promotion
-                                  │
-                                  ↓
-              [Done] R200 gait audit and video playback
-                                  │
-                                  ↓
-      [Planned] Held-out descent, ascent and flat-motion checks
-                                  │
-                                  ↓
-     [Planned] Validated expert checkpoint and evaluation traces
+            [Planned] Expert weights and validation traces
 ```
 
 ## ✳️ Overview

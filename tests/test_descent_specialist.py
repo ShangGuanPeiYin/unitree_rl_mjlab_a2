@@ -18,7 +18,7 @@ def stance(tracker, level):
 
 
 def test_transfer_sequence_and_reset():
-    t = Transfer(curriculum()[0], 2, 'cpu')
+    t = Transfer(Route(-1, 5, .04), 2, 'cpu')
     stance(t, 5)
     for i in range(2):
         feet = pose(5, .01)
@@ -38,7 +38,7 @@ def test_transfer_sequence_and_reset():
 
 
 def test_block_passive_drop_and_repeated_credit():
-    t = Transfer(curriculum()[0], 2, 'cpu')
+    t = Transfer(Route(-1, 5, .04), 2, 'cpu')
     stance(t, 5)
     assert stance(t, 4)[0].sum() == 0  # dragging a loaded foot
     assert not t.clean.any()
@@ -59,10 +59,10 @@ def shaped(t, feet, load, peak=(0., 0.), speed=(0., 0.), command=-.20):
 
 
 def test_support_loss_full_route():
-    t = Transfer(curriculum()[0], 2, 'cpu')
+    t = Transfer(Route(-1, 5, .04), 2, 'cpu')
     for frame in range(1, 10):
         metrics = shaped(t, pose(5, .02), torch.zeros(2, 4))
-        assert metrics['under_fail'].tolist() == [frame >= 9]*2
+        assert metrics['under_event'].tolist() == [frame >= 9]*2
         assert metrics['support_cost'].tolist() == pytest.approx([-.12 if frame >= 5 else -.06]*2)
     assert not t.clean.any()
     t.reset(torch.tensor([0]))
@@ -72,21 +72,21 @@ def test_support_loss_full_route():
 
 
 def test_impact_and_slip():
-    t = Transfer(curriculum()[0], 2, 'cpu')
+    t = Transfer(Route(-1, 5, .04), 2, 'cpu')
     load = torch.full((2, 4), 20.)
     m = shaped(t, pose(5), load, peak=(15., 30.), speed=(.15, .30))
     assert m['nonfoot_cost'].tolist() == pytest.approx([0., -.25])
     assert m['linear_slip'].tolist() == pytest.approx([-.0075, -.015])
     feet = pose(5)
     feet[:, 0, 1] = .035
-    m = shaped(t, feet, load, peak=(39.99, 40.))
-    assert m['nonfoot_fail'].tolist() == [False, True]
+    m = shaped(t, feet, load, peak=(29.99, 30.))
+    assert m['nonfoot_event'].tolist() == [False, True]
     assert m['anchor_slip'].tolist() == pytest.approx([-.001]*2)
     assert 'finish_bonus' not in m
 
 
 def test_swing_target_clipping_and_command_gate():
-    t = Transfer(curriculum()[5], 2, 'cpu')
+    t = Transfer(curriculum()[1], 2, 'cpu')
     feet = pose(5)
     feet[..., 2] = 1.032
     feet[:, 0, 2] += .05
@@ -100,16 +100,10 @@ def test_swing_target_clipping_and_command_gate():
 
 def test_course():
     routes = curriculum()
-    assert [r.rise for r in routes[:6]] == [.04, .08, .12, .16, .18, .20]
-    assert [r.levels for r in routes[5:]] == [5, 10, 15, 20]
-    for route in routes[:5]:
+    assert routes == [Route(-1, 20, .15), Route(-1, 20, .20)]
+    for route in routes:
         assert advance_streak(route, 115, 128, 1) == 0
         assert advance_streak(route, 116, 128, 1) == 2
-    for route in routes[5:8]:
-        assert advance_streak(route, 121, 128, 1) == 0
-        assert advance_streak(route, 122, 128, 1) == 2
-    assert advance_streak(routes[-1], 115, 128, 1) == 0
-    assert advance_streak(routes[-1], 116, 128, 1) == 2
     with pytest.raises(ValueError):
         StairsEnv(Route(1), 1, device='cpu', profile='specialist')
 
@@ -177,8 +171,8 @@ def test_resume_and_rollback(tmp_path):
     model.std.data.fill_(.19)
     torch.save(dict(model=model.state_dict()), path)
     args = parse_args(['out', '--hz', '500', '--resume', str(path), '--reset-optimizer',
-                       '--stage-budget', '7', '--start-stage', '1', '--end-stage', '2'])
-    assert (args.start_stage, args.end_stage, args.reset_optimizer) == (1, 2, True)
+                       '--stage-budget', '7', '--start-stage', '1', '--end-stage', '1'])
+    assert (args.start_stage, args.end_stage, args.reset_optimizer) == (1, 1, True)
     assert stage_limit(16, 10, 100, args.stage_budget) is None
     assert stage_limit(17, 10, 100, args.stage_budget) == 'stage_budget'
     assert stage_limit(15, 10, 15, args.stage_budget) == 'total_budget'
@@ -193,13 +187,14 @@ def test_resume_and_rollback(tmp_path):
         assert (lr, cap) == (expected_lr, expected_cap)
         assert model.std.max().item() == pytest.approx(cap)
         assert not opt.state and opt.param_groups[0]['lr'] == lr
-    for flags in [['--stage-budget', '0'], ['--start-stage', '2', '--end-stage', '1']]:
+    for flags in [['--stage-budget', '0'], ['--start-stage', '1', '--end-stage', '0'],
+                  ['--end-stage', '2'], ['--rounds', '10001']]:
         with pytest.raises(SystemExit):
             parse_args(['out', '--hz', '500', *flags])
 
 
 def test_passive_event_cost():
-    t = Transfer(curriculum()[0], 2, 'cpu')
+    t = Transfer(Route(-1, 5, .04), 2, 'cpu')
     stance(t, 5)
     t.step(pose(5), torch.zeros(2, 4))
     for _ in range(3):
@@ -250,12 +245,12 @@ def test_stage_loop(monkeypatch, tmp_path, scores, budget, updates, reason):
     monkeypatch.setattr(learn, 'collect', lambda *args: (None, None, {}))
     monkeypatch.setattr(learn, 'update', lambda *args, **kwargs: {})
     monkeypatch.setattr(learn, 'probe', lambda *args: dict(
-        count=128, passed=next(sequence), reasons={'slide': 2}))
+        count=128, passed=next(sequence), reasons={'edge': 2}))
     manifest = dict(max_updates=5000, end_stage=0, stage_budget=budget)
     end, _, lr, cap, passed, stop, report = run_stage(
         env, None, model, opt, tmp_path, manifest, 0, 12, 3e-5, .20)
     assert end == updates+12 and stop == reason and passed == (reason is None)
-    assert report['reasons'] == {'slide': 2}
+    assert report['reasons'] == {'edge': 2}
     if reason == 'rollback_limit':
         assert len(resets) == 3 and (lr, cap) == (5e-6, .10)
         assert torch.load(tmp_path/'candidate_0.pt', weights_only=True)['update'] == 12
@@ -285,7 +280,7 @@ def test_planned_descent_starts_on_platform_and_releases_after_exit():
     assert (act[0] == 1).all() and (act[1] == -.5).all()
 
 
-def test_nonfoot_and_support_terminate_only_affected_worlds(monkeypatch):
+def test_contact_and_support_are_diagnostic_but_body_hit_terminates(monkeypatch):
     env = StairsEnv(curriculum()[0], 3, seed=42, device='cpu', physics_hz=500,
                     profile='specialist', training=True)
     try:
@@ -293,18 +288,21 @@ def test_nonfoot_and_support_terminate_only_affected_worlds(monkeypatch):
 
         def inject(actions):
             result = simulate(actions)
-            env.peak[:2, 0] = torch.tensor([40., 39.99])
+            env.peak[0, 0] = 400.
+            result[0][1] = True  # base contact
             env.contacts.top_forces[2] = 0
             return result
 
         monkeypatch.setattr(env, '_simulate', inject)
         env.transfer.under[2] = 8
         _, _, done, info = env.step(torch.zeros(3, 12), record=True)
-        assert done.tolist() == [True, False, True]
+        assert done.tolist() == [False, True, False]
+        assert info['descent']['nonfoot_event'][0]
+        assert info['descent']['under_event'][2]
         assert torch.equal(info['failed'], done)
         assert torch.equal(info['frame'][:, 30].bool(), done)
-        assert env.age.tolist() == [0, 1, 0]
-        assert env.transfer.under[2] == 0
+        assert env.age.tolist() == [1, 0, 1]
+        assert env.transfer.under[2] == 9
     finally:
         env.close()
 
@@ -340,6 +338,8 @@ def test_shared_gpu_options_and_gate(monkeypatch):
     base = ['out', '--hz', '500']
     flags = ['--gpu-uuid', uuid, '--memory-fraction']
     default = trainer.parse_args(base)
+    assert (default.start_stage, default.end_stage) == (0, len(curriculum())-1)
+    assert (default.stage_budget, default.rounds, default.num_envs) == (5000, 10000, 4096)
     assert default.gpu_uuid is default.memory_fraction is None
     assert trainer.parse_args(base+flags+['.9']).memory_fraction == .9
     for args in [flags[:2], flags[2:]+['.42'], ['--gpu-uuid', '../other', '--memory-fraction', '.42'],

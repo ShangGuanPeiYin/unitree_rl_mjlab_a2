@@ -36,7 +36,7 @@ def main():
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--count', type=int, default=500)
     parser.add_argument('--seed', type=int, default=93517)
-    parser.add_argument('--levels', type=int, default=5)
+    parser.add_argument('--levels', type=int, default=Route.levels)
     parser.add_argument('--direction', type=int, choices=(-1, 1), default=-1)
     args = parser.parse_args()
     if args.map_only and not args.p3:

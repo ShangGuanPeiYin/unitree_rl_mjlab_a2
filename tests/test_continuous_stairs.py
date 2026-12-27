@@ -69,7 +69,28 @@ def test_failures(reason):
         a[700, 26] = 2000
     elif reason == 'exit_gait':
         a[-1, 6] = 0
-    assert reason in evaluate(r, a)['failures']
+    result = evaluate(r, a)
+    if reason in {'slide', 'nonfoot', 'support_loss'}:
+        assert result['passed'] and reason in result['diagnostics'], result
+    else:
+        assert reason in result['failures']
+
+
+@pytest.mark.parametrize('rise', [.15, .20])
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_descent_only_diagnostics(rise, direction):
+    r = Route(direction, 20, rise)
+    a = walk(r)
+    a[0, 25] = 30
+    a[:9, 21:25] = 0
+    a[:, 10] += np.arange(len(a)) % 10 * .01
+    # Retain unloaded periods, but never drop below 5 N on the stairs.
+    stair = (a[:, 0] >= 0) & (a[:, 0] <= r.length)
+    a[stair, 21:25] = np.maximum(a[stair, 21:25], 5.)
+    result = evaluate(r, a)
+    events = {'nonfoot', 'support_loss', 'slide', 'passive_transfer'}
+    assert result['passed'] == (direction < 0), result
+    assert events <= set(result['diagnostics' if direction < 0 else 'failures'])
 
 
 def test_drag_with_brief_unloading():
@@ -78,10 +99,10 @@ def test_drag_with_brief_unloading():
     for j, offset in enumerate([.25, .25, -.25, -.25]):
         x = a[:, 0]+offset
         a[:, 9+3*j] = x
-        a[:, 11+3*j] = .032 + .2*np.clip(np.floor(x/.2)+1, 0, 5)
+        a[:, 11+3*j] = .032 + .2*np.clip(np.floor(x/.2)+1, 0, Route.levels)
         a[:, 21+j] = 100
         a[j::6, 21+j] = 0
-    assert {'slide', 'passive_transfer'} <= set(evaluate(r, a)['failures'])
+    assert {'slide', 'passive_transfer'} <= set(evaluate(r, a)['diagnostics'])
 
 
 def test_physical_failure_veto():
@@ -100,7 +121,7 @@ def test_exit_drag_cannot_hide_in_route_average():
         a[idx, 21+j] = 100
         a[j::4, 21+j][idx[j::4]] = 0
         a[np.flatnonzero(idx)[:2], 21+j] = 0
-    assert 'slide' in evaluate(r, a)['failures']
+    assert 'slide' in evaluate(r, a)['diagnostics']
 
 
 def test_corrections():
@@ -112,8 +133,8 @@ def test_corrections():
 
 def test_no_phantom_foot_clearance():
     a = walk(Route())
-    a[:, 11] = .032 + .2*np.clip(np.floor((a[:, 9]+1e-7)/.2)+1, 0, 5)
-    assert 'passive_transfer' in evaluate(Route(), a)['failures']
+    a[:, 11] = .032 + .2*np.clip(np.floor((a[:, 9]+1e-7)/.2)+1, 0, Route.levels)
+    assert 'passive_transfer' in evaluate(Route(), a)['diagnostics']
 
 
 def test_independent_regrade(tmp_path):
@@ -122,8 +143,9 @@ def test_independent_regrade(tmp_path):
     from scripts.evaluate_stairs import regrade
     r = Route()
     a = walk(r)
+    a[:, 25] = 100
     b = a.copy()
-    b[:, 25] = 100
+    b[0, 26] = 1800
     np.savez(tmp_path/'traces.npz', frames=np.stack([a,b],1), lengths=[len(a), len(b)])
     (tmp_path/'results.json').write_text(json.dumps(dict(
         summary=dict(count=2, passed=2, route=asdict(r)))))

@@ -120,6 +120,7 @@ def warm_start(model, resume, resume_sha, reset_optimizer):
             max_std = state.get('max_std', .20)
         model.constrain_std(max_std)
         source = dict(stage=state.get('stage'), update=state.get('update'),
+                      stages=state.get('manifest', {}).get('stages'),
                       revision=state.get('manifest', {}).get('revision'))
     return optimizer, lr, max_std, source
 
@@ -188,7 +189,7 @@ def run_stage(env, validation, model, optimizer, out, manifest, stage, completed
 
 
 def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_sha=None,
-          reset_optimizer=False, start_stage=0, end_stage=8, stage_budget=1000,
+          reset_optimizer=False, start_stage=0, end_stage=1, stage_budget=5000,
           memory_fraction=None, admission=None, continue_stage_zero=False):
     os.environ['CUDA_VISIBLE_DEVICES'] = uuid
     import torch
@@ -215,7 +216,7 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
                     shared_gpu=memory_fraction is not None, memory_fraction=memory_fraction,
                     admission=admission, stage_entries=[], continue_stage_zero=continue_stage_zero,
                     physics_hz=hz, control_hz=50, gpu=uuid, gait_sha256=BLIND_SHA,
-                    stages=list(map(asdict, stages)), lr=lr, max_std=max_std, profile=profile, evaluation_interval=[25, 100],
+                    acceptance='descent_v2', stages=list(map(asdict, stages)), lr=lr, max_std=max_std, profile=profile, evaluation_interval=[25, 100],
                     start_stage=start_stage, end_stage=end_stage, stage_budget=stage_budget,
                     resume=str(resume) if resume else None, resume_sha=resume_sha,
                     warm_start=source, reset_optimizer=reset_optimizer, consecutive_passes=2, validation_count=128,
@@ -223,6 +224,8 @@ def train(out, uuid, rounds, worlds, seed, hz, profile, *, resume=None, resume_s
     (out/'manifest.json').write_text(json.dumps(manifest, indent=2))
     completed = promoted = 0
     if continue_stage_zero:
+        if source['stages'] != manifest['stages']:
+            raise ValueError("course changed, use a fresh budget with --resume")
         if source["stage"] != 0 or not 0 <= source["update"] < min(rounds, stage_budget):
             raise ValueError("expected stage 0 checkpoint with remaining budget")
         completed = source["update"]
@@ -289,15 +292,15 @@ def parse_args(argv=None):
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--continue-stage-zero", action="store_true",
                         help="count prior stage 0 updates against both budgets")
-    parser.add_argument('--rounds', type=int, default=5000, choices=range(1, 5001), metavar='N')
+    parser.add_argument('--rounds', type=int, default=10000, choices=range(1, 10001), metavar='N')
     parser.add_argument('--hz', type=int, required=True, choices=(200, 500, 1000))
     parser.add_argument('--profile', choices=('baseline', 'transfer', 'support', 'specialist'),
                         default='specialist')
     parser.add_argument('--resume', type=Path, help='warm start a fresh stage range and budget from checkpoint')
     parser.add_argument('--reset-optimizer', action='store_true')
-    parser.add_argument('--start-stage', type=int, default=0, choices=range(9))
-    parser.add_argument('--end-stage', type=int, default=8, choices=range(9))
-    parser.add_argument('--stage-budget', type=int, default=1000)
+    parser.add_argument('--start-stage', type=int, default=0, choices=range(2))
+    parser.add_argument('--end-stage', type=int, default=1, choices=range(2))
+    parser.add_argument('--stage-budget', type=int, default=5000)
     parser.add_argument('--gpu-uuid')
     parser.add_argument('--memory-fraction', type=float)
     args = parser.parse_args(argv)

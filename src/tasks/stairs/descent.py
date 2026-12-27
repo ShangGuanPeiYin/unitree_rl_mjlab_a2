@@ -8,9 +8,7 @@ PROFILES = ('baseline', 'transfer', 'support', 'specialist')
 
 
 def curriculum():
-    return ([Route(-1, 5, h, .20 if h == .04 else .25)
-             for h in (.04, .08, .12, .16, .18, .20)]
-            + [Route(-1, n) for n in (10, 15, 20)])
+    return [Route(-1, 20, rise) for rise in (.15, .20)]
 
 
 def advance_streak(route, passed, count, streak):
@@ -114,4 +112,4 @@ class Transfer:
             slip=slip, event_reward=events, quality_reward=quality,
             swing_reward=swing_reward, linear_slip=linear, anchor_slip=drift,
             unclean=(~self.clean).float(), support_cost=support_cost, nonfoot_cost=impact,
-            nonfoot_fail=nonfoot >= 40, under_fail=self.under >= 9)
+            nonfoot_event=nonfoot >= 30, under_event=self.under >= 9)

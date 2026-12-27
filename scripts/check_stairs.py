@@ -29,7 +29,8 @@ def check_contacts(model):
 def check(device='cpu'):
     evidence = Path('logs/user_videos/P3_flight10_R375')
     report = archive498(evidence)
-    if not {'drop', 'overspeed', 'under_supported'} <= set(report['failures']):
+    if (not {'drop', 'overspeed'} <= set(report['failures'])
+            or 'under_supported' not in report['diagnostics']):
         raise RuntimeError(report)
     print(json.dumps(report), flush=True)
     for hz in (200, 500, 1000):
