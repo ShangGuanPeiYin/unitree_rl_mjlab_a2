@@ -5819,3 +5819,9 @@ scripts/p1_focus_sequence.py 保持原冻结用例、物理批次、缓存标识
 
 ### 2026-12-26 · Stage 0 shared GPU restart
 README.md and scripts/train_stairs.py document and configure 4096 environments to reduce memory use. Continue stage zero from update 550 with Adam and both budget counters retained. Simulation and probe history reset. CPU check 3 passed, continuous stairs 26 passed. CUDA restart and independent evaluation pending at commit.
+
+## 2026-12-27 Stage 0 第 200 轮权重回放
+
+- 更新 README.md 的阶段状态与回放流程，未改训练代码或权重。8196 环境训练的 candidate_0.pt 核对为 Stage 0 第 200 轮，原固定探测 119/128。
+- logs/a2_stairs/r200_video/20261227_144921/ 保存本地复现脚本、权重摘要、配置、姿态和逐帧记录。首次 OSMesa 加载失败，改用 EGL 初始化 CPU 仿真后成功。种子 4711，500 Hz、控制 50 Hz，4 cm × 5 级、踏深 20 cm。三个示范回合均通过 audit，首个回合用于原速与半速视频。不据此推断泛化能力。
+- CPU 基础检查 3 项通过，两个 H.264 文件完整解码并抽帧核对。未启动训练或实机验证，视频与实验产物仅在本地保存。
