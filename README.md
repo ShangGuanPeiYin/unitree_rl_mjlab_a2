@@ -6,7 +6,7 @@ The A2 task is to back down 20 solid steps without turning around or falling, th
 
 **Previous result.** Update 200 of the 8,196-world run passed 119/128 cases once on five 4 cm steps. Regrading the same traces under the new rules gives 128/128. Neither score measures performance on the new 20-step routes.
 
-**Current work.** Queue 4,096 environments on one idle GPU with fresh Adam. Allow up to 5,000 updates per stage and 10,000 in total. Track sliding, non-foot contact, low support and passive transfers as diagnostics and soft training costs, without using them as automatic descent failures. Preserve physical failure and route checks. See [training and evaluation](docs/continuous_stairs.md).
+**Current work.** Train 2,048 environments on shared GPU 0 from R200 with fresh Adam. A separate memory test with 128 validation environments and two PPO updates recorded a process peak of 2,552 MiB. Allow up to 5,000 updates per stage and 10,000 in total. Track sliding, non-foot contact, low support and passive transfers as diagnostics and soft training costs, without using them as automatic descent failures. Preserve physical failure and route checks. See [training and evaluation](docs/continuous_stairs.md).
 
 ```text
              [Done] R200 checkpoint and CPU demonstration
@@ -15,10 +15,10 @@ The A2 task is to back down 20 solid steps without turning around or falling, th
                 [Done] Two-stage course and CPU checks
                                   │
                                   ↓
-                 [In progress] Wait for one idle GPU
+               [Done] GPU 0 memory test at 2,048 worlds
                                   │
                                   ↓
-               [Planned] Stage 0: 15 cm rise, 20 steps
+             [In progress] Stage 0: 15 cm rise, 20 steps
                                   │
                                   ↓
                 Two consecutive probes at or above 90%

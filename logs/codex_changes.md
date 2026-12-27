@@ -5832,3 +5832,10 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 - scripts/check_stairs.py、scripts/evaluate_stairs.py 和 src/tasks/stairs/{audit,env,learn,descent}.py 将倒退下楼的足端滑移、非足端瞬态碰撞、支撑不足和被动换阶移到诊断项，保留软惩罚、机身触地和持续接触等物理失败、完整路线要求。正向上楼判定和 P3 权重保持原状。探测记录按回合统计的 diagnostics，与失败原因分开。
 - a2 环境 bash scripts/check.sh cpu 3 项、tests/test_continuous_stairs.py 与 tests/test_descent_specialist.py 共 48 项通过。scripts.check_stairs 通过历史反例和 20 级双向 200/500/1000 Hz 仿真。旧探测 119/128 按新标准重算 128/128，仅反映 4 cm 五级原轨迹评分变化。
 - logs/a2_stairs/down20_r200_20261227_150823/ 保存 CPU 日志和验证脚本。两档各从 R200 启动 8 环境、各完成一次 24 步 PPO 更新，数值有限、零提前终止，未覆盖全程。提交时尚未执行本轮 CUDA 训练、20 级独立评估、P3 全套回归或实机验证。
+
+## 2026-12-27 GPU 0 实测 2048 环境并启动 20 级训练
+
+- README.md 与 docs/continuous_stairs.md 同步本次执行配置，训练源码沿用 5b0de8a。保留原阶段、预算和 R200 权重，改用 GPU 0 共享模式与 2048 环境。原 4096 环境空闲卡队列在等待期间暂停，新任务选卡后结束旧队列，未产生旧队列的更新。
+- logs/a2_stairs/down20_gpu0_2048_20261227_152324/ 保存本地测试脚本、逐次显存采样、测试与正式日志。a2 环境 bash scripts/check.sh cpu 3 项通过。GPU 0 双向 200/500/1000 Hz 检查通过。测试以 2048 训练环境、128 验证环境、按全时长分配的轨迹缓存和两次 24 步 PPO 更新测量显存，未用测试结果覆盖权重。进程采样峰值 2552 MiB，PyTorch 预留峰值 652 MiB，整卡最低空闲 4058 MiB。测试退出码 0，退出时有锁文件未显式关闭提示，随后正式进程成功获取同一卡锁。
+- 正式任务 tmux a2_down20_2048_gpu0_152324，PID 3888626，GPU 0 的 PyTorch 分配上限 14%，入场空闲 10028 MiB，同卡负载随后变化。manifest 核对 500 Hz、seed 42、阶段 0/1、每阶段最多 5000 轮、累计最多 10000 轮。R200 热启动并重建 Adam，前 12 步 2048 环境零终止。
+- initial_0 固定探测 0/128，所有回合均触发物理失败，基座终止 x 中位数 3.38 m，即从 4 m 入口往下约 0.62 m。正式前 3 次更新 mean_reward 0.03637、0.03969、0.04010，KL 0.01573、0.00806、0.00668。初始候选和首轮 latest.pt 读回成功，参数有限，Adam 由空状态建立 45 个参数状态。第 3 轮采样本任务 2530 MiB，整卡仅余 555 MiB，存在同卡显存竞争风险。尚未完成长训、晋级、独立复评或实机验证。

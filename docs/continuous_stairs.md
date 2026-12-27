@@ -13,11 +13,12 @@
 ## 训练与复评
 
 ```bash
-run="logs/a2_stairs/down20_r200_$(date +%Y%m%d_%H%M%S)"
+run="logs/a2_stairs/down20_gpu0_2048_$(date +%Y%m%d_%H%M%S)"
 mkdir "$run"
 python -Bu -m scripts.train_stairs "$run/train" --hz 500 --profile specialist \
   --resume logs/a2_stairs/down_stage0_5_r1300_gpu1/candidate_0.pt --reset-optimizer \
-  --num-envs 4096 --start-stage 0 --end-stage 1 --stage-budget 5000 --rounds 10000
+  --num-envs 2048 --start-stage 0 --end-stage 1 --stage-budget 5000 --rounds 10000 \
+  --gpu-uuid GPU-ed686d22-3aaa-f007-b72e-4ba103336d04 --memory-fraction 0.14
 # 两阶段晋级后，在新的评估目录复评
 python -m scripts.evaluate_stairs "$run/down_test" --checkpoint "$run/train/promoted_1.pt" --levels 20 --direction -1 --seed 93518 --count 500
 python -m scripts.evaluate_stairs "$run/down_test"
@@ -25,7 +26,7 @@ python -m scripts.evaluate_stairs "$run/down_test"
 
 第 200 轮权重来自旧 4 cm、5 级训练。旧探测 119/128，同一批轨迹按 descent_v2 重算 128/128，不能推断在 20 级的表现。新训练仅取模型，重建 Adam，重新计数。保持原始检查点和轨迹不变。
 
-训练入口每 60 秒检查一次，连续两次无计算进程、利用率低于 5%、可用显存至少 22000 MiB 才尝试加物理卡锁。若待机时代码版本改变则停止。使用全新输出目录。实际训练前重做 GPU 检查及 4096 环境空跑。显存不足直接报错，不改并行数。每轮 4096 × 24 样本，PPO 4 趟，每趟 4 批，微批 2048。首轮和每 25 轮保存 latest.pt。权重及优化器可读回，尚不支持逐步精确恢复仿真。
+本次使用共享 GPU 0，PyTorch 上限为整卡的 14%，启动时需空闲至少 5486 MiB。其他机器需重新核实设备 UUID 和显存。省略两个共享卡参数时，训练入口每 60 秒检查一次，连续两次无计算进程、利用率低于 5%、可用显存至少 22000 MiB 才尝试加物理卡锁。若待机时代码版本改变则停止。使用全新输出目录。本次实际训练前重做 GPU 检查及 2048 环境空跑。显存不足直接报错，不改并行数。本次每轮 2048 × 24 样本，PPO 4 趟，每趟 4 批，微批 2048。首轮和每 25 轮保存 latest.pt。权重及优化器可读回，尚不支持逐步精确恢复仿真。
 
 ## 倒退下楼专项
 
