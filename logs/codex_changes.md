@@ -5839,3 +5839,9 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 - logs/a2_stairs/down20_gpu0_2048_20261227_152324/ 保存本地测试脚本、逐次显存采样、测试与正式日志。a2 环境 bash scripts/check.sh cpu 3 项通过。GPU 0 双向 200/500/1000 Hz 检查通过。测试以 2048 训练环境、128 验证环境、按全时长分配的轨迹缓存和两次 24 步 PPO 更新测量显存，未用测试结果覆盖权重。进程采样峰值 2552 MiB，PyTorch 预留峰值 652 MiB，整卡最低空闲 4058 MiB。测试退出码 0，退出时有锁文件未显式关闭提示，随后正式进程成功获取同一卡锁。
 - 正式任务 tmux a2_down20_2048_gpu0_152324，PID 3888626，GPU 0 的 PyTorch 分配上限 14%，入场空闲 10028 MiB，同卡负载随后变化。manifest 核对 500 Hz、seed 42、阶段 0/1、每阶段最多 5000 轮、累计最多 10000 轮。R200 热启动并重建 Adam，前 12 步 2048 环境零终止。
 - initial_0 固定探测 0/128，所有回合均触发物理失败，基座终止 x 中位数 3.38 m，即从 4 m 入口往下约 0.62 m。正式前 3 次更新 mean_reward 0.03637、0.03969、0.04010，KL 0.01573、0.00806、0.00668。初始候选和首轮 latest.pt 读回成功，参数有限，Adam 由空状态建立 45 个参数状态。第 3 轮采样本任务 2530 MiB，整卡仅余 555 MiB，存在同卡显存竞争风险。尚未完成长训、晋级、独立复评或实机验证。
+
+## 2026-12-28 停训并评估第 2700 轮后方高程敏感性
+
+- 按用户指令终止已核实的训练进程 3888626，退出码 143，末轮 3438，读回 latest.pt 为 3425。未重启训练。
+- README.md 与 docs/continuous_stairs.md 记录结果，scripts/ablate_stairs.py 与 scripts/report_stairs_ablation.py 实现五组同状态推理和配对闭环比较，tests/test_stairs_ablation.py 检查分区、无效单元与级差。未修改训练策略或奖励。
+- GPU 0 评估完成，logs/a2_stairs/ablate_r2700_20261228_162211/paired 保存配置、数据和报告，正常组同状态动作与实际动作最大差为 0。后方平地入楼动作变化中位数 0.291%，五组均 0/128。未测试其他权重、实机或独立种子。a2 环境 CPU 基础检查 3 项及楼梯相关测试 49 项通过。

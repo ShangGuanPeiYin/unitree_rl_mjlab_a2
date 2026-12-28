@@ -6,37 +6,21 @@ The A2 task is to back down 20 solid steps without turning around or falling, th
 
 **Previous result.** Update 200 of the 8,196-world run passed 119/128 cases once on five 4 cm steps. Regrading the same traces under the new rules gives 128/128. Neither score measures performance on the new 20-step routes.
 
-**Current work.** Train 2,048 environments on shared GPU 0 from R200 with fresh Adam. A separate memory test with 128 validation environments and two PPO updates recorded a process peak of 2,552 MiB. Allow up to 5,000 updates per stage and 10,000 in total. Track sliding, non-foot contact, low support and passive transfers as diagnostics and soft training costs, without using them as automatic descent failures. Preserve physical failure and route checks. See [training and evaluation](docs/continuous_stairs.md).
+**R2700 result.** Flattening the rear heights changed entry actions by 0.29% (median relative RMS). All five groups failed all 128 trials. See [paired results](docs/continuous_stairs.md#r2700). Training stopped at update 3,438. Test whether the R2700 actor uses rear terrain heights and whether they help on 15 cm stairs. Compare identical states and paired rollouts with normal, rear-flat, front-flat, all-flat and rear 5 cm observations. Only the observed heights change.
 
 ```text
-             [Done] R200 checkpoint and CPU demonstration
-                                  │
-                                  ↓
-                [Done] Two-stage course and CPU checks
-                                  │
-                                  ↓
-               [Done] GPU 0 memory test at 2,048 worlds
-                                  │
-                                  ↓
-             [In progress] Stage 0: 15 cm rise, 20 steps
-                                  │
-                                  ↓
-                Two consecutive probes at or above 90%
-                                  │
-                                  ↓
-               [Planned] Stage 1: 20 cm rise, 20 steps
-                                  │
-                                  ↓
-                Two consecutive probes at or above 90%
-                                  │
-                 ┌────────────────┴────────────────┐
-                 ↓                                 ↓
-       Held-out descent tests           P3 mobility and ascent
-                 │                                 │
-                 └────────────────┬────────────────┘
-                                  │
-                                  ↓
-            [Planned] Expert weights and validation traces
+              [Done] Freeze R2700 weights
+                          │
+                          ↓
+            [Done] Five matched inputs
+                          │
+             ┌────────────┴────────────┐
+             ↓                         ↓
+      Same-state actions         Real 15 cm stairs
+             │                         │
+             └────────────┬────────────┘
+                          ↓
+         [Done] Action and progress report
 ```
 
 ## ✳️ Overview
