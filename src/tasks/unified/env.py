@@ -6,6 +6,7 @@ the same simulator state on the same control ticks, including partial resets.
 import torch
 
 from ..stairs.audit import Route
+from ..stairs.descent import Transfer
 from ..stairs.env import StairsEnv
 from ..velocity.p3.course import SPIN, load_course, probe_draws, sample
 from ..velocity.p3.env import MobilityEnv
@@ -16,6 +17,7 @@ from ..velocity.v10.geometry import query_local
 
 FLAT_SKILLS = ('forward', 'reverse', 'strafe', 'diagonal', 'spin', 'turn', 'stop')
 _ASCENTS = {'up15': .15, 'up20': .20}
+DESCENTS = {'down15': .15, 'down20': .20}
 
 
 def native_teacher_obs(obs):
@@ -172,12 +174,99 @@ class AscentEnv(StairsEnv):
         return super().step(actions, record=self.evaluation)
 
 
+class LandingTransfer(Transfer):
+    """Pay clearance once on the first stable lower contact, relative to takeoff."""
+
+    def __init__(self, route, size, device):
+        super().__init__(route, size, device)
+        self.elapsed = torch.zeros_like(self.last)
+        self.clearance = torch.zeros_like(self.last, dtype=torch.float)
+
+    def reset(self, ids):
+        super().reset(ids)
+        self.elapsed[ids] = 0
+        self.clearance[ids] = 0
+
+    def reward(self, feet, load, velocity, near, slip, peak, command, height, stance_speed, profile):
+        valid = (self.last >= 0) & (load < 5)
+        lift = feet[..., 2] - .032 - self.last*self.route.rise
+        self.clearance = torch.maximum(self.clearance, lift*valid)
+        self.elapsed += 1
+        reward, metrics = super().reward(feet, load, velocity, near, slip, peak, command,
+                                         height, stance_speed, profile)
+        # Include the three confirmation ticks in the 0.8 s window.
+        target = max(.04, self.route.rise*.4+.02)
+        score = (self.clearance/target).clamp(0, 1)
+        bonus = .04*(score*self.active_landing*(self.elapsed <= 40)).sum(1)
+        on_ground = (self.stance >= 3) & self.stable
+        self.clearance.masked_fill_(on_ground, 0)
+        self.elapsed.masked_fill_(on_ground, 0)
+        # Keep ordinary swing shaping on the approach and exit floors.
+        old = metrics['swing_reward']
+        metrics['swing_reward'] = old*(~near)
+        metrics['quality_reward'] -= old*near
+        metrics['landing_reward'] = bonus
+        return reward - old*near + bonus, metrics
+
+
+class DescentEnv(StairsEnv):
+    """Independent first episodes or mixed near/full starts. No position-based cues."""
+    action_limit = None
+
+    def __init__(self, rise, n, seed, device, evaluation):
+        self.evaluation = evaluation
+        super().__init__(Route(-1, 20, rise, .25), n, seed, device, 500)
+        if not evaluation:
+            self.profile = 'support'
+            self.transfer = LandingTransfer(self.route, n, device)
+
+    def _steering(self, y, yaw):
+        return torch.zeros_like(y), torch.zeros_like(yaw)
+
+    def _reset_ids(self, ids):
+        super()._reset_ids(ids)
+        if not len(ids):
+            return
+        if not self.evaluation:
+            draw = torch.rand(len(ids), generator=self.gen, device=self.device)
+            near = ids[draw < .5]
+            if len(near):
+                data = self.robot.data
+                root = torch.zeros(len(near), 13, device=self.device)
+                root[:, :3] = data.root_link_pos_w[near]
+                root[:, 3:7] = data.root_link_quat_w[near]
+                root[:, 0] = self.route.length + .5 + draw[draw < .5]
+                self.robot.write_root_state_to_sim(root, near)
+                self.scene.write_data_to_sim()
+                self.sim.forward()
+                self.sim.sense()
+                self.map_cache.reset(data.root_link_pos_w, euler_heading(data.root_link_quat_w)[2],
+                                     self.tile_ids, near)
+        self.command[ids, 0] = -self.route.speed
+        self.history_cache.reset(self._proprio(), ids)
+
+    def _build_observation(self, advance):
+        self.command[:, 0] = -self.route.speed
+        super()._build_observation(advance)
+        self._observation['student_map'] = self.map_cache.map
+
+    def step(self, actions):
+        obs, reward, done, info = super().step(actions, record=self.evaluation)
+        if self.transfer is not None:
+            landing = info['descent']['landing_reward']
+            reward -= landing*info['failed']
+            landing.masked_fill_(info['failed'], 0)
+        return obs, reward, done, info
+
+
 def make_env(task: str, n: int, seed: int, device: str, *, evaluation: bool, speed: float = .25):
-    """Build an old-skill environment with paired native maps and 50 Hz actions."""
+    """Build a unified task with the student's symmetric map and 50 Hz actions."""
     if task == 'flat':
         if speed != .25:
             raise ValueError('speed overrides are only for ascent demonstrations')
         return FlatEnv(n, seed, device, evaluation)
     if task in _ASCENTS:
         return AscentEnv(_ASCENTS[task], n, seed, device, evaluation, speed=speed)
-    raise ValueError(f'unsupported old skill: {task}')
+    if task in DESCENTS and speed == .25:
+        return DescentEnv(DESCENTS[task], n, seed, device, evaluation)
+    raise ValueError(f'unsupported task or speed: {task}')

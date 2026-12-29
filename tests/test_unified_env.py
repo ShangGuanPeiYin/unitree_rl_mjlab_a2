@@ -116,9 +116,23 @@ def test_ascent_training_has_both_start_ranges_and_native_grids():
             env.reset_pairs()
 
 
-def test_reject_descent():
-    with pytest.raises(ValueError, match='unsupported old skill'):
-        make_env('down15', 2, 42, 'cpu', evaluation=False)
+@pytest.mark.parametrize('task', ['down15', 'down20'])
+def test_full_descent_zero_steering_and_symmetric_samples(task):
+    with closing(make_env(task, 4, 42, 'cpu', evaluation=True)) as env:
+        obs = env.reset()
+        assert env.transfer is None and env.action_limit is None
+        assert (env.robot.data.root_link_pos_w[:, 0] == 7).all()
+        assert env.route.direction == -1 and env.route.levels == 20
+        assert env.route.rise == int(task[4:])/100
+        assert env.cfg.decimation == 10
+        torch.testing.assert_close(env.map_cache.grid[[0, -1], 0, 0], torch.tensor([-.975, .975]))
+        obs, _, done, report = env.step(torch.zeros(4, 12))
+        assert not done.any() and report['frame'].shape == (4, 31)
+        cmd = torch.tensor([-.25, 0., 0.]).expand(4, 5, 3)
+        torch.testing.assert_close(obs['history'][:, :, 6:9], cmd)
+        torch.testing.assert_close(obs['student_map'], obs['heightmap'])
+    with pytest.raises(ValueError, match='unsupported'):
+        make_env('down8', 2, 42, 'cpu', evaluation=False)
 
 
 def test_teacher_floor_uses_sample_frame_and_keeps_real_student_map():

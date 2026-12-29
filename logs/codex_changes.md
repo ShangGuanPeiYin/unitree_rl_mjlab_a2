@@ -5881,3 +5881,11 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 
 - 核对 main 分支近期 README.md 更新、统一蒸馏入口、学生网络、评估代码及联合训练设计。修正教师与学生的同帧并行关系，说明动作尺度、配对复测和两类采样比例的分母，区分蒸馏两档并行与联合训练上下楼各自升降。仅调整 README.md 并追加本记录，未改动训练或部署代码。
 - 检查三项一级内容、五幅 text 图的节点显示宽度、分支中心和相对链接，git diff --check 通过。a2 环境 bash scripts/check.sh cpu 通过 3 项，tests/test_unified*.py 和 tests/test_descent_specialist.py 通过 70 项，含 CPU 仿真测试，有 4 条 TorchScript 弃用警告。本次未启动正式训练、CUDA 测试、独立策略复评或实机验证。
+
+## 2026-12-29 统一策略准入与倒退下楼联合训练
+
+- 按用户确认的标准更新 README.md、docs/unified_policy_plan.md 和 src/tasks/unified/evaluate.py。平地七项各至少 95%，任一项相对原教师下降不超过 3 个百分点。两档正向上楼分别至少 95% 完整到达、逐级覆盖并满足保留的硬性检查，物理终止不增加。短时前冲、超速、滑移、非足端碰撞、少支撑和被动换阶保留计数。原 stairs/audit.py 和历史报告未修改。
+- src/tasks/unified/admission.py 校验同一权重和配对样本，从原始上楼轨迹重算。dagger_gpu0_20261229_113421/run/ 的 dagger_3.pt 在种子 96187、每组 128 例下通过准入。横移 125、行进转弯 126，其余平地组和两档上楼各 128。保留原严格上楼通过数为零的记录。
+- 新增 scripts/train_joint.py、src/tasks/unified/joint.py，扩展 src/tasks/unified/env.py 和 src/tasks/stairs/descent.py。以同一学生在平地、两档上楼和倒退下楼分组估计优势，合并做 PPO 更新。保持原动作尺度，旧任务使用冻结学生约束，下楼不使用专家标签。入楼指令恒定，按起跳面净空在首次主动换阶且稳定承重时结算，追加真实前后足进度统计。每档预算 5000 轮，每 100 轮独立复测，旧技能不合格时回滚并降低学生学习率。检查点和复测输出只进本工作树 logs/a2_unified。
+- a2 环境在 joint_cpu_20261229_154917 做 30 环境 CPU 联合更新和重载，在 joint_smoke_gpu0_20261229_155122 以 GPU 0、显存比例 0.14、1400 环境、24 控制步做一轮显存验证。采集 33600 步，完成 12 次 Adam 更新，观测到进程占用 1246 MiB，均正常退出。冒烟不用于晋级，未在实机验证。
+- tests/test_unified_env.py、test_unified_eval.py、test_unified_joint.py 覆盖新旧口径、仅第一回合、方向、逐级承重、奖励窗口、分组采样、KL、回滚和课程推进。新增测试的模拟终点原先沿用上楼方向，修正后在 a2 运行 bash scripts/check.sh cpu 通过 3 项，统一策略、连续楼梯、下楼专项、消融和 P3 共 159 项通过，4 条 TorchScript 弃用警告。提交时正式联训和训练后的独立复测尚未进行。

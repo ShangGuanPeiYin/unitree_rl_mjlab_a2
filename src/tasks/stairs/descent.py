@@ -63,6 +63,7 @@ class Transfer:
         idx = level.clamp_max(r.levels-1).unsqueeze(-1)
         seen = self.active_levels.gather(2, idx).squeeze(-1)
         active = valid & ~seen
+        self.active_landing = active
         before = self.covered()
         self.active_levels.scatter_(2, idx, (active | seen).unsqueeze(-1))
         progress = self.covered() - before
