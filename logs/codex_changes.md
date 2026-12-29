@@ -5876,3 +5876,8 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 - 原变速窄路和 ±3 限幅下旧教师频繁在接近段越界。原生 CPU 同起点对照发现即使对教师恢复旧场景两侧地面，±3 仍会截断上楼动作。统一训练沿用 P2/P3 下发尺度，保留执行器限制。教师补图只使用采样时刻，学生与真实物理始终看到 0.8 m 路径。训练期核对教师内容哈希、物理频率和控制历史，评估逐组核对种子、起点指纹、同一学生参数及未用于训练的样本。独立审查后修正首回合日志混入重置后的完成数、训练种子泄漏风险、动作合同和晋级检查，最后一轮上楼纠偏扩展至 2000 步。
 - 实验位于 logs/a2_unified/ 下。flat_demonstrations_20261229_112529 的平地采集 106/112 通过，保留 8904 条，整批无原始动作超 ±3。native_demo_20261229_112549/expanded 的 B41_floor 两个高度各 9 条全程示范，共 27767 帧。15 cm 示范在楼梯区平均速度超出原审计上限，不能将终点完成等同严格通过。在 bc_20261229_113051 用这三份示范做 1200 次 CPU 行为克隆更新，当前批损失 0.042417 至 0.000484。bc.pt 已重载并检验参数有限。BC 完成时源码散列已与待提交文件逐项比对。
 - a2 环境执行 bash scripts/check.sh cpu 通过 3 项。tests/test_unified*.py、test_continuous_stairs.py、test_descent_specialist.py、test_stairs_ablation.py 及 test_p3*.py 共 149 项通过，4 条 TorchScript 弃用警告。CPU 小批量 3 次行为克隆及 3 次 DAgger 更新、模型保存和重载通过，确认拒绝冒烟权重准入。提交时完整 DAgger 与各组 128 例学生独立配对复测尚未完成，未运行倒退下楼训练、实机部署或真实传感器测试。
+
+## 2026-12-29 核对统一策略 README 与全局说明规范
+
+- 核对 main 分支近期 README.md 更新、统一蒸馏入口、学生网络、评估代码及联合训练设计。修正教师与学生的同帧并行关系，说明动作尺度、配对复测和两类采样比例的分母，区分蒸馏两档并行与联合训练上下楼各自升降。仅调整 README.md 并追加本记录，未改动训练或部署代码。
+- 检查三项一级内容、五幅 text 图的节点显示宽度、分支中心和相对链接，git diff --check 通过。a2 环境 bash scripts/check.sh cpu 通过 3 项，tests/test_unified*.py 和 tests/test_descent_specialist.py 通过 70 项，含 CPU 仿真测试，有 4 条 TorchScript 弃用警告。本次未启动正式训练、CUDA 测试、独立策略复评或实机验证。
