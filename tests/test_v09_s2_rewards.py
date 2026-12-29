@@ -1,6 +1,5 @@
 """Unit tests for the S2 §5 reward formula and precedence."""
 from __future__ import annotations
-import math
 from pathlib import Path
 import sys
 
@@ -79,9 +78,6 @@ def test_decel_closes_forward_air_and_only_zero_command_stands():
 def test_batch_reward_matches_scalar_and_all_twenty_terms():
     frame = base_frame()
     scalar = s2_rewards.compute_reward(frame)
-    batch_frame = {key: ([value] if not isinstance(value, list) or
-                         (value and isinstance(value[0], (int, float)))
-                         else [value]) for key, value in frame.items()}
     # Build explicit batch fields for nested arrays.
     batch_frame = dict(
         c_request=[frame['c_request']], c_exec=[frame['c_exec']],

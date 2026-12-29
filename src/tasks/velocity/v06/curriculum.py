@@ -28,8 +28,8 @@ re-invented in this file.
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field, fields, replace
-from typing import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, fields
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -332,7 +332,6 @@ class CurriculumManager:
                 frontier_tile_id=FLAT_TILE_ID,
             )
             self._sampler = sampler
-            self._roles = allocate_roles(self.num_envs, self.state.phase)
         else:
             self.load_state_dict(state)
         self._events = []
@@ -362,7 +361,6 @@ class CurriculumManager:
         if self.state.sampler_rng_state:
             sampler.bit_generator.state = dict(self.state.sampler_rng_state)
         self._sampler = sampler
-        self._roles = allocate_roles(self.num_envs, self.state.phase)
         self._validate()
 
     def _validate(self):
@@ -388,7 +386,7 @@ class CurriculumManager:
         for entry in st.episode_fifo:
             if not isinstance(entry, dict):
                 raise TypeError('episode_fifo entries must be mappings')
-        self._roles = allocate_roles(self.num_envs, st.phase)
+        allocate_roles(self.num_envs, st.phase)
 
     # -------------------------------------------------------------- schedule
     def schedule(self) -> ScheduleAssignment:
@@ -396,7 +394,6 @@ class CurriculumManager:
         frontier = int(frontier_tile_for_state(phase, self.state.substage,
                                                self.state.level_tick))
         roles = allocate_roles(self.num_envs, phase)
-        self._roles = roles
         tiles = role_tiles(roles, frontier, self._sampler)
         return ScheduleAssignment(phase=phase, substage=self.state.substage,
                                   frontier_tile_id=frontier, roles=roles,

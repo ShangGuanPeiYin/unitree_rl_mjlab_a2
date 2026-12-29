@@ -13,7 +13,6 @@ r2 deltas under test (SDS 4.8/7.4/8.1):
 * the 120 s protection and the true remote ACK are unchanged;
 * ``physics_substeps == 4 * control_samples`` and no decimation double count.
 """
-import json
 from pathlib import Path
 import tempfile
 import types
@@ -25,7 +24,6 @@ import torch  # noqa: F401  (keeps the package import order identical to the pro
 from src.tasks.velocity.v05_r2 import spec
 from src.tasks.velocity.v05_r2 import telemetry as telemetry_module
 from src.tasks.velocity.v05_r2.connection import (DeliveryPump, ReliableTelemetry,
-                                                  ReliableWandbBackend, configure_network,
                                                   DELIVERY_TIMEOUT, HEARTBEAT_SECONDS as
                                                   CONNECTION_HEARTBEAT_SECONDS,
                                                   MAX_IN_FLIGHT, POLL_SECONDS)

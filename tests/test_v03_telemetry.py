@@ -483,7 +483,6 @@ class V03AdaptationTests(unittest.TestCase):
                 backend.panel_verification=dict(remote_verified=True,remote_group_count=7 if failure=='panels' else 8)
                 with self.assertRaises(MonitoringBlocked):Telemetry(directory,backend,{}).start()
     def test_worker_source_contract_or_directory_mismatch_is_quarantined(self):
-        import copy
         for mutation in ('contract','directory','environments'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
                 t,b,clock,_=TelemetryTests().setup_monitor(Path(directory)/'monitor');w=Path(directory)/'worker';w.mkdir();train_manifest(w)
@@ -588,11 +587,11 @@ class V03CurriculumAuditTests(unittest.TestCase):
         p=self.t.worker_progress(self.w,self.progress());self.assertEqual(p['curriculum/snapshot_status'],'last_verified_snapshot')
     def test_warm_same_history_uses_incremental_paid_updates_but_restart_is_cold(self):
         from src.tasks.velocity.v03.runner import Curriculum
-        self.paid(1);document=self.budget();self.t.worker_progress(self.w,self.progress())
+        self.paid(1);self.budget();self.t.worker_progress(self.w,self.progress())
         calls=[];original=Curriculum.load_state_dict
         def checked(obj,state):calls.append(state['iteration']);return original(obj,state)
         with patch.object(Curriculum,'load_state_dict',new=checked):
-            self.paid(1);document=self.budget();calls.clear()
+            self.paid(1);self.budget();calls.clear()
             p=self.t.worker_progress(self.w,self.progress());self.assertEqual(p['curriculum/snapshot_status'],'verified_snapshot')
             self.assertEqual(calls,[])
             resumed=Telemetry(self.t.directory,self.backend,{'seed':42},clock=self.clock)
@@ -758,7 +757,7 @@ class SharedLedgerHandoffTests(unittest.TestCase):
         self.w=worker;self.manifest=manifest
         self.ledger=AttemptLedger(self.root/'attempts',run_id='v03-seed42',execution='formal')
     def test_two_legal_chunks_share_one_ledger_and_bind_current_worker_as_of(self):
-        first=self.warm_first();worker,manifest=self.next_worker();self.adopt(worker,manifest)
+        self.warm_first();worker,manifest=self.next_worker();self.adopt(worker,manifest)
         self.budget();p=self.t.worker_progress(worker,self.progress())
         self.assertEqual(p['curriculum/snapshot_status'],'verified_snapshot')
         self.assertEqual(p['curriculum/snapshot_worker'],str(worker.resolve()))
@@ -767,7 +766,7 @@ class SharedLedgerHandoffTests(unittest.TestCase):
         self.assertEqual(p['curriculum/snapshot_as_of_iteration'],2);self.assertEqual(len(self.t._ledger_cache),1)
     def test_handoff_budget_ahead_one_keeps_main_cursor_and_explicit_as_of(self):
         from test_v03_recovery import complete
-        first=self.warm_first();worker,manifest=self.next_worker();self.adopt(worker,manifest)
+        self.warm_first();worker,manifest=self.next_worker();self.adopt(worker,manifest)
         self.budget();self.t.worker_progress(worker,self.progress());before=self.progress()
         with patch('src.tasks.velocity.v03.recovery.os.fsync',return_value=None):complete(self.ledger,self.c,258)
         self.budget();p=self.t.worker_progress(worker,before)
@@ -780,7 +779,7 @@ class SharedLedgerHandoffTests(unittest.TestCase):
         from src.tasks.velocity.v03.runner import Curriculum
         from src.tasks.velocity.v03.recovery import AttemptLedger
         from test_v03_recovery import complete
-        first=self.warm_first();worker,manifest=self.next_worker()
+        self.warm_first();worker,manifest=self.next_worker()
         resumed=Telemetry(self.t.directory,self.backend,self.t.state['config'],clock=self.clock,wall_clock=self.clock)
         alternate=AttemptLedger(self.root/'alternate_cold',run_id='v03-seed42',execution='formal');c=Curriculum();alternate.record_curriculum(c)
         with patch('src.tasks.velocity.v03.recovery.os.fsync',return_value=None):complete(alternate,c,258)
@@ -822,7 +821,7 @@ class SharedLedgerHandoffTests(unittest.TestCase):
         from src.tasks.velocity.v03.runner import Curriculum
         from src.tasks.velocity.v03.recovery import AttemptLedger
         from test_v03_recovery import complete
-        first=self.warm_first();worker,manifest=self.next_worker()
+        self.warm_first();worker,manifest=self.next_worker()
         alternate=AttemptLedger(self.root/'alternate',run_id='v03-seed42',execution='formal');c=Curriculum()
         alternate.record_curriculum(c)
         with patch('src.tasks.velocity.v03.recovery.os.fsync',return_value=None):complete(alternate,c,258)

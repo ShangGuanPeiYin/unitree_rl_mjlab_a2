@@ -64,7 +64,6 @@ def test_v2_certificate_exact_cost_and_archived_headroom_not_expired(association
 def test_prefill_failure_in_actual_shared_stack_has_zero_sampling(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from src.tasks.velocity.v10 import resources,headroom
-    from src.tasks.velocity.v10.env import V10Env
     import src.tasks.velocity.v10.env as env_module
     from src.tasks.velocity.v10.probe_budget import GlobalProbeBudget
     ledger=tmp_path/'global.jsonl';auth=tmp_path/'auth.json'

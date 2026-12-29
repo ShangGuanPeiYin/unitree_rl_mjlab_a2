@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import json
 from pathlib import Path
 import sys
 
@@ -103,7 +102,6 @@ def test_atomic_reservation_state_and_duplicate(tmp_path, plan):
     assert state['learning_total'] == 3_200_000_000
     assert state['obligations']['resource_probe_1024']['limit'] == 3_709_184
     assert state['obligations']['l40_milestone_cache_gate_A']['limit'] == 219_220
-    assert ledger.reserve_stage(plan) if False else True
     with pytest.raises(ValueError):
         ledger.reserve_stage(plan)
 

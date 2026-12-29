@@ -18,11 +18,9 @@ Covered (SDS 7.3/7.5/7.7):
 from copy import deepcopy
 import json
 from pathlib import Path
-import random
 import tempfile
 import unittest
 
-import numpy as np
 import torch
 
 from src.tasks.velocity.v05_r2 import recovery, spec

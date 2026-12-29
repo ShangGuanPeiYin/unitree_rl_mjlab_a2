@@ -1,5 +1,5 @@
 """Minimal CPU migration tests: small state payloads, no physical training."""
-import json,random
+import random
 from pathlib import Path
 import pytest,torch
 from src.tasks.velocity.v10 import checkpoint as cp

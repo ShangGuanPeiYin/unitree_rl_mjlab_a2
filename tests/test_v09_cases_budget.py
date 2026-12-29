@@ -1,6 +1,5 @@
 """CPU-only frozen-input/budget tests; no simulator and no behavior evaluation."""
 from copy import deepcopy
-import json
 from pathlib import Path
 import sys
 from concurrent.futures import ThreadPoolExecutor

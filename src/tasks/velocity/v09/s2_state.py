@@ -24,7 +24,7 @@ constant is centralised in ``G_LEVEL_RAMP_STEPS`` and the snapshot version is
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass
 import math
 
 import numpy as np

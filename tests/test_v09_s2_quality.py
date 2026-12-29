@@ -203,17 +203,6 @@ def _step(qm, *, x, y=0.0, pitch=0.0, roll=0.0, speed=0.5, v_heading=0.5,
         angular_speed=[omega], failure=[failure], timeout=[timeout])
 
 
-def _flat_walk(**overrides):
-    qm = q.S2Quality(task=['flat_walk'], speed=[0.5], front=[0.0],
-                     spawn_x=[-1.0])
-    out = None
-    for step in range(1, 1001):
-        kwargs = dict(x=-1.0 + 0.01 * step)
-        kwargs.update(overrides)
-        out = _step(qm, **kwargs)
-    return qm, out
-
-
 # ------------------------------------------------------------------- T-1
 def test_zero_command_flat_walk_must_not_succeed():
     qm = q.S2Quality(task=['flat_walk'], speed=[0.5], front=[0.0],

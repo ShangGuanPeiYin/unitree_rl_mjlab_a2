@@ -872,7 +872,6 @@ def test_worker_measured_guard_blocks_when_process_memory_is_missing(tmp_path,
 @pytest.mark.parametrize('process_mib,expected_ok', [(4000, True), (6000, False)])
 def test_worker_measured_guard_enforces_the_5120_limit(tmp_path, monkeypatch,
                                                        process_mib, expected_ok):
-    import os
     import train_a2_ideal_stairs_v06 as train
 
     holder = {'runner': type('R', (), {'update': 1})()}

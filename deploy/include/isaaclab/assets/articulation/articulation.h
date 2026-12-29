@@ -9,8 +9,6 @@
 namespace isaaclab
 {
 
-class MotionLoader;
-
 struct ArticulationData
 {
     Eigen::Vector3f GRAVITY_VEC_W = Eigen::Vector3f(0.0f, 0.0f, -1.0f);

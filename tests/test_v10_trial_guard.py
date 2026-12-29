@@ -89,7 +89,7 @@ def test_worker_normal_fifty_persists_trial_and_default_cannot_bypass(worker_sea
  with pytest.raises(ValueError):rt.worker(**args)
 
 def test_old_initial_restore_does_not_claim_historical_updates(worker_seam):
- rt,args,calls=worker_seam;first=rt.worker(**args)
+ rt,args,calls=worker_seam;rt.worker(**args)
  initial=Path(args['output_dir'])/'trial_initial.pt';assert initial.exists()
  old=rt.worker(**dict(args,resume=initial,output_dir=Path(args['output_dir']).parent/'old'))
  assert old['stop_reason']=='trial_budget_exhausted' and old['retained_completed_updates']==0

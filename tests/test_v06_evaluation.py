@@ -669,7 +669,6 @@ def test_optimizer_snapshot_iterates_the_state_mapping():
 
 
 def test_optimizer_digest_covers_every_state_component():
-    model = Probe()
     parameter = torch.nn.Parameter(torch.zeros(2))
     optimizer = torch.optim.Adam([parameter], lr=3e-4,
                                  betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)

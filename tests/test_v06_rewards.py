@@ -78,21 +78,6 @@ def make_frame(batch=1, **overrides):
     return rewards.RewardFrame(**values)
 
 
-def foot_frame(tile_id, surface, clearance, velocity=0., contact=False, batch=1):
-    """Feet at a declared clearance over one surface (all four feet identical)."""
-    surface = torch.full((batch, 4), float(surface))
-    z = surface + spec.FOOT_RADIUS + float(clearance)
-    position = torch.zeros(batch, 4, 3)
-    position[..., 2] = z
-    velocity_tensor = torch.zeros(batch, 4, 3)
-    velocity_tensor[..., 0] = float(velocity)
-    contacts = torch.full((batch, 4), bool(contact), dtype=torch.bool)
-    return make_frame(batch=batch, tile_ids=torch.full((batch,), tile_id, dtype=torch.long),
-                      foot_position_world=position, foot_velocity_world=velocity_tensor,
-                      foot_surface_height=surface, contact_raw=contacts,
-                      contact_filtered=contacts.clone())
-
-
 class ContinuousRateTests(unittest.TestCase):
     def test_tracking_lin_vel(self):
         frame = make_frame(executed_command=vec(.3))
@@ -355,7 +340,6 @@ class AirTimeTests(unittest.TestCase):
 
     def test_q001_four_feet_asynchronous_and_first_contact(self):
         state = rewards.AirTimeState(1)
-        air = contact_row(False, True, True, True)
         state.update(contact_row(True, True, True, False), DT)  # foot3 never touched
         for _ in range(3):
             state.update(contact_row(False, True, False, False), DT)

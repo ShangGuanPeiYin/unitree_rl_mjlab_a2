@@ -5,7 +5,6 @@ revision 1.0 must fail.  The test imports only the standard-library-only
 ``spec.py``; it never touches a simulator, a GPU, training or W&B.
 """
 import hashlib
-import json
 import math
 from pathlib import Path
 import sys

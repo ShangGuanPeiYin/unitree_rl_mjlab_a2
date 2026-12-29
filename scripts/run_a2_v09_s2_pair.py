@@ -109,7 +109,6 @@ def main(argv=None):
             diffs.append(dict(step=index, real=a, plane=b))
             break
     first = diffs[0] if diffs else None
-    import hashlib
     real_chain = hashlib.sha256(''.join(
         real_rows[i]['sim_state_sha256'] for i in range(prefix)).encode()).hexdigest()
     plane_chain = hashlib.sha256(''.join(

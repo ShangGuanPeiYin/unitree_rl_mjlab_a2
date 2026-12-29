@@ -26,7 +26,6 @@ import a2_v05_r2_bootstrap  # noqa: E402
 
 a2_v05_r2_bootstrap.activate(ROOT)
 
-import math  # noqa: E402
 import unittest  # noqa: E402
 
 import torch  # noqa: E402

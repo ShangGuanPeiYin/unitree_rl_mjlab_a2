@@ -11,7 +11,6 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
 from src.tasks.velocity.v09 import spec
-from src.tasks.velocity.v09.cases import load_manifest
 
 
 def main():
@@ -42,7 +41,6 @@ def main():
         payloads[label] = load_current_checkpoint(path, device='cpu',
             code_sha256=a.code_sha256, checkpoint_sha256=expected)
     from src.tasks.velocity.v09.model import V09ActorCritic
-    from src.tasks.velocity.v09.checkpoint import load_checkpoint
     from src.tasks.velocity.v09.diagnostics import loss_report
     from src.tasks.velocity.v09.s1_runner import create_identity_context, identity_binding
     from src.tasks.velocity.v09.resources import load_calibration

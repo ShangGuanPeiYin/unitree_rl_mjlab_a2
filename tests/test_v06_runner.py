@@ -211,11 +211,8 @@ def make_runner(tmp_path, *, update=0, phase='F0', retention=None, failing=0,
     ppo = FakePPO(update=update, model=model)
     curriculum = FakeCurriculum(phase=phase, update=update)
     curriculum.retention = retention
-    total = 15 if retention else 60
-    counter = {'n': 0}
 
     def case_runner(case):
-        counter['n'] += 1
         # ``failing`` failures per speed (retention/diagnostic = 3 speeds x 5).
         index = case['episode_index']
         fail = index < failing
@@ -254,7 +251,6 @@ def test_gate_every_100_updates_and_saves_evidence(tmp_path):
     assert 'gate' in reasons and 'interval' in reasons
     assert (tmp_path / 'checkpoints').is_dir()
     assert (tmp_path / 'gates').is_dir()
-    boundary = dict(actions=['gate', 'save'])
     assert runner.update == 100
     assert runner.result()['state'] is None
 
@@ -1466,11 +1462,9 @@ def test_total_budget_30000_final_qualification_fault(tmp_path):
 
 
 def test_probe_runs_on_r_l40_from_update_one(tmp_path):
-    import json
     import train_a2_ideal_stairs_v06 as train
     from src.tasks.velocity.v06 import spec as spec_module
 
-    plan = train._noop if False else None
     from src.tasks.velocity.v06 import orchestration as orchestration_module
     plan = orchestration_module.probe_plan(seed=42,
                                            num_envs=512, eval_num_envs=8)

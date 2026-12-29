@@ -30,8 +30,8 @@ from torch import nn
 from torch.distributions import Normal
 
 from src.tasks.velocity.rl.ideal_heightmap_actor_critic import (
-    CriticNormalizer, FusedActor, FrozenETHNormalizer, IdealHeightmapActorCritic,
-    history_encoder, map_encoder, mlp)
+    FusedActor, IdealHeightmapActorCritic,
+    mlp)
 
 from . import spec
 

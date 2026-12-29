@@ -3,9 +3,6 @@
 #include <map>
 #include "joystick.h"
 
-#define GAMEPAD_TYPE 1 // 1: XBOX, 0: SWITCH
-#define MAX_AXES_VALUE 32768
-#define MIN_AXES_VALUE -32768
 using namespace std;
 
 typedef union
@@ -32,7 +29,7 @@ typedef union
   uint16_t value;
 } xKeySwitchUnion;
 
-int main(int argc, char **argv)
+int main()
 {
   // Create an instance of Joystick
   Joystick joystick("/dev/input/js0");
@@ -47,10 +44,6 @@ int main(int argc, char **argv)
   xKeySwitchUnion unitree_key;
   map<string, int> AxisId =
       {
-          {"LX", 0}, // Left stick axis x
-          {"LY", 1}, // Left stick axis y
-          {"RX", 3}, // Right stick axis x
-          {"RY", 4}, // Right stick axis y
           {"LT", 2}, // Left trigger
           {"RT", 5}, // Right trigger
           {"DX", 6}, // Directional pad x
@@ -97,5 +90,4 @@ int main(int argc, char **argv)
     // Restrict rate
     usleep(10000);
   }
-  return 0;
-};
+}

@@ -14,7 +14,6 @@ from a2_v07_bootstrap import activate
 activate(ROOT)
 from src.tasks.velocity.v09 import spec
 from src.tasks.velocity.v09.budget import AppendOnlyLedger, batch_worst_cost
-from src.tasks.velocity.v09.cases import load_manifest, canonical_json
 from src.tasks.velocity.v09.video import VIDEO_MODELS
 
 
@@ -73,7 +72,6 @@ def main():
     os.environ.setdefault('MUJOCO_GL', 'egl')
     from src.tasks.velocity.v09.env import V09S1Env
     from src.tasks.velocity.v09.model import Frozen6400Teacher, V09ActorCritic
-    from src.tasks.velocity.v09.checkpoint import load_checkpoint
     from src.tasks.velocity.v09.video import (
         FFmpegWriter, MujocoSnapshotRenderer, record_video_suite,
     )

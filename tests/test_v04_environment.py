@@ -737,7 +737,6 @@ class StepEquivalenceTests(unittest.TestCase):
 
     def test_reward_gate_never_controls_termination(self):
         from src.tasks.velocity.v02_formal.env import timeout_steps
-        from src.tasks.velocity.v04.rewards import SwingResult
 
         def run(gate):
             e = complete_fixture(V04Env)

@@ -1,7 +1,6 @@
 """CPU-only T11 matrix runner selection/dry-run and post_reset tests."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import sys
 
@@ -39,7 +38,6 @@ def test_post_reset_is_boolean_trace_field():
 
 
 def test_orphan_release_is_idempotent(tmp_path):
-    import json
     from src.tasks.velocity.v09 import s2_budget, s2_cases, s2_ledger
     cases = ROOT / 'logs/a2_v09/s2_0/cases'
     matrix_manifest = s2_cases.load_frozen_manifest(cases / 'S2_DIAG.json', ROOT)

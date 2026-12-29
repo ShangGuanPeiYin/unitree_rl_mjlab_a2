@@ -1,7 +1,6 @@
 """Isolated full-stack resource admission with actual rollout/update/replay/save."""
 import gc
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -9,7 +8,7 @@ import time
 from pathlib import Path
 import torch
 from . import spec
-from .checkpoint import BudgetLedger,atomic_json,checkpoint_load,trace_memory,release_host_memory,state_fingerprint,rng_state
+from .checkpoint import atomic_json,checkpoint_load,trace_memory,release_host_memory,state_fingerprint,rng_state
 from .model import V10ActorCritic
 from .teachers import DualTeacher
 from .replay import TaskReservoir
@@ -77,7 +76,7 @@ def _probe_stack_impl(*,num_envs,stack,output_dir,device='cuda:0',global_probe_l
     if num_envs not in (1024,512) or stack not in ('dagger','ppo'):raise ValueError('invalid SDS probe')
     output=Path(output_dir)
     if output.exists() and any(output.iterdir()):raise ValueError('probe output directory must be new or empty')
-    from .probe_budget import GlobalProbeBudget,ProbeBudgetInsufficient
+    from .probe_budget import GlobalProbeBudget
     if not global_probe_ledger or not probe_sequence_id:raise ValueError('global probe budget authorization required')
     ledger=GlobalProbeBudget(global_probe_ledger,authorization_path=probe_budget_authorization,scope_id=f'{probe_sequence_id}:{num_envs}:{stack}')
     authorization=ledger.assert_authorized(probe_sequence_id,required_samples=total_rollouts*num_envs*48)

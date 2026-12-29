@@ -6,8 +6,7 @@ import numpy as np
 import torch
 
 from src.tasks.velocity.v05 import spec
-from src.tasks.velocity.v05.speed import (MEAN_RELATIVE_ERROR_MAX, SMOOTH_MAE_MAX,
-                                          MAX_LONGEST_DEVIATION, SPEED_WINDOW,
+from src.tasks.velocity.v05.speed import (MEAN_RELATIVE_ERROR_MAX, SPEED_WINDOW,
                                           SpeedWindowState, SlotSpeedRouter,
                                           cpu_speed_oracle, cpu_speed_result,
                                           recompute_npz, tile_window_kind,

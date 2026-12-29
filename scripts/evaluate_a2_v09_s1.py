@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
 from src.tasks.velocity.v09 import spec
-from src.tasks.velocity.v09.cases import load_manifest, canonical_json
+from src.tasks.velocity.v09.cases import canonical_json
 from src.tasks.velocity.v09.budget import AppendOnlyLedger, batch_worst_cost
 
 
@@ -74,7 +74,6 @@ def main():
     import torch
     from src.tasks.velocity.v09.env import V09S1Env
     from src.tasks.velocity.v09.model import Frozen6400Teacher, V09ActorCritic
-    from src.tasks.velocity.v09.checkpoint import load_checkpoint
     from src.tasks.velocity.v09.runtime import evaluate_batch
     from src.tasks.velocity.v09.geometry import geometry_certificate
     ledger = AppendOnlyLedger(args.run_dir / 'budget.jsonl', run_id=args.run_id)

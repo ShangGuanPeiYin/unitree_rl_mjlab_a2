@@ -149,10 +149,6 @@ def verify_policy_frame(real_map, policy_map, valid):
                 passed=passed)
 
 
-def assert_only_height_changed(real_map, policy_map, valid):
-    return verify_policy_frame(real_map, policy_map, valid)
-
-
 def _sync_valid_age(policy_map, real_map, valid):
     """Keep the current frame's valid/age channels; invalid cells are 0/0/1."""
     out = np.array(policy_map, dtype=float, copy=True)

@@ -8,7 +8,6 @@ ROOT = Path(__file__).resolve().parents[1]
 GRID_X = (-0.8, 1.2)
 GRID_Y = (-0.75, 0.75)
 GRID_STEP = 0.05
-HEIGHT_SCALE = 1.5
 
 
 def load_json(path):

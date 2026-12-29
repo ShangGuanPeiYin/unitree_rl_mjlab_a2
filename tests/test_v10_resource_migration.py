@@ -1,5 +1,4 @@
 """CPU-only proof that removing resource gates preserves the user's recovery."""
-import json
 from pathlib import Path
 from types import SimpleNamespace
 import pytest

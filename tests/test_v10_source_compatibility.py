@@ -1,5 +1,4 @@
 """CPU-only explicit inheritance; no old receipt is relabelled or executed."""
-import copy
 import json
 from pathlib import Path
 import pytest

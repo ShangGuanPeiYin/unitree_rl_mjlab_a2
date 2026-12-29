@@ -6,6 +6,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <thread>
+#include <tuple>
 
 
 /**
@@ -24,7 +25,6 @@ public:
 
     _startKey();
 
-    _thread_running  = true;
     _readThread = std::thread([this] {
       while (_running) {
         _read();
@@ -34,7 +34,6 @@ public:
 
   ~Keyboard()
   {
-    _thread_running = false;
     _pauseKey();
   }
 
@@ -91,7 +90,6 @@ public:
   bool on_released = false;
 
   private:
-  bool _thread_running = false;
   bool _running = false;
   std::thread _readThread;
 
@@ -108,7 +106,7 @@ public:
       if(select(fileno(stdin)+1, &_fd_set, NULL, NULL, &_tv))
       {
         // Read the key value into _c
-        int res = read( fileno(stdin), &_c, 1 );
+        std::ignore = read(fileno(stdin), &_c, 1);
 
         // Parser the key value
         if(_c != '\033') {
@@ -116,10 +114,10 @@ public:
           _key = _c;
         }else{
           // This is a special key
-          int m = read(fileno(stdin), &_c, 1);
+          std::ignore = read(fileno(stdin), &_c, 1);
           if(_c == '[')
           {
-            m = read(fileno(stdin), &_c, 1);
+            std::ignore = read(fileno(stdin), &_c, 1);
             switch (_c)
             {
             case 'A': _key = "up";    break;
@@ -133,7 +131,6 @@ public:
       }else{
         _key = "";
       }
-      // std::cout << "key: "<< key() << std::endl;
     }
   }
 

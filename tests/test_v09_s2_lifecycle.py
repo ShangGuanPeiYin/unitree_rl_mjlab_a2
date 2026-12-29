@@ -56,8 +56,8 @@ def test_platform_walk_success_at_post_distance_without_top():
 
 def test_l40_legacy_top_success_same_frame():
     s = _one(task='legacy_l40', post=5.0, legacy=True)
-    out = s.update(local_x=[8.0], top_signal=[True], four_feet=[True],
-                   body_ok=[True], quality_ok=[True])
+    s.update(local_x=[8.0], top_signal=[True], four_feet=[True],
+             body_ok=[True], quality_ok=[True])
     assert s.success[0] and s.top_event[0]
     assert not s.failure[0]
 
@@ -74,8 +74,8 @@ def test_stop_instant_next_actor_zero_and_hold_then_success():
     assert out['phase_next'][0] in ('HOLD', 'DECEL')
     assert not s.success[0]
     for _ in range(999):
-        out = s.update(local_x=[7.9], top_signal=[True], four_feet=[True],
-                       body_ok=[True], quality_ok=[True])
+        s.update(local_x=[7.9], top_signal=[True], four_feet=[True],
+                 body_ok=[True], quality_ok=[True])
     assert not s.success[0]
     out = s.update(local_x=[7.9], top_signal=[True], four_feet=[True],
                    body_ok=[True], quality_ok=[True])
@@ -189,25 +189,6 @@ def test_s2_train_env_task_state_calls_lifecycle():
         spawn=[-1.0, 0.0, 0.0, 0.5])])
     env = _fake_train_env()
     obj.env = env
-    obj._s2_front = torch.tensor([2.0])
-    obj._s2_post = torch.tensor([5.0])
-    obj._s2_speed = torch.tensor([0.5])
-    obj._s2_stop = torch.tensor([False])
-    obj._s2_legacy = torch.tensor([False])
-    obj._s2_stairs = torch.tensor([True])
-    obj._s2_platform = torch.tensor([False])
-    obj._s2_top_event = None
-    obj._s2_top_latched = torch.zeros(1, dtype=torch.bool)
-    obj._s2_success_latched = torch.zeros(1, dtype=torch.bool)
-    obj._s2_spawn_x = torch.tensor([-1.0])
-    obj._s2_c_request = torch.tensor([0.5])
-    obj._s2_c_exec = torch.tensor([0.5])
-
-    class _QualityStub:
-        def reset(self, mask):
-            pass
-
-    obj._quality = _QualityStub()
 
     def _quality_update(_env, state, top_signal, four_feet):
         return obj._lifecycle.update(
@@ -294,8 +275,8 @@ def test_stairs_dpost_zero_is_top_not_front():
                    body_ok=[True], quality_ok=[True])
     assert out['top'][0] and out['top_x'][0] == pytest.approx(2.8858)
     # platform front + 5 = 7.0 is NOT enough; the zero is the safe summit.
-    out = s.update(local_x=[7.0], top_signal=[True], four_feet=[True],
-                   body_ok=[True], quality_ok=[True])
+    s.update(local_x=[7.0], top_signal=[True], four_feet=[True],
+             body_ok=[True], quality_ok=[True])
     assert not s.success[0]
     out = s.update(local_x=[7.8858], top_signal=[True], four_feet=[True],
                    body_ok=[True], quality_ok=[True])

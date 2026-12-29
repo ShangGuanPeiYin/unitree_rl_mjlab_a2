@@ -1,6 +1,5 @@
 """Small CPU accounting/dispatch tests; no allocation, probe or training."""
 import copy
-import json
 from pathlib import Path
 import pytest
 from src.tasks.velocity.v10 import dynamic_execution as d

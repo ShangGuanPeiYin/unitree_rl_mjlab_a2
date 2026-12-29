@@ -18,7 +18,6 @@ from torch import nn  # noqa: E402
 from torch.distributions import Normal  # noqa: E402
 
 from src.tasks.velocity.v06 import ppo as target  # noqa: E402
-from src.tasks.velocity.v06 import spec  # noqa: E402
 
 
 class TinyModel(nn.Module):
@@ -220,7 +219,7 @@ def test_update_math_projects_std_every_step():
 def test_update_math_never_early_exits_or_duplicates_optimizer():
     model = TinyModel()
     optimizer = target.build_optimizer(model)
-    seen, calls = [], []
+    calls = []
 
     real_step = optimizer.step
 

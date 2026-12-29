@@ -26,9 +26,8 @@ import warnings
 
 import torch
 
-from .model import (ADAM_BETAS, ADAM_EPS, EPOCHS, MINIBATCHES, NUM_ENVS,
-                    PPO_SETTINGS, PRIVILEGED_DIM, PROPRIO_DIM, ROLLOUT,
-                    ROUTE_ERROR_KEY, STD_MAX, STD_MIN, WEIGHT_DECAY,
+from .model import (EPOCHS, MINIBATCHES, NUM_ENVS,
+                    PPO_SETTINGS, ROLLOUT,
                     GRADIENT_GROUPS)
 from . import spec
 

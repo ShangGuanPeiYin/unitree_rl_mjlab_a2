@@ -1,5 +1,4 @@
 """Preallocation failures cannot refund paid updates; orphan adoption is strict."""
-import copy
 import json
 from pathlib import Path
 import tempfile
@@ -9,7 +8,7 @@ import torch
 from src.tasks.velocity.v02_formal.runner import Curriculum,PPO
 from src.tasks.velocity.v02_formal.model import FormalActorCritic
 from src.tasks.velocity.v02_formal.spec import INIT_PATH,INIT_SHA256
-from src.tasks.velocity.v02_formal.recovery import recovered_budget,preload_checkpoint,preload_curriculum,recover_child_record,continuation_plan,option
+from src.tasks.velocity.v02_formal.recovery import recovered_budget,preload_checkpoint,preload_curriculum,recover_child_record
 from src.tasks.velocity.rl.ideal_stairs_runner import atomic_json
 from test_formal_model_runner import FakeEnv
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-import math
 
 import torch
 
@@ -19,7 +18,7 @@ from src.tasks.velocity.v07 import terrain
 from . import spec
 from .cases import stream_id
 from .map import PairedHeightMaps
-from .metrics import (EpisodeTraceBuffer, flat_command, flat_schedule,
+from .metrics import (EpisodeTraceBuffer, flat_schedule,
                       summarize_trajectory, support_from_geometry)
 
 QUALITY_FAILURE_CODE = 11

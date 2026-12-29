@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 from src.tasks.velocity.v02_formal.evaluation import make_cases,validate_record,summarize_records,wilson
-from src.tasks.velocity.v02_formal.orchestration import first_resource_fit,resource_failure,child,TRAIN_COUNTS
+from src.tasks.velocity.v02_formal.orchestration import first_resource_fit,resource_failure,child
 
 class CaseTests(unittest.TestCase):
     def test_local_rng_does_not_consume_python_or_numpy_global_state(self):
@@ -169,8 +169,6 @@ class FormalDowngradeTests(unittest.TestCase):
                         worker_directory=str(target),curriculum=dict(stage='R0',iteration=iteration[0],stage_iteration=iteration[0],consumed={'R0':iteration[0]}),env_steps=steps[0])
                 def evaluate(self,checkpoint,digest,stage,kind,target,**kwargs):
                     path=Path(target);path.mkdir(parents=True,exist_ok=True);(path/'summary.json').write_text('{}');return str(path/'summary.json')
-                def resource_recovery(self,result):
-                    self.state['recovery_state']='verified_mock_recovery_ledger';return result
                 def replay(self,*args):pass
             with tempfile.TemporaryDirectory() as path:
                 args=parser().parse_args(['--output-dir',str(Path(path)/'run'),'--review-report','unused','--wandb-run-name','test'])
@@ -590,7 +588,7 @@ class LearnedMonitorRevisionTests(unittest.TestCase):
             source_revisions=[{'receipt_sha256':'old-receipt','receipt_path':'old-receipt.json','formal_iteration':0}],sdk_spools={'old-sdk':{'run_id':'same-run','sdk_owner_pid':999998}})
         atomic_json(tdir/'state.json',tstate);return args,cfg,old,state,tstate
     def test_learned50_preserves_all_trees_ledger88_history_and_not_zero_route(self):
-        from src.tasks.velocity.v02_formal.orchestration import prepare_monitor_patch_resume,prepare_preflight_restart,_tree_equal,Supervisor
+        from src.tasks.velocity.v02_formal.orchestration import prepare_monitor_patch_resume,_tree_equal,Supervisor
         from src.tasks.velocity.v02_formal.recovery import preload_checkpoint
         from src.tasks.velocity.v02_formal.telemetry import atomic_json
         with tempfile.TemporaryDirectory() as directory:

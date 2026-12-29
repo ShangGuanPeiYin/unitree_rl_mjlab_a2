@@ -5,14 +5,12 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import random
 
 import numpy as np
 import torch
 from torch import nn
 
 from . import s2_checkpoint, s2_loss, s2_runner, s2_spec, s2_train_env
-from .cases import sha256
 
 CHECKPOINT_EVERY_SAMPLES = 5_000_000
 S2_1_SAMPLES_PER_ROLLOUT = 1024 * s2_runner.ROLLOUT_STEPS
@@ -44,11 +42,6 @@ def _state_sha(model):
 
 def flatten_time_major_old_logs(transitions):
     return torch.stack([row['log_probs'] for row in transitions], 0).reshape(-1)
-
-
-def _obs_batch(obs, index, device):
-    return {key: torch.as_tensor(value[index:index + 1], dtype=torch.float32,
-                                 device=device) for key, value in obs.items()}
 
 
 class S2LearningBudget:
@@ -133,9 +126,6 @@ class S2Trainer:
         self.anchor_observations = []
         if self.teacher is not None:
             self.teacher.requires_grad_(False)
-
-    def _policy_obs(self, obs, index):
-        return _obs_batch(obs, index, self.device)
 
     def _clean_env_index(self):
         """Indices of §5.4 clean-flat envs, used to keep teacher storage small."""

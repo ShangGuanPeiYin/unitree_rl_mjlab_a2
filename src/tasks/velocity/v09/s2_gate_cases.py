@@ -8,14 +8,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict
-import hashlib
 import json
 import math
 from pathlib import Path
 
 from ..v07 import spec as original
 from . import s2_spec, s2_terrain
-from .cases import canonical_json, sha256
+from .cases import sha256
 
 GATE_VERSION = 'v1'
 GENERATOR = 'v09-s2-gate-sha256-u53-v1'

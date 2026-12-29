@@ -10,10 +10,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
-from src.tasks.velocity.v09 import s2_cases, s2_env, s2_parity, s2_physics
+from src.tasks.velocity.v09 import s2_env, s2_parity, s2_physics
 from src.tasks.velocity.v09.cases import build_s1_manifest
 from src.tasks.velocity.v07.events import euler_heading
-import numpy as np
 
 
 def run_s1_reference(args):

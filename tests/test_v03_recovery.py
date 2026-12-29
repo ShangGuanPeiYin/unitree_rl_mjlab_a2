@@ -1,5 +1,4 @@
 """Strict durable accounting: unfinished learning cannot be priced as complete."""
-import copy
 import json
 from pathlib import Path
 import tempfile

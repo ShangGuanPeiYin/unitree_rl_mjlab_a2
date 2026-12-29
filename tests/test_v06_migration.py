@@ -13,7 +13,6 @@ a2_v06_bootstrap.activate(ROOT)
 import json  # noqa: E402
 
 import pytest  # noqa: E402
-import torch  # noqa: E402
 
 import check_a2_ideal_stairs_v06_migration as audit_cli  # noqa: E402
 from src.tasks.velocity.v06 import model as target  # noqa: E402

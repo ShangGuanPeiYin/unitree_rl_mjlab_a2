@@ -37,9 +37,7 @@ from src.tasks.velocity.v05_r2 import evaluation as evaluation_module
 from src.tasks.velocity.v05_r2 import recovery
 from src.tasks.velocity.v05_r2.recovery import AttemptLedger
 from src.tasks.velocity.v05_r2.runner import route_diagnostics as route_block
-from src.tasks.velocity.v05_r2.orchestration import (FORMAL_SEED, PILOT_SEEDS,
-                                                     PROBE_CONTROL_SAMPLES,
-                                                     PROBE_LEARNING_UPDATES,
+from src.tasks.velocity.v05_r2.orchestration import (PROBE_LEARNING_UPDATES,
                                                      FormalAdmissionError, PilotError,
                                                      PilotSequence, Supervisor,
                                                      admit_formal, make_pilot_report,
@@ -513,7 +511,6 @@ class SupervisorRunTests(SupervisorTests):
         calls = []
 
         def child(command, directory):
-            mode = 'pilot'
             seed = 42 if 'pilot_seed42' in str(directory) else 43
             calls.append(seed)
             if seed not in checkpoints:
@@ -804,7 +801,6 @@ class MemoryAttemptLedger(AttemptLedger):
     def __init__(self, directory, *, run_id, mode='formal', **kwargs):
         if getattr(self, '_initialized', False):
             return
-        key = str(Path(directory))
         self.header = dict(schema=1, run_id=run_id, mode=mode)
         self._mode = mode
         self._completed = 0

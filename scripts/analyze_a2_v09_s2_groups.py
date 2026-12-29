@@ -39,7 +39,6 @@ def group_key(row):
 def summarize_group(rows):
     failures = [r for r in rows if r.get('failure')]
     routes = [r['route_max'] for r in rows if r.get('route_max') is not None]
-    steps = [r.get('control_steps') for r in rows if r.get('control_steps') is not None]
     failure_locations = []
     for row in failures:
         context = row.get('failure_context') or {}

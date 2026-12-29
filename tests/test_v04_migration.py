@@ -20,9 +20,7 @@ from unittest.mock import patch
 import torch
 
 from src.tasks.velocity.rl.ideal_heightmap_actor_critic import IdealHeightmapActorCritic
-from src.tasks.velocity.v02_formal.spec import (TASK as SOURCE_TASK,
-                                                PROTOCOL_ID as SOURCE_PROTOCOL_ID,
-                                                contract as source_contract)
+from src.tasks.velocity.v02_formal.spec import contract as source_contract
 from src.tasks.velocity.v04 import spec
 from src.tasks.velocity.v04.model import V04ActorCritic
 from src.tasks.velocity.v04.recovery import preload_checkpoint

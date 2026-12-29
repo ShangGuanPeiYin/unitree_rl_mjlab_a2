@@ -17,7 +17,6 @@ from __future__ import annotations
 from ..v07 import spec as original
 from . import s2_cases, s2_spec
 from .cases import sha256
-from . import budget as ledger_budget
 
 GATE_CASES = 20
 FINAL_CASES = 100

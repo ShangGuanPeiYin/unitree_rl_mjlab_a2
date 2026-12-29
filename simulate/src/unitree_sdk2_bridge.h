@@ -14,8 +14,6 @@
 #include "param.h"
 #include "physics_joystick.h"
 
-#define MOTOR_SENSOR_NUM 3
-
 class UnitreeSDK2BridgeBase
 {
 public:
@@ -72,7 +70,6 @@ public:
 
 protected:
     int num_motor_ = 0;
-    int dim_motor_sensor_ = 0;
 
     mjData *mj_data_;
     mjModel *mj_model_;
@@ -93,7 +90,6 @@ protected:
     void _check_sensor()
     {
         num_motor_ = mj_model_->nu;
-        dim_motor_sensor_ = MOTOR_SENSOR_NUM * num_motor_;
     
         // Find sensor addresses by name
         int sensor_id = -1;
@@ -318,8 +314,6 @@ public:
 
     using BmsState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::BmsState_>;
     using IMUState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::IMUState_>;
-//    using BmsState_t = unitree::robot::RealTimePublisher<unitree_go::msg::dds_::BmsState_>;
-//    using IMUState_t = unitree::robot::RealTimePublisher<unitree_go::msg::dds_::IMUState_>;
     std::unique_ptr<BmsState_t> bmsstate;
     std::unique_ptr<IMUState_t> secondary_imustate;
 };

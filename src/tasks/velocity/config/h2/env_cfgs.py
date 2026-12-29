@@ -1,7 +1,6 @@
 """Unitree H2 velocity environment configurations."""
 
 from src.assets.robots import (
-  H2_ACTION_SCALE,
   get_h2_robot_cfg,
 )
 from mjlab.envs import ManagerBasedRlEnvCfg

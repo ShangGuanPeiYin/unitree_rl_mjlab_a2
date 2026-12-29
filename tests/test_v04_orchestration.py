@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-import types
 import unittest
 from contextlib import contextmanager, redirect_stderr
 from unittest.mock import patch
@@ -20,7 +19,7 @@ import a2_v04_bootstrap
 a2_v04_bootstrap.activate(str(ROOT))
 
 from src.tasks.velocity.v04 import orchestration as o
-from src.tasks.velocity.v04.spec import CODE_VERSION, PROTOCOL_ID, RECIPE_VERSION, SDS_REVISION, TASK
+from src.tasks.velocity.v04.spec import RECIPE_VERSION, TASK
 
 
 def canonical(value):

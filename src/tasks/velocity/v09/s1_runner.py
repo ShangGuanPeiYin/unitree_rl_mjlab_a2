@@ -22,7 +22,7 @@ import uuid
 
 from . import spec
 from .cases import (FINAL_SUITES, GATE_SUITES, TRAINING_ROLES, allocate_training_roles,
-                    canonical_json, load_manifest, sha256, training_case)
+                    canonical_json, sha256, training_case)
 
 
 class PlanningRequired(RuntimeError):
@@ -730,7 +730,6 @@ class RealS1Trainer:
                  ledger, journal, evidence_hooks, resume=None, python=sys.executable):
         import torch
         from .model import Frozen6400Teacher, V09ActorCritic, state_sha256
-        from .checkpoint import load_checkpoint
         self.run_dir, self.run_id, self.segment_id = Path(run_dir), run_id, segment_id
         self.device, self.code_sha256, self.ledger, self.journal = device, code_sha256, ledger, journal
         self.admissions = admissions
@@ -1006,7 +1005,6 @@ class RealS1Trainer:
         state = self.evidence_session_state
         if state is None:
             return
-        from .checkpoint import load_checkpoint
         if (file_sha256(state['checkpoint']) != state['checkpoint_sha256']
                 or self.optimizer is not state['optimizer_object']
                 or self.student is not state['model_object'] or self.ids is not state['ids_object']

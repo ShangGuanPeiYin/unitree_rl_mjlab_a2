@@ -8,7 +8,6 @@ The mandatory invariants are:
 * terminal ``+10/-10`` are not scaled by ``dt`` and failure wins in one frame;
 * the unweighted terms are the SDS 3.2 table and nothing else.
 """
-import math
 from pathlib import Path
 import sys
 import unittest
@@ -193,9 +192,6 @@ class DtContractTests(unittest.TestCase):
         self.assertEqual(float(full_event.weighted_terms['success'][0]), 10.)
 
     def test_forward_dt_is_not_reapplied(self):
-        frame = make_frame(local_x=torch.tensor([.01]), local_x_prev=torch.tensor([0.]),
-                           resets=torch.tensor([True]))
-        # A reset row must be zero, so re-use the computer's initialization.
         frame = make_frame(local_x=torch.tensor([.01]), local_x_prev=torch.tensor([0.]))
         computer = rewards.RewardComputer()
         result = computer(frame)

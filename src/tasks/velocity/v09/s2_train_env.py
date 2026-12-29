@@ -57,21 +57,6 @@ def _flat_variants(role):
             for s in SPEEDS for mode in ('instant', 'ramp_2s')]
 
 
-def _stairs_variants():
-    return [dict(task='stairs_walk', stair_count=levels,
-                 platform_width=width, speed=speed, post_distance=POST_DISTANCE)
-            for levels in STAIR_COUNTS for width in PLATFORM_WIDTHS
-            for speed in SPEEDS]
-
-
-def _platform_variants():
-    return [dict(task='platform_walk', platform_height=height,
-                 platform_width=width, speed=speed,
-                 post_distance=POST_DISTANCE)
-            for height in PLATFORM_HEIGHTS for width in PLATFORM_WIDTHS
-            for speed in SPEEDS]
-
-
 def _l40_variants():
     return [dict(task='legacy_l40', stair_count=40, speed=speed,
                  post_distance=POST_DISTANCE) for speed in SPEEDS]

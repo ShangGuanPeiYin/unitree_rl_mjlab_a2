@@ -12,7 +12,6 @@ never used by production commands.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import numpy as np
 
@@ -180,7 +179,6 @@ class S2FakeBackend:
         return self._frame(advance=False)
 
     def observation(self, update=True):
-        h = self.step_index
         proprio = np.zeros(45, dtype=np.float32)
         proprio[6:9] = [0.3, 0.0, 0.0]
         return dict(proprio=proprio,

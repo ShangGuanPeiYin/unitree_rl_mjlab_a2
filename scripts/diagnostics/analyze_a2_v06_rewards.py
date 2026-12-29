@@ -184,7 +184,6 @@ def _scenario_steps():
 
 def _tensor_row(row):
     b = 1
-    zeros3 = torch.zeros(b, 3)
     zeros12 = torch.zeros(b, 12)
     contact = torch.tensor([row['contact']], dtype=torch.bool)
     foot_z = torch.tensor([row['foot_z']], dtype=torch.float32)

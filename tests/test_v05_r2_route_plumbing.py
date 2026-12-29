@@ -16,16 +16,13 @@ chain under test is the real one: env observation -> rollout storage
 the last three columns of the 211-input critic -> read-only ``route/*``
 diagnostics emitted with the training update.
 """
-import json
 from pathlib import Path
 import tempfile
 import unittest
 
 import torch
-from torch import nn
 
 from src.tasks.velocity.v05_r2 import ppo as ppo_module
-from src.tasks.velocity.v05_r2 import spec
 from src.tasks.velocity.v05_r2.model import V05R2ActorCritic, synthetic_observations
 from src.tasks.velocity.v05_r2.ppo import PPO
 from src.tasks.velocity.v05_r2.recovery import AttemptLedger

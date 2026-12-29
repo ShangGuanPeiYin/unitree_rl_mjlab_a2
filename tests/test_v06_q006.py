@@ -19,7 +19,6 @@ import a2_v06_bootstrap  # noqa: E402
 
 a2_v06_bootstrap.activate(ROOT)
 
-from copy import deepcopy  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 import pytest  # noqa: E402

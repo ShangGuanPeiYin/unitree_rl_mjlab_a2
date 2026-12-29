@@ -58,7 +58,6 @@ TRAIN_MODULE = ROOT / 'src/tasks/velocity/v09/s2_train.py'
 # plan §2.2 tolerance table.  Production ``compute_reward_batch`` works in
 # numpy float64 (``np.asarray(..., dtype=float)``), so the float64 row applies.
 TOL_FLOAT64 = dict(rtol=1e-12, atol=1e-12)
-TOL_FLOAT32 = dict(rtol=2e-6, atol=2e-7, total_atol=2e-6)
 
 # Hand-calc JSON case input key -> production ``compute_reward_batch`` frame key.
 HANDCALC_INPUT_MAP = {
@@ -174,7 +173,6 @@ def _source_lines(obj):
 def _locate(obj, needles):
     """Find all needles in freshly read source, retrying across concurrent writes."""
     import time
-    lines, start, found = [], 1, {}
     for _attempt in range(5):
         lines, start = _source_lines(obj)
         found = {key: _line_of(lines, start, needle)
@@ -182,7 +180,7 @@ def _locate(obj, needles):
         if all(value is not None for value in found.values()):
             break
         time.sleep(0.05)
-    return lines, start, found
+    return found
 
 
 def _read_ledger_events(path):
@@ -700,7 +698,7 @@ def check_gae_boundary():
         'sampling_boundary': 'sampling_boundary=np.ones(len(transitions), dtype=bool)',
         'last_value': 'last_value=(0.0 if bool(done[index, -1]) else',
     }
-    lines, start, found = _locate(s2_train.S2Trainer.collect_rollout, needles)
+    found = _locate(s2_train.S2Trainer.collect_rollout, needles)
     locations = {}
     for key in needles:
         line = found.get(key)
@@ -805,7 +803,7 @@ def _run_settlement_scenario(kind, tmpdir):
             num_envs=num_envs, role_plan=s2_train_env.build_role_plan(num_envs))
         trainer = _fake_trainer(ledger, num_envs=num_envs, env=env)
         expected_executed = samples_per_rollout
-        result = trainer.train_rollout(budget=budget)
+        trainer.train_rollout(budget=budget)
         learning_samples = int(trainer.learning_samples)
         # Physical checkpoint-write failure: target path is a directory.
         checkpoint_path.mkdir(parents=True)
@@ -854,7 +852,7 @@ def check_exception_settlement(tmpdir):
         scenarios.append(result)
         passed = passed and result['passed']
 
-    _lines, _start, found = _locate(
+    found = _locate(
         s2_train.S2Trainer.collect_rollout,
         {'zero': 'self._rollout_steps = 0',
          'reset': 'self._obs = self.env.reset()',

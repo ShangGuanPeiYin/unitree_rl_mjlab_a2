@@ -8,7 +8,7 @@ import pytest
 
 from src.tasks.velocity.v06 import curriculum, spec
 from src.tasks.velocity.v06.curriculum import (CurriculumManager, CurriculumState,
-                                               EpisodeOutcome, TransitionEvent)
+                                               EpisodeOutcome)
 
 
 def _state(**overrides):

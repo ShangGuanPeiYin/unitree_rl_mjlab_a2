@@ -48,14 +48,6 @@ def _obs_digest(obs):
     return digest.hexdigest()
 
 
-def _obs_stat(obs):
-    return {key: dict(shape=list(_numpy(obs[key]).shape),
-                      min=float(np.min(_numpy(obs[key]))),
-                      max=float(np.max(_numpy(obs[key]))),
-                      sha256=_obs_digest({key: obs[key]}))
-            for key in OBS_KEYS}
-
-
 def _select_case(matrix, sha_prefix):
     rows = [row for row in matrix['cases']
             if row['case_sha256'].startswith(sha_prefix)]

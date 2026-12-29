@@ -6,12 +6,9 @@ separate from the plan.
 """
 from __future__ import annotations
 
-import copy
-
 import numpy as np
 
-from . import (s2_lifecycle, s2_physics, s2_quality, s2_rewards, s2_spec,
-               s2_terrain, s2_train_env)
+from . import (s2_lifecycle, s2_physics, s2_quality, s2_rewards, s2_terrain, s2_train_env)
 from .map import _SampleFrameMap
 
 
@@ -129,7 +126,6 @@ def build_env_plan(num_envs=1024, course='S2.1'):
 
 def assert_v07_contract(env):
     """Physical/PD/action/frequency identity for a constructed V07-derived env."""
-    import torch
     expected = s2_physics.assembly_contract()
     checks = {}
     for key in ('control_dt', 'physics_dt', 'decimation', 'action_scale',
@@ -163,9 +159,6 @@ class S2TrainEnv:
         self.seed = int(seed)
         self._tile_by_env = [row['tile_id'] for row in self.plan['rows']]
         self._role_by_env = [row['role'] for row in self.plan['rows']]
-        self._s2_top_latched = None
-        self._s2_success_latched = None
-        self._s2_plan_tensors = None
         self._patch = s2_physics._s2_patch_context(s2_terrain.terrain_specs())
         self._top_capture = getattr(self._patch, 'raw_v07_success', None)
         self._patch.__enter__()
@@ -209,51 +202,24 @@ class S2TrainEnv:
         import torch
         state = self._v07_task_state()
         n = int(env.num_envs)
-        if not hasattr(self, '_s2_top_event') or self._s2_top_event is None:
-            self._s2_top_event = torch.zeros(n, dtype=torch.bool, device=env.device)
-            self._s2_top_latched = torch.zeros(n, dtype=torch.bool, device=env.device)
-            self._s2_success_latched = torch.zeros(n, dtype=torch.bool, device=env.device)
-            self._s2_spawn_x = torch.tensor(
-                [float(r['spawn'][0]) for r in self.plan['rows']],
-                dtype=torch.float32, device=env.device)
+        if not hasattr(self, '_lifecycle'):
             self._s2_front = torch.tensor(
                 [float(r['geometry'].get('platform_front_local_x') or 0.0)
                  for r in self.plan['rows']], dtype=torch.float32, device=env.device)
-            self._s2_post = torch.tensor(
-                [float(r.get('post_distance') or 5.0) for r in self.plan['rows']],
-                dtype=torch.float32, device=env.device)
-            self._s2_legacy = torch.tensor(
-                [str(r.get('task', '')) == 'legacy_l40' for r in self.plan['rows']],
-                dtype=torch.bool, device=env.device)
             self._s2_stairs = torch.tensor(
                 ['stairs' in str(r.get('task', '')) for r in self.plan['rows']],
                 dtype=torch.bool, device=env.device)
-            self._s2_platform = torch.tensor(
-                [str(r.get('task', '')).startswith('platform_') for r in self.plan['rows']],
-                dtype=torch.bool, device=env.device)
-            self._s2_speed = torch.tensor(
-                [float(r.get('speed') or 0.5) for r in self.plan['rows']],
-                dtype=torch.float32, device=env.device)
-            self._s2_stop = torch.tensor(
-                [str(r.get('task', '')).endswith('_stop') for r in self.plan['rows']],
-                dtype=torch.bool, device=env.device)
-            self._s2_c_request = self._s2_speed.clone()
-            self._s2_c_exec = self._s2_speed.clone()
-        if not hasattr(self, '_s2_stop_requested'):
             z = lambda *shape, dtype=torch.float32: torch.zeros(
                 *shape, dtype=dtype, device=env.device)
-            self._s2_stop_requested = z(n, dtype=torch.bool)
-            self._s2_stop_step = torch.full((n,), -1, dtype=torch.long, device=env.device)
-            self._s2_hold_step = torch.full((n,), -1, dtype=torch.long, device=env.device)
-            self._s2_g_step = torch.full((n,), -1, dtype=torch.long, device=env.device)
             self._s2_air_time = z(n, 4)
             self._s2_prev_contact = z(n, 4, dtype=torch.bool)
             self._s2_contacted = z(n, 4, dtype=torch.bool)
             self._s2_prev_qdot = z(n, 12)
             self._s2_g_level = z(n)
-            self._s2_steps = z(n, dtype=torch.long)
-        if not hasattr(self, '_lifecycle'):
             rows = self.plan['rows']
+            self._s2_h = torch.tensor(
+                [float(r['geometry'].get('h') or 0.0) for r in rows],
+                dtype=torch.float32, device=env.device)
             tasks = [str(r.get('task') or r.get('role')) for r in rows]
             stop_modes = [str(r.get('stop_mode') or 'none') for r in rows]
             fronts = [float(r['geometry'].get('platform_front_local_x') or 0.0)
@@ -298,26 +264,13 @@ class S2TrainEnv:
         first_np = first.detach().cpu().numpy()
         self._lifecycle.reset(first_np)
         self._quality.reset(first_np)
-        self._s2_top_latched[first] = False
-        self._s2_success_latched[first] = False
-        self._s2_top_event[first] = False
-        self._s2_stop_requested[first] = False
-        self._s2_stop_step[first] = -1
-        self._s2_hold_step[first] = -1
-        self._s2_g_step[first] = -1
         self._s2_air_time[first] = 0
         self._s2_prev_contact[first] = False
         self._s2_contacted[first] = False
         self._s2_prev_qdot[first] = 0
         self._s2_g_level[first] = 0
-        self._s2_steps[first] = 0
-        self._s2_c_request[first] = self._s2_speed[first]
-        self._s2_c_exec[first] = self._s2_speed[first]
         if hasattr(self, '_s2_support_count'):
             self._s2_support_count[first] = 0
-        local = state.local[:, 0]
-        failure = state.failure.clone()
-        timeout = state.timeout.clone()
         # DSHS-Q036: four-foot XY entry + body > front+0.4 is the §5.2 gating
         # start, never ``top_arrived``.  The safe summit is the raw v07 success
         # captured by ``s2_physics._s2_patch_context`` *before* the S2 patch
@@ -339,7 +292,6 @@ class S2TrainEnv:
             & (feet_local[:, :, 1].abs()
                <= self._s2_platform_width[:, None] / 2.0))
         four_feet = in_platform.all(-1)
-        body_ok = local > self._s2_front + 0.4
         out = self._s2_quality_update(env, state, top_signal, four_feet)
         self._lifecycle_out = out
         self._s2_phase = out['phase']
@@ -347,8 +299,6 @@ class S2TrainEnv:
                                              device=env.device)
         self._s2_c_exec = torch.as_tensor(out['c_exec'], dtype=torch.float32,
                                           device=env.device)
-        self._s2_top_event = torch.as_tensor(out['top_event'], dtype=torch.bool,
-                                             device=env.device)
         env.command[:, 0] = self._s2_c_exec.detach()
         import dataclasses
         return dataclasses.replace(
@@ -402,7 +352,6 @@ class S2TrainEnv:
         import torch
         from src.tasks.velocity.v07 import events as _v07events
         from src.tasks.velocity.v07 import terrain as _v07terrain
-        n = int(env.num_envs)
         data = env.robot.data
         local = state.local
         roll, pitch, _ = _v07events.euler_heading(data.root_link_quat_w)
@@ -454,51 +403,9 @@ class S2TrainEnv:
         """Vectorized S2 §5 reward; never the v07 RewardComputer."""
         import torch
         n = int(env.num_envs)
-        if self._s2_plan_tensors is None:
-            rows = self.plan['rows']
-            device = env.device
-            self._s2_front = torch.tensor(
-                [float(r['geometry'].get('platform_front_local_x') or 0.0)
-                 for r in rows], dtype=torch.float32, device=device)
-            self._s2_post = torch.tensor(
-                [float(r.get('post_distance') or 5.0) for r in rows],
-                dtype=torch.float32, device=device)
-            self._s2_h = torch.tensor(
-                [float(r['geometry'].get('h') or 0.0) for r in rows],
-                dtype=torch.float32, device=device)
-            self._s2_stairs = torch.tensor(
-                ['stairs' in str(r.get('task', '')) for r in rows],
-                dtype=torch.bool, device=device)
-            self._s2_stop = torch.tensor(
-                [str(r.get('task', '')).endswith('_stop') for r in rows],
-                dtype=torch.bool, device=device)
-            self._s2_ramp = torch.tensor(
-                [str(r.get('stop_mode', 'none')) == 'ramp_2s' for r in rows],
-                dtype=torch.bool, device=device)
-            self._s2_plan_tensors = True
-        if not hasattr(self, '_s2_g_level'):
-            device = env.device
-            z = lambda *shape, dtype=torch.float32: torch.zeros(
-                *shape, dtype=dtype, device=device)
-            self._s2_top_latched = z(n, dtype=torch.bool)
-            self._s2_success_latched = z(n, dtype=torch.bool)
-            self._s2_air_time = z(n, 4)
-            self._s2_prev_contact = z(n, 4, dtype=torch.bool)
-            self._s2_contacted = z(n, 4, dtype=torch.bool)
-            self._s2_prev_qdot = z(n, 12)
-            self._s2_stop_requested = z(n, dtype=torch.bool)
-            self._s2_stop_step = torch.full((n,), -1, dtype=torch.long,
-                                            device=device)
-            self._s2_hold_step = torch.full((n,), -1, dtype=torch.long,
-                                            device=device)
-            self._s2_g_step = torch.full((n,), -1, dtype=torch.long,
-                                         device=device)
-            self._s2_g_level = z(n)
-            self._s2_steps = torch.zeros(n, dtype=torch.long, device=device)
         data = env.robot.data
         local = data.root_link_pos_w - env.origins[env.tile_ids]
         feet_local = data.site_pos_w[:, env.foot_ids] - env.origins[env.tile_ids, None]
-        feet_xy = data.site_pos_w[:, env.foot_ids, :2]
         from src.tasks.velocity.v07 import terrain as _v07terrain
         surface_z, surface_valid = _v07terrain.query_surface(
             data.root_link_pos_w[:, :2], env.tile_ids)
@@ -526,16 +433,11 @@ class S2TrainEnv:
                                     dtype=torch.float32, device=env.device)
         c_exec = torch.as_tensor(out['c_exec_at_actor'],
                                  dtype=torch.float32, device=env.device)
-        self._s2_c_request = torch.as_tensor(out['c_request'], dtype=torch.float32,
-                                             device=env.device)
-        self._s2_c_exec = torch.as_tensor(out['c_exec'], dtype=torch.float32,
-                                          device=env.device)
         phase_names = list(out['phase'])
         top_now = torch.as_tensor(out['top_event'], dtype=torch.bool,
                                   device=env.device)
         success_now = torch.as_tensor(out['success_event'], dtype=torch.bool,
                                       device=env.device)
-        self._s2_top_event = top_now
         # air-time accumulated from filtered contacts (reward-only state)
         self._s2_contacted |= contact
         landing = contact & ~self._s2_prev_contact & self._s2_contacted & (self._s2_air_time > 0)

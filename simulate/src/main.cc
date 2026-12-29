@@ -331,9 +331,6 @@ namespace
     std::chrono::time_point<mj::Simulate::Clock> syncCPU;
     mjtNum syncSim = 0;
 
-    // ChannelFactory::Instance()->Init(0);
-    // UnitreeDds ud(d);
-
     // run until asked to exit
     while (!sim.exitrequest.load())
     {
@@ -693,5 +690,4 @@ int main(int argc, char **argv)
   physicsthreadhandle.join();
 
   pthread_exit(NULL);
-  return 0;
 }

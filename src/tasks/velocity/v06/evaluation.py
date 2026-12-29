@@ -217,7 +217,6 @@ def make_cases(phase, substage, kind, seed, round=None, tile_id=None):
                   else speed.gate_speeds(phase))
         profile_phase = 'R' if kind == 'test' else phase
     per_speed = speed.speed_episode_count(kind, phase)
-    episodes = per_speed
     target = target_tile(phase, substage, kind, tile_id)
     target_lesson = str(spec.terrain_spec(target).lesson_id)
     profile = spawn_profile(profile_phase, kind)

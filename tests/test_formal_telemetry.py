@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from src.tasks.velocity.v02_formal.telemetry import Telemetry,MonitoringBlocked,aggregate_updates,evaluation_metrics,finite_metrics
+from src.tasks.velocity.v02_formal.telemetry import Telemetry,MonitoringBlocked,aggregate_updates,finite_metrics
 
 def train_manifest(directory):
     from src.tasks.velocity.v02_formal.spec import TASK,PROTOCOL_ID,CODE_VERSION,INIT_SHA256
@@ -542,7 +542,7 @@ class CurriculumSnapshotTests(unittest.TestCase):
     def test_missing_budget_retains_labelled_same_stage_snapshot_not_fallback(self):
         with tempfile.TemporaryDirectory() as path:
             t,b,clock,w,c=self.fixture(path);self.paid(c,200);start=self.progress(c);self.joint(c);self.budget(w,c)
-            p=t.worker_progress(w,start);(w/'budget.json').unlink();self.paid(c,1);self.row(t,w,c)
+            t.worker_progress(w,start);(w/'budget.json').unlink();self.paid(c,1);self.row(t,w,c)
             p=t.worker_progress(w,start)
             self.assertEqual(p['curriculum/consecutive_passes'],1)
             self.assertEqual(p['curriculum/snapshot_as_of_iteration'],200)
@@ -571,7 +571,6 @@ class CurriculumSnapshotTests(unittest.TestCase):
             self.assertNotIn('curriculum/consecutive_passes',p)
     def test_stale_or_rewritten_gate_history_cannot_replace_verified_snapshot(self):
         import copy
-        from src.tasks.velocity.v02_formal.runner import Curriculum
         with tempfile.TemporaryDirectory() as path:
             t,b,clock,w,c=self.fixture(path);self.paid(c,200);before=copy.deepcopy(c);start=self.progress(c)
             self.joint(c);self.budget(w,c);p=t.worker_progress(w,start)

@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import a2_v07_bootstrap
 a2_v07_bootstrap.activate(ROOT)
-from src.tasks.velocity.v09 import s2_course, s2_spec, s2_train, s2_train_env
+from src.tasks.velocity.v09 import s2_course, s2_train, s2_train_env
 
 
 def test_s2_2_course_config_and_budget():

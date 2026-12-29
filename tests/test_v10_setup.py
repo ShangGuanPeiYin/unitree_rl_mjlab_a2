@@ -1,8 +1,5 @@
 """Transition protocol tests run entirely on CPU; no small GPU trial."""
-import json
 from types import SimpleNamespace
-from unittest.mock import patch
-import numpy as np
 import pytest
 import torch
 from torch import nn

@@ -27,8 +27,7 @@ from src.tasks.velocity.v05 import recovery, runner as v05_runner
 from src.tasks.velocity.v05.recovery import (AttemptLedger, preload_checkpoint, task_key,
                                              learning_state, updated_curriculum)
 from src.tasks.velocity.v05.runner import (COLLAPSE_CONSECUTIVE, Curriculum,
-                                           DiagnosticEvidenceError, EvaluationError,
-                                           PilotLedgerConflict, V05Runner,
+                                           DiagnosticEvidenceError, PilotLedgerConflict, V05Runner,
                                            diagnostic_decision)
 from src.tasks.velocity.v05 import spec
 

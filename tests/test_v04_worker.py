@@ -7,7 +7,6 @@ a simulator, CUDA context, W&B session or network connection.
 """
 from __future__ import annotations
 
-import argparse
 from contextlib import redirect_stderr
 import importlib.util
 import io

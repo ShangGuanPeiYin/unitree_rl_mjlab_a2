@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 from . import cases,spec
-from .checkpoint import atomic_json,sha256,BudgetLedger
+from .checkpoint import atomic_json,sha256
 from .identity import code_fingerprint
 from .teachers import teacher_identity
 from .dynamic_execution import DynamicOrchestrator,build_execution_profile,validate_execution_profile,fresh_sources
@@ -148,7 +148,7 @@ class SetupOrchestrator(DynamicOrchestrator):
         self.state['resource_status']='monitoring_only'
 
     def teacher_admission(self):
-        evidence=validate_extension(self.profile['document'])
+        validate_extension(self.profile['document'])
         extension = self.profile['document']['transition']
         certificate = extension['certificate']
         row = validate_certificate(certificate, grading_migration=extension.get('grading_migration'))

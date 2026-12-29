@@ -7,7 +7,6 @@ agent-A reward computer wiring and the pre-reset terminal snapshots.
 import json
 import math
 
-import numpy as np
 import pytest
 import torch
 
@@ -124,7 +123,6 @@ def test_set_schedule_resets_only_affected_environments(env):
     # Same phase/substage/roles, one tile change -> exactly that env resets.
     changed = list(tiles)
     target = next(index for index, role in enumerate(env.roles) if role == 'easy')
-    other = next(index for index, role in enumerate(env.roles) if role == 'near')
     changed[target] = spec.tile_id_for('H03')
     schedule = _schedule(env, phase='L', substage='L40',
                          frontier=spec.tile_id_for('L40'), tiles=changed)

@@ -8,18 +8,12 @@ GPU/device discipline.  It never starts training or updates a weight.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import json
-import math
 from pathlib import Path
 import secrets
 import time
 
-import numpy as np
-
-from . import s2_env, s2_spec
-from .cases import canonical_json, sha256
+from . import s2_env
 
 GPU_PEAK_MIB = 7168
 
@@ -120,17 +114,6 @@ class ReservationGate:
                 reason=f"S2.0 batch unused reservation {batch['branch']}")
         return dict(committed=actual, released=unused, actual_samples=actual,
                     waiting_padding=0)
-
-
-def _write_jsonl(path, rows):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        raise FileExistsError(f'refusing to overwrite evidence {path}')
-    with path.open('x', encoding='utf-8') as handle:
-        for row in rows:
-            handle.write(canonical_json(row) + '\n')
-    return sha256([row for row in rows])
 
 
 class S2ExecutionDriver:

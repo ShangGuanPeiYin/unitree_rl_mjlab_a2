@@ -82,7 +82,7 @@ def test_query_matches_mj_ray_on_all_22_tiles(build):
     for tile in build.specs:
         tid = int(tile.tile_id)
         ox, oy, _ = (float(v) for v in tile.frame_origin_world)
-        n, h, d = int(tile.N), float(tile.h), float(tile.step_depth)
+        n, d = int(tile.N), float(tile.step_depth)
         xs = [-1.5, -0.5, -0.05]
         if n == 0:
             xs += [0.5, 10.0, 21.5]

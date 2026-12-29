@@ -1,5 +1,4 @@
 """Q009 disposable parent/child boundaries; CPU models and synthetic states only."""
-from copy import deepcopy
 import hashlib
 from pathlib import Path
 import random

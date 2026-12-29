@@ -355,7 +355,6 @@ class AdvanceOrderTests(unittest.TestCase):
         # (measured: same-order replays differ by ~1e-9 after a few steps), so this
         # freezes the exact inputs of one real control sample and feeds them to
         # fresh state machines in both orders.  Outputs must be bit-identical.
-        from src.tasks.velocity.v05.env import TaskState
         from src.tasks.velocity.v05.rewards import (FootfallState, StallState,
                                                     SwingClearanceState)
         for stage in ('F0', 'P1', 'S1'):
@@ -596,7 +595,6 @@ class FailureParityTests(unittest.TestCase):
         try:
             obs, _ = env.reset()
             before_command = env.command[0].detach().clone()
-            before_qpos = env.sim.data.qpos.detach().clone()
             state = env.robot.data.default_root_state.clone()
             state[:, 3] = math.cos(math.pi / 4)
             state[:, 4] = math.sin(math.pi / 4)
@@ -861,7 +859,6 @@ class Q002InitFirstStepTests(unittest.TestCase):
     """Q002 4.2(i): common reset observations identical and first step <= 1e-6."""
 
     def test_reset_observations_identical_and_first_step_within_1em6(self):
-        import json
         from src.tasks.velocity.v04.env import V04Env
         rows = []
         for seed in Q001_SEEDS:
@@ -1060,7 +1057,6 @@ class Q002FlagsFinitenessTests(unittest.TestCase):
     """
 
     def test_full_tensor_finiteness_and_flags_over_80_steps(self):
-        import json
         from src.tasks.velocity.v04.env import V04Env
         summaries = []
         for seed in Q001_SEEDS:

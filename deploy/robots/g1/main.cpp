@@ -16,7 +16,6 @@ void init_fsm_state()
     {
         spdlog::critical("The other process is using the lowcmd channel, please close it first.");
         unitree::robot::go2::shutdown();
-        // exit(0);
     }
     FSMState::lowcmd = std::make_unique<LowCmd_t>();
     FSMState::lowstate = std::make_shared<LowState_t>();
@@ -56,7 +55,5 @@ int main(int argc, char** argv)
     {
         sleep(1);
     }
-    
-    return 0;
 }
 

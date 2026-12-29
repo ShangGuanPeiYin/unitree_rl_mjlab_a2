@@ -13,9 +13,9 @@ from a2_v07_bootstrap import activate
 activate(ROOT)
 from src.tasks.velocity.v09 import spec
 from src.tasks.velocity.v09.budget import AppendOnlyLedger
-from src.tasks.velocity.v09.cases import load_manifest, canonical_json
+from src.tasks.velocity.v09.cases import load_manifest
 from src.tasks.velocity.v09.resources import (
-    EVAL_ENVS, EVAL_STEPS, RealProbeCandidate, WholeCardMonitor,
+    EVAL_ENVS, RealProbeCandidate, WholeCardMonitor,
     load_calibration, run_resource_probe, resource_assessment_cases,
 )
 

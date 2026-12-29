@@ -19,8 +19,6 @@ Eigen::Quaternionf robot_quat_w(isaaclab::ManagerBasedRLEnv* env)
         * Eigen::AngleAxisf(motors[12].q(), Eigen::Vector3f::UnitZ()) \
         * Eigen::AngleAxisf(motors[13].q(), Eigen::Vector3f::UnitX()) \
         * Eigen::AngleAxisf(motors[14].q(), Eigen::Vector3f::UnitY());
-
-//    return root_quat;
     return torso_quat;
 }
 
@@ -32,8 +30,6 @@ Eigen::Quaternionf motion_anchor_quat_w(std::shared_ptr<State_Mimic::MotionLoade
         * Eigen::AngleAxisf(joint_pos[12], Eigen::Vector3f::UnitZ()) \
         * Eigen::AngleAxisf(joint_pos[13], Eigen::Vector3f::UnitX()) \
         * Eigen::AngleAxisf(joint_pos[14], Eigen::Vector3f::UnitY());
-
-//    return root_quat;
     return torso_quat;
 }
 
@@ -63,7 +59,6 @@ REGISTER_OBSERVATION(motion_command)
 REGISTER_OBSERVATION(motion_anchor_ori_b)
 {
     auto loader = State_Mimic::motion;
-    std::vector<float> out;
 
     auto real_quat_w = robot_quat_w(env);
     auto ref_quat_w  = motion_anchor_quat_w(loader);
@@ -120,7 +115,6 @@ State_Mimic::State_Mimic(int state_mode, std::string state_string)
     );
     env->alg = std::make_unique<isaaclab::OrtRunner>(policy_dir / "exported" / "policy.onnx");
 
-    const auto & joy = FSMState::lowstate->joystick;
     this->registered_checks.emplace_back(
         std::make_pair(
             [&]()->bool{ return (env->episode_length * env->step_dt) > time_range_[1]; }, // time out

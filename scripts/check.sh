@@ -7,10 +7,6 @@ export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1
 case "${1:-quick}" in
   push-check)
     branch=$(git symbolic-ref --quiet --short HEAD) || { echo "Detached HEAD" >&2; exit 1; }
-    expected=""
-    if [[ -n "$expected" && "$branch" != "$expected" ]]; then
-      echo "Wrong branch" >&2; exit 1
-    fi
     remote=$(git remote get-url --push --all origin)
     case "$remote" in
       git@github.com:ShangGuanPeiYin/unitree_rl_mjlab_a2|git@github.com:ShangGuanPeiYin/unitree_rl_mjlab_a2.git|https://github.com/ShangGuanPeiYin/unitree_rl_mjlab_a2|https://github.com/ShangGuanPeiYin/unitree_rl_mjlab_a2.git) ;;

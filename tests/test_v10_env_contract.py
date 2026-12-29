@@ -1,4 +1,3 @@
-import math
 import pytest
 import torch
 from src.tasks.velocity.v10.geometry import Terrain, primitives, query_local, safe_top, route_height, corridor, terrain_from_case

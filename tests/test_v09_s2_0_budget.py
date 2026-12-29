@@ -40,8 +40,6 @@ def test_new_s2_diag_freeze_uses_frozen_artifact_and_preserves_old(manifest):
     assert old['manifest_sha256'] == (
         '5efda5abc35ad714dcf163b1648e2ac4ceac24edc12852889ee6cd3d3739acdf')
     assert manifest['supersedes']['manifest_sha256'] == old['manifest_sha256']
-    run_plan = s2_cases.load_frozen_manifest(CASES / 'S2_DIAG_run_plan.json', ROOT) \
-        if False else None
     # The run plan has its own validator; check the frozen bytes directly.
     import json
     plan_doc = json.loads((CASES / 'S2_DIAG_run_plan.json').read_text())

@@ -981,7 +981,7 @@ class PilotModeTests(TempCase):
     def test_formal_p1_two_passes_still_require_the_transition(self):
         rig = Rig(self.tmp, mode='formal', num_envs=2)
         rig.charge(1)
-        sha = rig.checkpoint(deep=False)[1]
+        rig.checkpoint(deep=False)
         rig.gate()
         rig.gate()
         self.assertEqual(rig.ledger.pending_transition['from_stage'], 'F0')

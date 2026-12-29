@@ -1,6 +1,5 @@
 """CPU synthetic helper tests only; these never satisfy real-observation V7."""
 import ast
-import copy
 import importlib.util
 import json
 import contextlib

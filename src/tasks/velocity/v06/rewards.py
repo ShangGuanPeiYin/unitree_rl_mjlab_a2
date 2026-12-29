@@ -170,7 +170,7 @@ def base_height_rate(base_height_above_surface, *, target=BASE_HEIGHT_TARGET):
 
 def action_rate_rate(action, previous_action):
     """``sum((a_t - a_(t-1))^2)`` (SDS 3.2)."""
-    b = _batch(_require_float(action, 'action'), 'action')
+    _batch(_require_float(action, 'action'), 'action')
     _require_float(previous_action, 'previous_action', tuple(action.shape))
     _share_device([action, previous_action], 'action_rate inputs')
     return (action - previous_action).square().sum(-1)
@@ -178,7 +178,7 @@ def action_rate_rate(action, previous_action):
 
 def similar_to_default_rate(q, q_default=None):
     """``sum(abs(q - q0))`` with the existing A2 default pose (SDS 3.2)."""
-    b = _batch(_require_float(q, 'q'), 'q')
+    _batch(_require_float(q, 'q'), 'q')
     if q.ndim != 2:
         raise ValueError('q must be [batch, joints]')
     if q_default is None:
@@ -191,7 +191,7 @@ def similar_to_default_rate(q, q_default=None):
 def dof_acc_rate(qdot, previous_qdot, *, dt=CONTROL_DT):
     """``sum(((qdot_t - qdot_(t-1))/dt)^2)`` (SDS 3.2)."""
     dt = _validate_dt(dt)
-    b = _batch(_require_float(qdot, 'qdot'), 'qdot')
+    _batch(_require_float(qdot, 'qdot'), 'qdot')
     if qdot.ndim != 2:
         raise ValueError('qdot must be [batch, joints]')
     _require_float(previous_qdot, 'previous_qdot', tuple(qdot.shape))
@@ -201,7 +201,7 @@ def dof_acc_rate(qdot, previous_qdot, *, dt=CONTROL_DT):
 
 def dof_vel_rate(qdot):
     """``sum(qdot^2)`` (SDS 3.2)."""
-    b = _batch(_require_float(qdot, 'qdot'), 'qdot')
+    _batch(_require_float(qdot, 'qdot'), 'qdot')
     if qdot.ndim != 2:
         raise ValueError('qdot must be [batch, joints]')
     return qdot.square().sum(-1)
@@ -255,7 +255,7 @@ def foot_clearance_rate(foot_position_world, foot_velocity_world, foot_surface_h
 
 def joint_tracking_rate(q_target_executed, q):
     """``sum((q_target_executed - q)^2)``: the target actually executed (SDS 3.2)."""
-    b = _batch(_require_float(q_target_executed, 'q_target_executed'), 'q_target_executed')
+    _batch(_require_float(q_target_executed, 'q_target_executed'), 'q_target_executed')
     if q_target_executed.ndim != 2:
         raise ValueError('q_target_executed must be [batch, joints]')
     _require_float(q, 'q', tuple(q_target_executed.shape))

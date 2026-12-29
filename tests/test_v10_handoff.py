@@ -1,5 +1,4 @@
 """CPU-only explicit handoff: real state/Adam/checkpoints, virtual sample ledger."""
-import copy
 import json
 from pathlib import Path
 import pytest

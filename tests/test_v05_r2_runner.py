@@ -887,8 +887,7 @@ class ResumeTests(RunnerTestCase):
         fixture = make_fixture(self.root, mode='pilot')
         runner = fixture['runner']
         runner.reset_episode()
-        record_sha = runner.save_checkpoint('unit')
-        record = fixture['ledger'].checkpoints[-1]
+        runner.save_checkpoint('unit')
         with self.assertRaises(ValueError):
             recovery.audit_budget(learning_state(2501, num_envs=8),
                                   fixture['ledger'].curriculum, mode='pilot')

@@ -1,7 +1,5 @@
 """Unitree Go2 velocity environment configurations."""
 
-from typing import Literal
-
 from src.assets.robots import (
   get_go2_robot_cfg,
 )
@@ -15,8 +13,6 @@ from mjlab.tasks.velocity import mdp
 from mjlab.tasks.velocity.mdp import UniformVelocityCommandCfg
 
 from src.tasks.velocity.velocity_env_cfg import make_velocity_env_cfg
-
-TerrainType = Literal["rough", "obstacles"]
 
 
 def unitree_go2_rough_env_cfg(

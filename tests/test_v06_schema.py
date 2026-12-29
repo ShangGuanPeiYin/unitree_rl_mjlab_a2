@@ -16,7 +16,6 @@ import pytest  # noqa: E402
 import torch  # noqa: E402
 
 from src.tasks.velocity.v06 import model as model_module  # noqa: E402
-from src.tasks.velocity.v06 import ppo as ppo_module  # noqa: E402
 from src.tasks.velocity.v06 import recovery as target  # noqa: E402
 from src.tasks.velocity.v06 import spec  # noqa: E402
 

@@ -181,15 +181,6 @@ def run_dual_inference(rows, plane_rows, *, policy):
                 real_repeat=np.asarray(aa_all), plane_repeat=np.asarray(bb_all))
 
 
-def _stage_rows(rows, activation):
-    if activation is None:
-        return STAGE_NOT_TRIGGERED, rows
-    pre = [r for r in rows if int(r['step']) < int(activation)]
-    act = [r for r in rows if int(r['step']) == int(activation)]
-    post = [r for r in rows if int(r['step']) > int(activation)]
-    return None, dict(pre=pre, activation=act, post=post)
-
-
 def build_stage_report(rows, actions, activation):
     """Aggregate action differences by Q031 stage."""
     real, plane, repeat = actions['real'], actions['plane'], actions['real_repeat']

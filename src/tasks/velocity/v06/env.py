@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Sequence
 
 import numpy as np
 import torch
@@ -409,9 +408,6 @@ class V06Env(ManagerBasedRlEnv):
     def _parameters(self):
         return (self.tile_N[self.tile_ids], self.tile_h[self.tile_ids],
                 self.tile_d[self.tile_ids])
-
-    def _tile_parameters(self):
-        return events.tile_parameters(self.tile_ids)
 
     # ----------------------------------------------------------------- reset
     def _rng_state_sha256(self):
@@ -1002,7 +998,6 @@ class V06Env(ManagerBasedRlEnv):
     def _episode_records(self, state, done):
         if not bool(done.any()):
             return []
-        data = self.robot.data
         count = self.episode_length_buf.clamp_min(1).to(torch.float32)
         scores = self._tracking_score()
         records = []

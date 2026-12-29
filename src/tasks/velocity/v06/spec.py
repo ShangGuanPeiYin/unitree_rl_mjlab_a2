@@ -41,7 +41,7 @@ import json
 import math
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Mapping
 
 # --------------------------------------------------------------- identities
 CODE_VERSION = '0.6.0'

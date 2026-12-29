@@ -5,7 +5,7 @@ import shutil
 import pytest
 from src.tasks.velocity.v10 import spec
 from src.tasks.velocity.v10.resource_a1 import (
-    A1_PROTOCOL,A1_STACK_SAMPLES,A1_TOTAL_SAMPLES,OLD_BASELINE_DIR,
+    A1_STACK_SAMPLES,A1_TOTAL_SAMPLES,OLD_BASELINE_DIR,
     verify_old_evidence,build_a1_contract_template,validate_a1_contract,
 )
 

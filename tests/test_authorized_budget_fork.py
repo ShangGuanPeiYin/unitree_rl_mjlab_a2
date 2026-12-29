@@ -142,7 +142,7 @@ class ForkTests(unittest.TestCase):
         self.assertEqual((original/'events.jsonl').read_bytes(),before)
 
     def test_actual_evaluate_runtime_components_use_model_identity_and_raw_budget_binding(self):
-        from test_v03_evaluation import RuntimeEvaluationTests,RuntimeFakeModel,RuntimeFakeMonitor
+        from test_v03_evaluation import RuntimeEvaluationTests,RuntimeFakeMonitor
         harness=RuntimeEvaluationTests();harness.setUp()
         api,args,state,components,calls=harness.runtime(self.root)
         c=self.cursor()

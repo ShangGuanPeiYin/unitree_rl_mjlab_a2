@@ -178,13 +178,6 @@ class Rig:
         self.foot_w[env, foot, 2] = z
         self.foot_b[env, foot, 2] = bz
 
-    def land(self, env=0, foot=0, step=1, frames=2, x=None, y=.1):
-        last = None
-        for _ in range(frames):
-            self.support(env, foot, step, x=x, y=y)
-            last = self.step()
-        return last
-
 
 class SwingTests(unittest.TestCase):
     def assertPaid(self, value, expected, delta=1e-6):
@@ -281,7 +274,7 @@ class SwingTests(unittest.TestCase):
         ready.lift(0, 0, x=-.1)
         ready.step()
         ready.support(0, 0, 0)
-        result = ready.step()
+        ready.step()
         self.assertFalse(bool(rig.state.ready[0, 0]))
         ready.lift(0, 0, x=-.1)
         ready.step()

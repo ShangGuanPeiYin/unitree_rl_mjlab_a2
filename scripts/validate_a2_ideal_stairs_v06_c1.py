@@ -244,7 +244,7 @@ def main(argv=None):
     orchestration.acquire_single_worker(args.device,path=registry)
     started=time.time()
     try:
-        result=run_stage(args.stage,output,args.device)
+        run_stage(args.stage,output,args.device)
         if recovery.digest(spec.source_hashes())!=plan['source_closure_sha256']:
             raise RuntimeError('source closure changed during engineering')
         evidence=dict(plan=plan,started=started,finished=time.time(),pre_resources=pre,

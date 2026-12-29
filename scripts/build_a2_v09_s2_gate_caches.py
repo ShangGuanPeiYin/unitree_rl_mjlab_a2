@@ -84,7 +84,6 @@ def main(argv=None):
         peak_limit_mib=7168, obligation_id=obligation,
         physics_started=False, ledger_written=False)
     if args.dry_run:
-        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         out = args.output_dir
         out.mkdir(parents=True, exist_ok=True)
         path = out / f'{args.cache_kind}_{args.suite}_plan.json'

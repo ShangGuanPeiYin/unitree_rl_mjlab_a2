@@ -1,5 +1,4 @@
 """Q4 CPU-only lifecycle checks; no CUDA context or physics execution."""
-import copy
 import hashlib
 from pathlib import Path
 import pytest

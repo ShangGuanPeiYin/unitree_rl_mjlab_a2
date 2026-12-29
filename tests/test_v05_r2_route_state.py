@@ -15,12 +15,11 @@ flat spawn, per-tile routing) lives in ``tests/test_v05_r2_environment.py``.
 """
 import math
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
 from src.tasks.velocity.v05_r2 import spec
-from src.tasks.velocity.v05_r2 import speed as speed_module
 from src.tasks.velocity.v05_r2.env import (ROUTE_LATERAL_SATURATION_M,
                                            _check_translation_only_atlas,
                                            route_components, route_error_vector,

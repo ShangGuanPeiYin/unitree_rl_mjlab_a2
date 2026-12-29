@@ -167,7 +167,7 @@ def test_failed_confirmation_at_cap_requires_planning():
     schedule = main_schedule()
     history(schedule, 6)
     schedule.spent['main'] = schedule.effective_cap
-    first = schedule.start_gate('a' * 64)
+    schedule.start_gate('a' * 64)
     schedule.finish_gate(candidate_sha256='a' * 64, passed=True,
                          engineering_valid=True, report_sha256='1' * 64)
     schedule.start_gate('a' * 64)

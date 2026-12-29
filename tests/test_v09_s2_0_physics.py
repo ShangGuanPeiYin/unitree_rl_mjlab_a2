@@ -67,8 +67,8 @@ def test_plane_branch_trigger_and_s_minus_t():
 def test_branch_prefix_is_identical_before_intervention():
     real = make_env('stairs_walk', branch='real', steps=40)
     plane = make_env('stairs_walk', branch='plane_diagnostic', steps=40)
-    obs_r = real.reset()
-    obs_p = plane.reset()
+    real.reset()
+    plane.reset()
     actions = np.zeros(12, dtype=np.float32)
     for step in range(30):
         _, done_r, _ = real.step(actions)

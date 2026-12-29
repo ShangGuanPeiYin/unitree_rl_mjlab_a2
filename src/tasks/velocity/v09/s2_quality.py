@@ -422,13 +422,6 @@ class S2Quality:
         self.latched_reason[mask] = reason
         self.latched_step[mask] = np.asarray(step)[mask]
 
-    def _latch_one(self, env, reason, step):
-        if self.latched[env]:
-            return
-        self.latched[env] = True
-        self.latched_reason[env] = reason
-        self.latched_step[env] = int(step)
-
     # ----------------------------------------------------------------- update
     def update(self, *, local_x, local_y=None, pitch_deg, roll_deg,
                horizontal_speed, v_heading, c_exec, c_request=None,
@@ -632,7 +625,6 @@ class S2Quality:
                         np.where(stairs, distance, local_x - self.spawn_x))
 
     def _endpoint(self, local_x):
-        self._current_x = np.asarray(local_x, dtype=np.float64)
         endpoint = np.zeros(self.num_envs, dtype=bool)
         endpoint |= (self.task == 'flat_walk') & (
             self.step >= self.flat_walk_steps)

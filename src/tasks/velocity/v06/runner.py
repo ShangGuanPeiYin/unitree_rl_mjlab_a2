@@ -275,23 +275,6 @@ class V06Runner:
         self.substage = state.get('substage')
         return state
 
-    def _feed_gate(self, passed, update):
-        """Hand the gate outcome to the curriculum manager (no local rule copy)."""
-        for name in ('record_gate', 'note_gate', 'observe_gate'):
-            hook = getattr(self.curriculum, name, None)
-            if callable(hook):
-                try:
-                    parameters = inspect.signature(hook).parameters
-                except (TypeError, ValueError):
-                    parameters = {}
-                payload = dict(passed=bool(passed), update=int(update), kind='gate')
-                if 'phase' in parameters:
-                    payload['phase'] = self.phase
-                if 'substage' in parameters:
-                    payload['substage'] = self.substage
-                return hook(**payload)
-        return None
-
     def _feed_retention(self, kind, failed_cases, passed, *, update=None):
         for name in ('record_retention', 'note_retention', 'observe_retention'):
             hook = getattr(self.curriculum, name, None)
@@ -1200,7 +1183,7 @@ class V06Runner:
                 and self.update % int(speed.DIAGNOSTIC_INTERVAL) == 0)
 
     def _retention_due(self):
-        state = self._curriculum_state()
+        self._curriculum_state()
         hook = getattr(self.curriculum, 'retention_due', None)
         due = None
         if callable(hook):
@@ -2186,84 +2169,6 @@ def spec_recipe():
 def spec_recipe_config():
     from . import spec
     return spec.recipe_config()
-
-
-def _same_case_scalar(left, right):
-    """Exact-enough equality for the per-case scalar cross-check."""
-    if isinstance(left, bool) or isinstance(right, bool):
-        return bool(left) == bool(right)
-    if isinstance(left, str) or isinstance(right, str):
-        return str(left) == str(right)
-    try:
-        first, second = float(left), float(right)
-    except (TypeError, ValueError):
-        return left == right
-    if math.isnan(first) or math.isnan(second):
-        return math.isnan(first) and math.isnan(second)
-    return abs(first - second) <= 1e-9
-
-
-def _case_scalar(value, label, key):
-    """One case's scalar: an env-0 value is never allowed to stand for the batch.
-
-    The evaluation copies one case to every environment, so a per-environment
-    tensor/list must be constant across the batch; a disagreement is an
-    evaluation error.  Episode records and ``diagnostics_cases()`` rows are
-    already per-case scalars.
-    """
-    if value is None:
-        return None
-    if torch.is_tensor(value):
-        flat = value.detach().reshape(-1)
-        if flat.numel() == 0:
-            raise evaluation_module.EvaluationError(f'{label}[{key!r}] is empty')
-        if flat.dtype == torch.bool:
-            values = [bool(item) for item in flat.tolist()]
-        elif flat.dtype.is_floating_point:
-            values = [float(item) for item in flat.tolist()]
-        else:
-            values = [int(item) for item in flat.tolist()]
-        first = values[0]
-        if not all(_same_case_scalar(first, item) for item in values[1:]):
-            raise evaluation_module.EvaluationError(
-                f'{label}[{key!r}] differs across the evaluation batch; a case must be '
-                'copied to every environment with one identical value')
-        return first
-    if isinstance(value, (list, tuple)):
-        if not value:
-            raise evaluation_module.EvaluationError(f'{label}[{key!r}] is empty')
-        first = value[0]
-        if not all(_same_case_scalar(first, item) for item in value[1:]):
-            raise evaluation_module.EvaluationError(
-                f'{label}[{key!r}] differs across the evaluation batch')
-        return _case_scalar(first, label, key)
-    if isinstance(value, (bool, int, float, str)):
-        return value
-    raise evaluation_module.EvaluationError(
-        f'{label}[{key!r}] has unsupported type {type(value).__name__}')
-
-
-def _case_field(key, sources, *, aliases=()):
-    """First non-null scalar for ``key``/aliases, cross-checked across all sources."""
-    keys = (key,) + tuple(aliases)
-    found = []
-    for label, container in sources:
-        if not isinstance(container, dict):
-            continue
-        for candidate in keys:
-            if container.get(candidate) is not None:
-                found.append((f'{label}[{candidate!r}]',
-                              _case_scalar(container[candidate], label, candidate)))
-                break
-    if not found:
-        return None
-    first_label, first = found[0]
-    for label, value in found[1:]:
-        if not _same_case_scalar(first, value):
-            raise evaluation_module.EvaluationError(
-                f'case evidence {key!r} disagrees: {first_label}={first!r} vs '
-                f'{label}={value!r}')
-    return first
 
 
 def _env_scalar(value, label, key, index=None):

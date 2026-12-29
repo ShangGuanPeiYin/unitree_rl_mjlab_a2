@@ -4,7 +4,6 @@ A targeted measurement is never relabelled as a fresh twenty-measurement probe.
 This CPU parent retains original evidence and serializes isolated GPU children.
 """
 import ast
-import copy
 import hashlib
 import json
 from pathlib import Path
@@ -12,7 +11,7 @@ import subprocess
 import sys
 from . import spec
 from .identity import code_fingerprint
-from .probe_budget import GlobalProbeBudget,ProbeBudgetInsufficient,streaming_sha256
+from .probe_budget import GlobalProbeBudget,streaming_sha256
 
 A1_PROTOCOL='A1-targeted-resource-v1'
 A1_STACK_SAMPLES=5*1024*48
@@ -329,7 +328,7 @@ def run_a1_probes(*,output_dir,linkage_contract,device='cuda:0',global_probe_led
         if protocol==A1_V2_PROTOCOL:
             selection.update(startup_headroom_path=str(Path(startup_headroom).resolve()),startup_headroom_sha256=streaming_sha256(startup_headroom),failed_context=_failed_context())
         if passed:
-            certificate=make_linkage_certificate(link,selection,out)
+            make_linkage_certificate(link,selection,out)
             selection.update(resource_linkage_certificate_path=str(out/'resource_linkage_certificate.json'),resource_linkage_certificate_sha256=streaming_sha256(out/'resource_linkage_certificate.json'))
         _write(out/'selection.json',selection);return selection
     except BaseException:

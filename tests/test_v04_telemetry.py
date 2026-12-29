@@ -4,7 +4,6 @@ No SDK run, network request or GPU is created.  The real W&B constructor is
 replaced at its documented boundary; local queue state is never called remote
 ACK.
 """
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -200,7 +199,7 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn('foothold', PANELS)
 
     def test_report_title_is_v04_sds_1_1_and_eight_group_readback(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory():
             reports = types.ModuleType('wandb_workspaces.reports.v2')
 
             class H1:

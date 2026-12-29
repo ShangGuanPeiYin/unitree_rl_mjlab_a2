@@ -1,6 +1,5 @@
 """Fixed A1 diagnostics are bounded subsets, never substitute formal admission."""
 import importlib
-import math
 
 
 def test_fixed_diagnostic_has_112_original_cases_and_exact_bound():

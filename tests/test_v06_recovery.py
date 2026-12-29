@@ -207,9 +207,6 @@ def test_stopped_checkpoint_is_refused_for_resume(tmp_path):
     torch.save(state, path)
     with pytest.raises(target.RecoveryBlocked):
         target.preload_checkpoint(path, mode='resume')
-    from src.tasks.velocity.v06 import runner as runner_module
-    runner_like = runner_module.V06Runner
-    assert 'resume'  # the runner raises the same RecoveryBlocked in load()
 
 def test_unknown_state_names_are_foreign():
     state = make_state()

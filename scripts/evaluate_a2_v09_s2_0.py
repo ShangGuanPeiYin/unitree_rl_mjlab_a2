@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
-from src.tasks.velocity.v09 import s2_cases, s2_env, s2_state, s2_terrain
+from src.tasks.velocity.v09 import s2_cases, s2_env
 from src.tasks.velocity.v09.cases import canonical_json, sha256
 
 BRANCHES = {'real': ('real',), 'plane_ablation': ('plane_diagnostic',),

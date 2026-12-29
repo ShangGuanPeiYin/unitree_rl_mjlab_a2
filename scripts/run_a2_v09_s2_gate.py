@@ -146,7 +146,6 @@ def _quality_from_trace(trace, metrics, *, case):
     pitch = np.asarray(trace['pitch'][start:end + 1], dtype=float) * 180.0 / math.pi
     speed = np.asarray(trace['velocity_route'][start:end + 1], dtype=float)
     command = np.asarray(trace['c_exec'][start:end + 1], dtype=float)
-    contact = np.asarray(trace['foot_contact'][start:end + 1], dtype=bool)
     nonfoot = bool(np.asarray(trace.get('nonfoot_contact',
                                        np.zeros(len(trace['step']), bool)))[
         start:end + 1].any())

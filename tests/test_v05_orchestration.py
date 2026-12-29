@@ -23,7 +23,6 @@ import torch
 
 from src.tasks.velocity.v05 import orchestration as o
 from src.tasks.velocity.v05 import recovery, spec
-from src.tasks.velocity.v05.runner import Curriculum
 
 
 def digest(text):
@@ -547,7 +546,6 @@ def synthetic_pilot_checkpoint(root, *, seed, f0=200, p1=500,
 
 class SupervisorTrialTests(unittest.TestCase):
     def setUp(self):
-        from unittest.mock import patch as _patch
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -827,7 +825,7 @@ class ResumeRunTests(unittest.TestCase):
         target = supervisor.out / 'pilot_seed42'
         target.mkdir()
         ledger, path, digest_value = seed_trial_ledger(target, mode='pilot', seed=42)
-        boundary = supervisor.select_resume_boundary('pilot', 42)
+        supervisor.select_resume_boundary('pilot', 42)
         path.unlink()
         with self.assertRaises(o.RecoveryBlocked):
             supervisor.select_resume_boundary('pilot', 42)

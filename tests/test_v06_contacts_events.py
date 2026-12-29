@@ -6,10 +6,9 @@ assert the exact SDS 6.2 conditions, the failure-priority rule and the
 """
 import math
 
-import pytest
 import torch
 
-from src.tasks.velocity.v06 import events, spec, terrain
+from src.tasks.velocity.v06 import events, spec
 from src.tasks.velocity.v06.contacts import ContactState, SUPPORT_FORCE_GT
 
 
@@ -86,15 +85,12 @@ def _success_fixture(tile_id, batch=1):
 
 
 def _evaluate(fixture, *, steps, local, feet_local, roll=None, pitch=None,
-              body_x=None, local_y=None, failure_override=None,
               tile_id=None, body_force=None):
     tile_id = fixture['tile'].tile_id if tile_id is None else tile_id
-    tile = spec.terrain_spec(tile_id)
     batch = local.shape[0]
     device = local.device
     roll = torch.zeros(batch) if roll is None else roll
     pitch = torch.zeros(batch) if pitch is None else pitch
-    body_x = local[:, 0] if body_x is None else body_x
     top_forces = fixture['top_forces']
     geom_tile = fixture['geom_tile'].to(device)
     geom_step = fixture['geom_step'].to(device)
@@ -191,8 +187,6 @@ def test_failure_masks_are_separate_and_failure_priority():
     local[:, 0] = n * d + 0.9
     local[:, 1] = 0.0
     local[:, 2] = n * h
-    body_force = torch.zeros(batch, 1, 3)
-    nonfoot = torch.zeros(batch, 1)
     cases = {
         'side': dict(local=local.clone()),
         'bounds': dict(local=local.clone()),
@@ -307,7 +301,6 @@ def test_timeout_is_truncation_not_failure_and_uses_current_depth():
 
 def test_first_step_contact_is_detected_on_tread_one_only():
     tile_id = spec.tile_id_for('D20')
-    tile = spec.terrain_spec(tile_id)
     geom_tile = torch.tensor([tile_id, tile_id])
     geom_step = torch.tensor([1, 2])
     top = torch.zeros(1, 4, 2)
@@ -322,7 +315,6 @@ def test_first_step_contact_is_detected_on_tread_one_only():
 
 def _fall_state(tile_id, local, *, batch=1):
     """Evaluate one control sample at ``local`` with no other failure source."""
-    tile = spec.terrain_spec(tile_id)
     fixture = _success_fixture(tile_id, batch=batch)
     fixture['top_forces'] = torch.zeros(batch, 4, 2)
     local_t = torch.as_tensor(local, dtype=torch.float32).reshape(batch, 3)

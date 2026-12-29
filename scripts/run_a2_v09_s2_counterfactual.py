@@ -5,13 +5,11 @@ import json
 from pathlib import Path
 import sys
 
-import torch
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
-from src.tasks.velocity.v09 import s2_counterfactual, s2_physics, s2_spec
+from src.tasks.velocity.v09 import s2_counterfactual, s2_physics
 
 
 def main(argv=None):

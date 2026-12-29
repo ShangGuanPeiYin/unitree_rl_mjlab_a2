@@ -168,7 +168,7 @@ def case_environment_kwargs(contract, cases, phase, substage):
 
 def build_case_runner(model, contract, phase, substage):
     """Deterministic-mean case runner for gates, retention and the final test."""
-    from src.tasks.velocity.v06.runner import environment_case_runner, spec_tile
+    from src.tasks.velocity.v06.runner import environment_case_runner
 
     def factory(cases):
         # One environment per distinct case in the batch (SDS 8 evaluation envs).
@@ -383,7 +383,6 @@ def build_worker(contract, output_dir):
     from src.tasks.velocity.v06 import ppo as ppo_module
     from src.tasks.velocity.v06 import recovery as recovery_module
     from src.tasks.velocity.v06 import runner as runner_module
-    from src.tasks.velocity.v06 import telemetry as telemetry_module
     from src.tasks.velocity.v06.curriculum import CurriculumManager
 
     output_dir = Path(output_dir)

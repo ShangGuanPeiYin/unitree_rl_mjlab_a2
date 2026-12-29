@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
-from src.tasks.velocity.v09 import s2_cases, s2_metrics
+from src.tasks.velocity.v09 import s2_metrics
 import run_a2_v09_s2_0 as run_cli
 
 

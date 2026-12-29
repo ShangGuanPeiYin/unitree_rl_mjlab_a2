@@ -468,7 +468,7 @@ def main(argv=None):
         raise SystemExit(str(error))
     # Load and freeze the Actor on CPU before any device allocation.
     actor = s2_physics.load_s1_actor(device='cpu')
-    factory = build_factory()
+    build_factory()
     if args.smoke:
         try:
             case, meta = select_case(
@@ -492,7 +492,7 @@ def main(argv=None):
                      max_hard_timeout_steps=int(case['hard_timeout_steps']))
         gate = s2_execute.ReservationGate(ledger, obligation_id=args.obligation_id)
         operation_id = f"smoke:{suite}:{case['case_id']}:{attempt_id}"
-        started = gate.begin_batch(batch, operation_id=operation_id)
+        gate.begin_batch(batch, operation_id=operation_id)
         summary = dict(device=device_report, preflight=preflight,
                        actor_sha256=actor['state_sha256'],
                        actor_frozen=actor['frozen'], case=case['case_id'],

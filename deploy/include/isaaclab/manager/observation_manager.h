@@ -113,7 +113,6 @@ protected:
         bool scale_first = false; // isaaclab default: clip first
         for(auto it = group_cfg.begin(); it != group_cfg.end(); ++it)
         {
-            std::string key = it->first.as<std::string>();
             if(it->first.as<std::string>() == "scale_first") {
                 scale_first = it->second.as<bool>();
                 continue;

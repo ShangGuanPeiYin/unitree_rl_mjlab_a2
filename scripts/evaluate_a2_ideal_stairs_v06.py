@@ -51,9 +51,7 @@ def main(argv=None):
     args = parser().parse_args(argv)
     from src.tasks.velocity.v06 import evaluation
     from src.tasks.velocity.v06 import model as model_module
-    from src.tasks.velocity.v06 import ppo as ppo_module
     from src.tasks.velocity.v06 import recovery as recovery_module
-    from src.tasks.velocity.v06 import runner as runner_module
     from train_a2_ideal_stairs_v06 import build_case_runner
 
     output = _rooted(args.output_dir)

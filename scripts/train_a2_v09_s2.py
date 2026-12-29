@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
-from src.tasks.velocity.v09 import (s2_checkpoint, s2_ledger, s2_physics,
+from src.tasks.velocity.v09 import (s2_ledger, s2_physics,
                                     s2_r1, s2_resources, s2_runner, s2_spec,
                                     s2_train, s2_train_env, s2_train_real)
 from src.tasks.velocity.v09.cases import canonical_json

@@ -27,10 +27,6 @@ def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _load(path):
-    return json.loads(Path(path).read_text())
-
-
 def validate_teacher_observation(obs, *, batch=20):
     shape = tuple(obs['heightmap'].shape)
     if shape != (int(batch), 3, 48, 32):

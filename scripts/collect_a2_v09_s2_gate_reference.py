@@ -1,9 +1,7 @@
-"""Collect one frozen S2.1 gate reference cache (6400 flat or old L40).
+"""Collect a frozen S2.1 L40 reference cache with the S1 actor.
 
-This is an evaluation-only tool.  It reads the frozen S2_GATE_A/B manifest,
-runs the unique original 6400 teacher on the same cases, reserves the matching
-evaluation obligation, and writes a versioned cache consumed by
-``run_a2_v09_s2_gate.py``.  ``--dry-run`` does no physics and no ledger write.
+The original 6400 flat reference uses collect_a2_v09_s2_gate_original_6400.py.
+This command rejects the migrated 6400 path before opening a manifest.
 """
 from __future__ import annotations
 import argparse
@@ -27,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from a2_v07_bootstrap import activate
 activate(ROOT)
-from src.tasks.velocity.v09 import s2_concurrency, s2_env, s2_gate_cases, s2_spec, spec as s1_spec
+from src.tasks.velocity.v09 import s2_concurrency, s2_env, s2_gate_cases, s2_spec
 
 
 def _sha(path):
@@ -112,23 +110,14 @@ def main(argv=None):
         ('S2_GATE_A.json' if args.suite == 'gate_A' else 'S2_GATE_B.json'))
     manifest = s2_gate_cases.load_gate_manifest(
         manifest_path, expected_suite=args.suite, course='S2.1')
-    if args.reference == '6400_flat':
-        groups = [row for row in manifest['groups']
-                  if row['group_id'].startswith('flat/')]
-        cases = [row for row in manifest['cases'] if row['task'].startswith('flat_')]
-        obligation = args.obligation_id or 'gate_admissions_up_to_40'
-        cache_schema = 'a2_v09_s2_gate_6400_flat_v1'
-    else:
-        groups = [row for row in manifest['groups']
-                  if row['task'] == 'legacy_l40']
-        cases = [row for row in manifest['cases'] if row['task'] == 'legacy_l40']
-        suffix = 'A' if manifest['suite'] == 'S2_GATE_A' else 'B'
-        obligation = args.obligation_id or f'l40_milestone_cache_gate_{suffix}'
-        cache_schema = 'a2_v09_s2_gate_l40_cache_v1'
+    groups = [row for row in manifest['groups']
+              if row['task'] == 'legacy_l40']
+    cases = [row for row in manifest['cases'] if row['task'] == 'legacy_l40']
+    suffix = 'A' if manifest['suite'] == 'S2_GATE_A' else 'B'
+    obligation = args.obligation_id or f'l40_milestone_cache_gate_{suffix}'
+    cache_schema = 'a2_v09_s2_gate_l40_cache_v1'
     cost = sum(int(row['hard_timeout_steps']) * int(row['cases']) for row in groups)
-    if args.reference == '6400_flat' and cost != 234_180:
-        raise SystemExit(f'6400 flat cache cost {cost} != 234,180')
-    if args.reference == 's1_l40' and cost != 219_220:
+    if cost != 219_220:
         raise SystemExit(f'L40 cache cost {cost} != 219,220')
     plan = dict(reference=args.reference, suite=manifest['suite'],
                 manifest_sha256=manifest['manifest_sha256'],
@@ -149,14 +138,9 @@ def main(argv=None):
                          indent=2))
         return 0
 
-    if args.reference == 's1_l40':
-        checkpoint = args.checkpoint or s2_spec.S1_ENTRY_WEIGHT
-        if _sha(checkpoint) != s2_spec.S1_ENTRY_WEIGHT_SHA256:
-            raise SystemExit('L40 reference checkpoint is not s1_least.pt')
-    else:
-        checkpoint = args.checkpoint or s1_spec.SOURCE_PATH
-        if _sha(checkpoint) != s1_spec.SOURCE_SHA256:
-            raise SystemExit('reference checkpoint is not the unique 6400 source')
+    checkpoint = args.checkpoint or s2_spec.S1_ENTRY_WEIGHT
+    if _sha(checkpoint) != s2_spec.S1_ENTRY_WEIGHT_SHA256:
+        raise SystemExit('L40 reference checkpoint is not s1_least.pt')
     try:
         window = s2_concurrency.require_safe_window(
             device=args.device, allow_concurrent=args.allow_concurrent)
@@ -178,8 +162,6 @@ def main(argv=None):
         duty = ledger.state()['obligations'][obligation]
     if duty['limit'] - duty['spent'] - duty['reserved'] < cost:
         raise SystemExit(f'insufficient {obligation} balance')
-    if args.reference != 's1_l40':
-        raise SystemExit('DSH-Q034: only the s1_least L40 reference path is implemented here')
     teacher = s2_physics.load_s1_actor(device=args.device)['model']
     source_sha = s2_spec.S1_ENTRY_WEIGHT_SHA256
 
@@ -208,7 +190,6 @@ def main(argv=None):
                                        path=str(path), sha256=_sha(path)))
         print(f'[l40] resume: {len(existing)}/{len(cases)} completed cases found', flush=True)
     completed_steps = sum(int(row['steps']) for row in existing.values())
-    by_sha = {case['case_sha256']: case for case in cases}
     suite_reserved = cost - completed_steps
     suite_actual = 0
     if suite_reserved > 0:
@@ -307,25 +288,17 @@ def main(argv=None):
     settlement = suite_settlement(results)
     groups_out = group_statistics(groups, results)
 
-    if args.reference == 's1_l40':
-        cache = dict(schema=cache_schema, suite=manifest['suite'],
-                     manifest_sha256=manifest['manifest_sha256'],
-                     source_sha256=source_sha, model_sha256=source_sha,
-                     complete=bool(complete),
-                     checkpoint=str(checkpoint), groups=groups_out,
-                     concurrency=window, settlement=settlement,
-                     execution=dict(envs_per_batch=1, batches=len(cases),
-                                    estimated_seconds=4.7 * 3600),
-                     case_files=case_files,
-                     generated_at_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
-        path = out / 'reference_cache.json'
-    else:
-        cache = dict(schema=cache_schema, suite=manifest['suite'],
-                     manifest_sha256=manifest['manifest_sha256'],
-                     source_sha256=source_sha,
-                     checkpoint=str(checkpoint), groups=groups_out, concurrency=window,
-                     generated_at_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
-        path = out / f'{args.reference}_{args.suite}_cache.json'
+    cache = dict(schema=cache_schema, suite=manifest['suite'],
+                 manifest_sha256=manifest['manifest_sha256'],
+                 source_sha256=source_sha, model_sha256=source_sha,
+                 complete=bool(complete),
+                 checkpoint=str(checkpoint), groups=groups_out,
+                 concurrency=window, settlement=settlement,
+                 execution=dict(envs_per_batch=1, batches=len(cases),
+                                estimated_seconds=4.7 * 3600),
+                 case_files=case_files,
+                 generated_at_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+    path = out / 'reference_cache.json'
     if path.exists():
         raise FileExistsError(path)
     path.write_text(json.dumps(s2_env.jsonable(cache), ensure_ascii=False, indent=2) + '\n')

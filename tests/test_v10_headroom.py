@@ -1,7 +1,6 @@
 """Pure-stdlib headroom admission; no real sleeps or physics."""
 import importlib.util
 from pathlib import Path
-import pytest
 
 
 def load_helper():
