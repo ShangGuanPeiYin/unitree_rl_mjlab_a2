@@ -5845,3 +5845,8 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 - 按用户指令终止已核实的训练进程 3888626，退出码 143，末轮 3438，读回 latest.pt 为 3425。未重启训练。
 - README.md 与 docs/continuous_stairs.md 记录结果，scripts/ablate_stairs.py 与 scripts/report_stairs_ablation.py 实现五组同状态推理和配对闭环比较，tests/test_stairs_ablation.py 检查分区、无效单元与级差。未修改训练策略或奖励。
 - GPU 0 评估完成，logs/a2_stairs/ablate_r2700_20261228_162211/paired 保存配置、数据和报告，正常组同状态动作与实际动作最大差为 0。后方平地入楼动作变化中位数 0.291%，五组均 0/128。未测试其他权重、实机或独立种子。a2 环境 CPU 基础检查 3 项及楼梯相关测试 49 项通过。
+
+## 2026-12-29 按全局规范整理根目录 README
+
+- 重写 README.md，聚焦 A2 连续倒退下楼，移除通用教程和实验结果，用流程图说明策略训练、级高递进与回合起点采样。仅修改文档和本日志。
+- 对照 docs/continuous_stairs.md、训练入口和环境重置逻辑核查设计。a2 环境下 bash scripts/check.sh cpu 通过 3 项，tests/test_continuous_stairs.py 和 tests/test_stairs_ablation.py 通过 31 项，有 1 条弃用警告。未运行 CUDA、仿真、正式训练或独立评估。

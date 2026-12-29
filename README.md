@@ -1,260 +1,82 @@
-# Unitree RL Mjlab
+# Unitree A2 连续倒退下楼
 
-## A2 · Continuous reverse stair descent
+## 项目目标
 
-The A2 task is to back down 20 solid steps without turning around or falling, then continue across the lower landing. Both courses use a 20 cm tread. The first has a 15 cm rise and the second a 20 cm rise. An independent PPO expert uses a local height map and five frames of proprioception. The original P3 controller remains available for flat motion and forward ascent.
+让 A2 保持朝向，从上平台倒退接近楼梯，逐级走完 20 级实体台阶，再沿下平台继续倒退 3 米。机器人需要利用局部地形信息调整落脚位置，保持机身稳定并控制下降速度。
 
-**Previous result.** Update 200 of the 8,196-world run passed 119/128 cases once on five 4 cm steps. Regrading the same traces under the new rules gives 128/128. Neither score measures performance on the new 20-step routes.
+## 技术路线
 
-**R2700 result.** Flattening the rear heights changed entry actions by 0.29% (median relative RMS). All five groups failed all 128 trials. See [paired results](docs/continuous_stairs.md#r2700). Training stopped at update 3,438. Test whether the R2700 actor uses rear terrain heights and whether they help on 15 cm stairs. Compare identical states and paired rollouts with normal, rear-flat, front-flat, all-flat and rear 5 cm observations. Only the observed heights change.
+在 MJLab 中用 MuJoCo 模拟足端与台阶的接触。平地行走和正向上楼沿用原有控制器，倒退下楼单独训练 PPO 专家策略。
 
 ```text
-              [Done] Freeze R2700 weights
-                          │
-                          ↓
-            [Done] Five matched inputs
-                          │
-             ┌────────────┴────────────┐
-             ↓                         ↓
-      Same-state actions         Real 15 cm stairs
-             │                         │
-             └────────────┬────────────┘
-                          ↓
-         [Done] Action and progress report
+                A2 在上平台重置
+                        │
+                        ↓
+              采集运动与地形信息
+                        │
+            ┌───────────┴───────────┐
+            ↓                       ↓
+      五帧本体状态历史        局部地形高度图
+            │                       │
+            └───────────┬───────────┘
+                        ↓
+              结合速度指令与路线偏差
+                        │
+                        ↓
+             策略输出关节动作并执行
+                        │
+                        ↓
+           根据足端接触与机身运动计算奖励
+                        │
+                        ↓
+              用 PPO 反复更新策略
+                        │
+                        ↓
+              输出倒退下楼专家策略
 ```
 
-## ✳️ Overview
-Unitree RL Mjlab is a reinforcement learning project built upon the
-[mjlab](https://github.com/mujocolab/mjlab.git), using MuJoCo as its 
-physics simulation backend, currently supporting Unitree Go2, A2, As2, G1, R1, H1_2 and H2.
+控制频率为 50 Hz。仿真每秒更新 10 次理想高度图，网格间距为 5 厘米，覆盖机身前后各 1 米。路线偏差由仿真提供。奖励鼓励每条腿主动卸载、抬脚并在相邻下一级稳定承重，同时约束足端冲击、支撑不足和下降过快。
 
-Mjlab combines [Isaac Lab](https://github.com/isaac-sim/IsaacLab)'s proven API
-with best-in-class [MuJoCo](https://github.com/google-deepmind/mujoco_warp)
-physics to provide lightweight, modular abstractions for RL robotics research
-and sim-to-real deployment.
+可选的地形感知分析固定策略权重，分别改变后方、前方或全部区域的观测高度。先比较同一状态下的动作，再在相同实体楼梯上比较完整行走轨迹，区分高度信息对落脚决策和连续下楼的影响。
 
-<div align="center">
+## 课程设计
 
-| <div align="center">  MuJoCo </div>                                                                                                                                           | <div align="center"> Physical </div>                                                                                                                                               |
-|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| <div style="width:250px; height:150px; overflow:hidden;"><img src="doc/gif/g1-velocity.gif" style="width:100%; height:100%; object-fit:cover; object-position:center;"></div> | <div style="width:250px; height:150px; overflow:hidden;"><img src="doc/gif/g1-velocity-real.gif" style="width:100%; height:100%; object-fit:cover; object-position:center;"></div> |
+两阶段均使用宽 80 厘米、踏面深 20 厘米的无护栏楼梯。台阶数固定，按顺序提高级高。每个阶段都混合练习远距离接近和近距离入楼，两种起点共用同一策略。
 
-</div>
-
-
-## 📦 Installation and Configuration
-
-Please refer to [setup.md](doc/setup_en.md) for installation and configuration steps.
-
-
-## 🔁 Process Overview
-
-The basic workflow for using reinforcement learning to achieve motion control is:
-
-`Train` → `Play` → `Sim2Real`
-
-- **Train**: The agent interacts with the MuJoCo simulation and optimizes policies through reward maximization.
-- **Play**: Replay trained policies to verify expected behavior.
-- **Sim2Real**: Deploy trained policies to physical Unitree robots for real-world execution.
-
-
-## 🛠️ Usage Guide
-
-### 1. Velocity Tracking Training
-
-Run the following command to train a velocity tracking policy:
-
-```bash
-python scripts/train.py Unitree-G1-Flat --env.scene.num-envs=4096
+```text
+             第一阶段，每级高 15 厘米
+                        │
+                        ↓
+              完整路线探测后晋级
+                        │
+                        ↓
+              继承第一阶段策略权重
+                        │
+                        ↓
+             第二阶段，每级高 20 厘米
+                        │
+                        ↓
+                完整路线独立评估
 ```
 
-Multi-GPU Training: Scale to multiple GPUs using --gpu-ids:
+以下采样概率适用于两个阶段的专项训练，按回合重置时的起点抽样计算。阶段探测和独立评估均从距入口 3 米处开始。
 
-```bash
-python scripts/train.py Unitree-G1-Flat \
-  --gpu-ids 0 1 \
-  --env.scene.num-envs=4096
+```text
+               在上平台抽取起点
+                        │
+            ┌───────────┴───────────┐
+            ↓                       ↓
+      80% 距入口 3 米      20% 距入口 0.5～1 米
+            │                       │
+            ↓                       ↓
+      练习平地倒退接近        集中练习首级换脚
+            │                       │
+            └───────────┬───────────┘
+                        ↓
+               连续倒退下完 20 级
+                        │
+                        ↓
+              在下平台继续倒退 3 米
 ```
 
-- The first argument (e.g., Mjlab-Velocity-Flat-Unitree-G1) specifies the training task.
-Available velocity tracking tasks:
-  - Unitree-Go2-Flat
-  - Unitree-G1-Flat
-  - Unitree-G1-23Dof-Flat
-  - Unitree-H1_2-Flat
-  - Unitree-A2-Flat
-  - Unitree-R1-Flat
-
-> [!NOTE]
-> For more details, refer to the mjlab documentation:
-> [mjlab documentation](https://mujocolab.github.io/mjlab/index.html).
-
-### 2. Motion Imitation Training
-
-Train a Unitree G1 to mimic reference motion sequences.
-
-<div style="margin-left: 20px;">
-
-#### 2.1 Prepare Motion Files
-
-Prepare csv motion files in mjlab/motions/g1/ and convert them to npz format:
-
-```bash
-python scripts/csv_to_npz.py \
---input-file src/assets/motions/g1/dance1_subject2.csv \
---output-name dance1_subject2.npz \
---input-fps 30 \
---output-fps 50 \
---robot g1 # g1 or g1_23dof
-```
-
-**npz files will be stored at:**：`src/motions/g1/...`
-
-#### 2.2 Training
-
-After generating the NPZ file, launch imitation training:
-
-```bash
-python scripts/train.py Unitree-G1-Tracking-No-State-Estimation --motion_file=src/assets/motions/g1/dance1_subject2.npz --env.scene.num-envs=4096
-```
-
-Available tasks:
-  - Unitree-G1-Tracking-No-State-Estimation
-  - Unitree-G1-23Dof-Tracking-No-State-Estimation
-
-</div>
-
-> [!NOTE]
-> For detailed motion imitation instructions, refer to the BeyondMimic documentation:
-> [BeyondMimic documentation](https://github.com/HybridRobotics/whole_body_tracking/blob/main/README.md#motion-preprocessing--registry-setup).
-
-#### ⚙️  Parameter Description
-- `--env.scene`: simulation scene configuration (e.g., num_envs, dt, ground type, gravity, disturbances)
-- `--env.observations`: observation space configuration (e.g., joint state, IMU, commands, etc.)
-- `--env.rewards`: reward terms used for policy optimization
-- `--env.commands`: task commands (e.g., velocity, pose, or motion targets)
-- `--env.terminations`: termination conditions for each episode
-- `--agent.seed`: random seed for reproducibility
-- `--agent.resume`: resume from the last saved checkpoint when enabled
-- `--agent.policy`: policy network architecture configuration
-- `--agent.algorithm`: reinforcement learning algorithm configuration (PPO, hyperparameters, etc.)
-
-**Training results are stored at**：`logs/rsl_rl/<robot>_(velocity | tracking)/<date_time>/model_<iteration>.pt`
-
-### 3. Simulation Validation
-
-To visualize policy behavior in MuJoCo:
-
-Velocity tracking:
-```bash
-python scripts/play.py Unitree-G1-Flat --checkpoint_file=logs/rsl_rl/g1_velocity/2026-xx-xx_xx-xx-xx/model_xx.pt
-```
-
-Motion imitation:
-```bash
-python scripts/play.py Unitree-G1-Tracking-No-State-Estimation --motion_file=src/assets/motions/g1/dance1_subject2.npz --checkpoint_file=logs/rsl_rl/g1_tracking/2026-xx-xx_xx-xx-xx/model_xx.pt
-```
-
-**Note**：
-
-- During training, policy.onnx and policy.onnx.data are also exported for deployment onto physical robots.
-
-**Visualization**：
-
-| Go2                              | G1                             | H1_2                               | G1_mimic                          |
-|----------------------------------|--------------------------------|------------------------------------|-----------------------------------|
-| ![go2](doc/gif/go2-velocity.gif) | ![g1](doc/gif/g1-velocity.gif) | ![h1_2](doc/gif/h1_2-velocity.gif) | ![g1_mimic](doc/gif/g1-mimic.gif) |
-
-### 4. Real Deployment
-
-Before deployment, install the required communication tools:
-- [cyclonedds](https://github.com/eclipse-cyclonedds/cyclonedds.git)
-- [unitree_sdk2](https://github.com/unitreerobotics/unitree_sdk2.git)
-
-<div style="margin-left: 20px;">
-
-#### 4.1 Power On the Robot
-Start the robot in suspended state and wait until it enters `zero-torque` mode.
-
-#### 4.2 Enable Debug Mode
-While in `zero-torque` mode, press `L2 + R2` on the controller. The robot will enter `debug mode` with joint damping enabled.
-
-#### 4.3 Connect to the Robot
-Connect your PC to the robot via Ethernet. Configure the network as:
-- Address：`192.168.123.222`
-- Netmask：`255.255.255.0`
-
-Use `ifconfig` to determine the Ethernet device name for deployment.
-
-#### 4.4 Compilation
-
-Example: Unitree G1 velocity control.
-Place `policy.onnx` and `policy.onnx.data` into: `deploy/robots/g1/config/policy/velocity/v0/exported`.
-Then compile:
-
-```bash
-cd deploy/robots/g1
-mkdir build && cd build
-cmake .. && make
-```
-
-#### 4.5 Deployment
-
-## 4.5.1 Simulation Deployment
-
-Before deploying on the real robot, it is recommended to perform simulation deployment using [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco)
-to prevent abnormal behaviors on the physical robot. This framework has already integrated it.
-
-Build unitree_mujoco：
-
-```bash
-cd simulate
-mkdir build && cd build
-cmake .. && make -j8
-```
-
-Launch the simulator (note that a gamepad must be connected):
-
-```bash
-./simulate/build/unitree_mujoco
-```
-
-You can select the corresponding robot in `simulate/config`
-
-Launch the simulation control program:
-
-```bash
-cd deploy/robots/g1/build
-./g1_ctrl --network=lo
-```
-
-## 4.5.2 Real-Robot Deployment
-
-Launch the control program on the real robot:
-
-```bash
-cd deploy/robots/g1/build
-./g1_ctrl --network=enp5s0
-```
-
-**Arguments**：
-- `network`: The network interface used to connect to the robot. Use `lo` for simulation deployment, and `enp5s0` for the real robot(You can check it using the `ifconfig` command) 
-
-</div>
-
-**Deployment Results**：
-
-| Go2                                                    | G1                                                    | H1_2           | G1_mimic                                           |
-|--------------------------------------------------------|-------------------------------------------------------|----------------|----------------------------------------------------|
-| <img src="doc/gif/go2-velocity-real.gif" width="300"/> | <img src="doc/gif/g1-velocity-real.gif" width="300"/> | <img src="doc/gif/h1_2-velocity-real.gif" width="300"/> | <img src="doc/gif/g1-mimic-real.gif" width="300"/> |
-
-
-## 🎉  Acknowledgements
-
-This project would not be possible without the contributions of the following repositories:
-
-- [mjlab](https://github.com/mujocolab/mjlab.git): training and execution framework
-- [whole_body_tracking](https://github.com/HybridRobotics/whole_body_tracking.git): versatile humanoid motion tracking framework
-- [rsl_rl](https://github.com/leggedrobotics/rsl_rl.git): reinforcement learning algorithm implementation
-- [mujoco_warp](https://github.com/google-deepmind/mujoco_warp.git): GPU-accelerated rendering and simulation interface
-- [mujoco](https://github.com/google-deepmind/mujoco.git): high-fidelity rigid-body physics engine
+两种起点均随机扰动横向位置和偏航角，范围分别为 ±8 厘米和 ±5°。这两项扰动独立采样，范围不随级高变化。
