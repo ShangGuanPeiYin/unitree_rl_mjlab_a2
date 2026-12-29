@@ -27,6 +27,7 @@ def steering(lateral, yaw):
 
 class StairsEnv(V10Env):
     physics_hz = 200
+    action_limit = 3.
 
     def __init__(self, route: Route, num_envs, seed=42, device='cuda:0', physics_hz=200,
                  *, profile='baseline', paired=False, training=False):
@@ -116,7 +117,9 @@ class StairsEnv(V10Env):
             raise ValueError("expected finite [worlds,12] actions")
         self.peak.zero_()
         previous = self.action_manager.action.clone()
-        body, sustained, actual, _ = self._simulate(actions.clamp(-3, 3))
+        if self.action_limit is not None:
+            actions = actions.clamp(-self.action_limit, self.action_limit)
+        body, sustained, actual, _ = self._simulate(actions)
         self.age += 1
         d, r = self.robot.data, self.route
         pos = d.root_link_pos_w
