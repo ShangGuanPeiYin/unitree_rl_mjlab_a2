@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from ..velocity.v10.ppo import gae, normalize_advantage
+from .descent_rewards import REWARD_TERMS
 from .env import DESCENTS
 
 TASKS = ('flat', 'up15', 'up20', 'down15', 'down20')
@@ -57,14 +58,26 @@ class JointPPO:
                     optimizer=self.optimizer.state_dict(), noise=self.noise.get_state(),
                     shuffle=self.shuffle.get_state(), keep=self.keep)
 
-    def rollback(self, state):
-        # Do not replay the same noise stream after a failed probe.
+    def restore(self, state):
+        """Resume at a completed probe, including both independent sampling streams."""
+        self._restore_parameters(state)
+        self.keep = state['keep']
+        self.noise.set_state(state['noise'])
+        self.shuffle.set_state(state['shuffle'])
+
+    def _restore_parameters(self, state):
+        self.student.load_state_dict(state['student'], strict=True)
+        self.critic.load_state_dict(state['critic'], strict=True)
+        # Adam can alias a CPU checkpoint's momentum buffers after load.
+        self.optimizer.load_state_dict(copy.deepcopy(state['optimizer']))
+
+    def rollback(self, state, *, old_regression=True):
+        # A rollback must never rewind the sampling streams or undo prior protection.
         lr = self.optimizer.param_groups[0]['lr']
-        self.student.load_state_dict(state['student'])
-        self.critic.load_state_dict(state['critic'])
-        self.optimizer.load_state_dict(state['optimizer'])
-        self.optimizer.param_groups[0]['lr'] = max(5e-7, lr*.5)
-        self.keep = min(2., self.keep*2)
+        self._restore_parameters(state)
+        self.optimizer.param_groups[0]['lr'] = max(5e-7, lr*.5) if old_regression else lr
+        if old_regression:
+            self.keep = min(2., self.keep*2)
 
     @torch.no_grad()
     def collect(self, env, task, steps):
@@ -110,9 +123,15 @@ class JointPPO:
         if not all(torch.isfinite(v).all() for v in stacked.values()):
             raise FloatingPointError(f'nonfinite {task} rollout')
         storage.update({k: v.cpu() for k, v in stacked.items()})
-        stats = dict(steps=n*steps, reward=reward.mean().item(), episodes=done.sum().item(),
+        stats = dict(steps=n*steps, reward=reward.mean().item(), reward_sum=reward.sum().item(),
+                     episodes=done.sum().item(),
                      physical=int(metrics.pop('physical')),
                      **{k: v.item()/(n*steps) for k, v in metrics.items()})
+        if task in DESCENTS:
+            residual = stats['reward'] - sum(stats[k] for k in REWARD_TERMS)
+            if abs(residual) > 1e-5:
+                raise FloatingPointError(f'{task} descent reward mismatch: {residual}')
+            stats['reward_residual'] = residual
         return {k: v.flatten(0, 1) for k, v in storage.items()}, stats
 
     def update(self, batches, epochs=3, micro=512):
@@ -154,7 +173,8 @@ class JointPPO:
             if (totals[:, 3] > .025*totals[:, 0]).any():
                 break
         if (not torch.isfinite(totals).all()
-                or not all(torch.isfinite(p).all() for p in self.student.parameters())):
+                or not all(torch.isfinite(p).all() for net in (self.student, self.critic)
+                           for p in net.parameters())):
             raise FloatingPointError('nonfinite joint update')
         stats = {}
         for task, row in zip(TASKS, totals.tolist()):

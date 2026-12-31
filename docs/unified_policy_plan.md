@@ -25,21 +25,22 @@ python -m scripts.train_unified "$run/student" --seed 42 --eval-seed 96187 --cou
 
 ## 三任务联合训练入口与复测
 
-以下命令描述现有联合训练基线。后续倒退下楼使用[换步奖励与对照实验规划](unified_descent_plan.md)。该规划区分旧能力监督和联训热启动，当前入口的 `--source` 只接受通过准入的蒸馏检查点。
+完整实验用 [跨组调度入口](../scripts/train_descent_study.py)。在 a2 环境的项目根目录设置目标物理卡 UUID，使用全新日志目录。启动命令、对照顺序和各组预算见[倒退下楼奖励与实验规划](unified_descent_plan.md)。
+
+[单组入口](../scripts/train_joint.py)兼容从蒸馏学生起步的原训练方式。下面的 CPU 冒烟示例从统一策略的同一组初始权重出发，检查一次联合更新与保存重载，不参与正式排名。
 
 ```bash
-run="logs/a2_unified/joint_$(date +%Y%m%d_%H%M%S)"
+run="logs/a2_unified/joint_smoke_$(date +%Y%m%d_%H%M%S)"
 python -m scripts.train_joint "$run" \
   --source logs/a2_unified/dagger_gpu0_20261229_113421/run/dagger_3.pt \
-  --gpu-uuid GPU-ed686d22-3aaa-f007-b72e-4ba103336d04 --memory-fraction 0.14 \
-  --worlds 1400 --steps 24 --seed 42 --stage-budget 5000 --probe-every 100
+  --warm-start logs/a2_unified/joint_gpu1_20261229_155820/run/s0_05000.pt \
+  --reward-profile D+pitch --worlds 30 --steps 4 --seed 1042 --smoke
 ```
 
-- 启动时校验同目录的蒸馏检查点、教师和学生参数指纹、首回合样本与留出种子，并对两档上楼的原始轨迹重算。只在新目录写入 `admission.json`。联训沿用教师作为通过率比较基准，冻结的蒸馏学生作为动作参考。两档上楼一直同时训练。物理卡锁、显存比例和 2048 MiB 额外空闲门槛沿用蒸馏入口。比例限制针对 PyTorch 分配器，实际进程显存还包括仿真和 CUDA。省略两项 GPU 参数使用 CPU。可加 `--smoke --worlds 30 --steps 4` 验证一次小批量更新与重载。
-- 先用 420 个平地、两档上楼各 140 个和 700 个 15 cm 下楼环境，每组独立计算 GAE 和归一化优势，按实际样本数混合更新。下楼进入高档后配额变为 140 个 15 cm 和 560 个 20 cm。两方向约一半回合近端起步，完整复测全部从入口外 3 m 开始。上楼指令固定 +0.25 m/s，下楼固定 −0.25 m/s，无基于位置的侧移和转向提示。
-- 同一学生在全部地形采样。固定高斯探索标准差为旧任务 0.075、下楼 0.18，均为关节缩放前数值。新建 Adam，学生学习率 0.000003，价值网络学习率 0.0003。仅旧任务按相同状态的动作分布 KL 施加权重 0.2 的约束。任务标识只供价值网络和训练统计使用。下楼基线采用落地结算方案，每足在楼梯区按起跳面净空计分，40 个控制步内完成相邻低一级的首次主动稳定换阶才结算，封顶 0.04。普通平地段保留逐帧摆动奖励。未同时运行对照组。
-- 每档首轮和每 25 轮保存检查点，每 100 轮及预算末尾对同一学生做全程首回合复测，每项沿用原样本数和起点。旧能力未通过就恢复最近一次通过旧能力复测的状态，首次失败恢复蒸馏起点，减半学生学习率并加强动作约束，连续三次失败停止。下楼每档连续两次至少 90%（128 例中至少 116 例）才晋级，高档还要同时复测低档。每档最多 5000 轮。每段训练后释放仿真环境，复测结束用新的训练种子重新起步。
-- `results.json` 保留旧审计的 `strict_passed` 和全部理由。联合策略的 `accepted` 要求完整走出、前后足逐级有序承重并通过安全检查。短时前冲、楼梯均速超限、滑移、瞬态非足接触、有效支撑不足和被动换阶按回合统计为 `quality`。物理失败、出界、严重姿态异常、穿透、跳阶、停滞等仍不通过。下楼另记录前后足首次下阶数、共同连续下阶数与相对首棱位移。仅保留旧能力的候选进入 `candidate_*.json`，早期候选可能尚未完整下楼。查看复测的 `retention.json` 和 `metrics.jsonl` 判断晋级，单看退出码无法判断。
+- `--source` 只接收经过旧能力准入的蒸馏检查点。先从原始评估轨迹复核两档上楼成绩，校验旧教师、起点和学生指纹，建立冻结动作参考。再用 `--warm-start` 加载指定的联合学生，重建 Adam 和价值网络。省略热启动时，可训练学生也从蒸馏结果初始化。正式新组先复测零轮起点。
+- `--reward-profile` 默认 A。B 调整速度反馈，C 增加两个换步奖励，D 合并 B 和 C。每项均可加 `+pitch`。奖励只在训练下楼任务时变化。保留原净空落地结算与普通平地摆动奖励。训练清单 `manifest.json` 的 `reward_terms` 字段给出可以相加的分项，避免将速度和质量汇总重复计分。
+- `--screen` 固定练习 15 cm，默认 300 轮。保存通过低档复测的独立边界，筛查组本身不自动转档。`--resume` 与 `--warm-start` 互斥，恢复的文件须是评估完成后的完整训练边界。使用一致的源代码、网络、种子、奖励和更新参数。`--stage-budget` 和 `--high-stage-budget` 分别包含该分支已消耗的低档和高档轮次。跨组阶段总预算由调度入口统一计费。
+- 复测使用原教师作比较基准。旧技能退化触发回退，低档和高档分别检查完整下楼。原始 `strict_passed` 与全部失败理由保留，`accepted` 仍要求走出、逐级覆盖和安全检查，质量诊断单列。每次报告增加左右后脚跟进间隔、前脚换步和逐级覆盖。检查 `retention.json`、`metrics.jsonl` 和整个实验的 `study.json`，退出码只反映程序执行状态。
 
 ## 一、从现有证据做取舍
 
@@ -121,11 +122,11 @@ python -m scripts.train_joint "$run" \
 
 ## 五、部署与实现边界
 
-| 环节 | 现有入口 | 下一步改动 |
+| 环节 | 相关入口 | 设计职责 |
 |---|---|---|
 | 旧技能迁移 | [教师混合](../src/tasks/velocity/p3/model.py)、[DAgger](../src/tasks/velocity/v10/dagger.py)、[PPO](../src/tasks/velocity/v10/ppo.py) | 保留历史模型只读，单独建立统一学生和含上楼的回放池 |
-| 环境与评估 | [楼梯环境](../src/tasks/stairs/env.py)、[奖励](../src/tasks/stairs/descent.py)、[独立审计](../src/tasks/stairs/audit.py) | 分组采样，显式区分真实棱边与路线边界，保存逐项终止位、脚序、有效载荷与按任务分解的奖励 |
-| 选模与恢复 | [联合训练调度](../scripts/train_joint.py) | 分开校验蒸馏锚点和联训学生，补充奖励配置、回退状态、累计预算和选模记录 |
+| 环境与评估 | [楼梯环境](../src/tasks/stairs/env.py)、[换步奖励](../src/tasks/unified/descent_rewards.py)、[独立审计](../src/tasks/stairs/audit.py) | 分组采样，显式区分真实棱边与路线边界，保存逐项终止位、脚序、有效载荷与按任务分解的奖励 |
+| 选模与恢复 | [联合训练调度](../scripts/train_joint.py) | 分开校验蒸馏锚点和联训学生，保存奖励配置、回退状态、累计预算和选模记录 |
 | 运行时 | [旧导出](../src/tasks/velocity/v10/p2_train.py)、[A2 配置](../deploy/robots/a2/config/policy/velocity/v0/params/deploy.yaml)、[C++ 入口](../deploy/robots/a2/src/State_RLBase.cpp) | 先打通一个固定批量的学生 ONNX 和同包回放。移除旧步态相位输入，补齐五帧及地图数据，明确时间戳和历史重置 |
 
 当前 A2 配置是含步态相位的单帧输入，P2 导出的是 TorchScript 字典，不能直接对接。建议在训练前先用未训练学生验证接口。逐帧比较 PyTorch、ONNX Runtime 和 C++ 的输入张量、归一化、12 个关节次序和下发目标。统一限幅及偏置，训练与部署只做一次动作缩放。旧 P2 合同无裁剪，专项训练裁剪到 ±3，应先统计裁剪率与关节目标偏差。[当前 C++ 推理器](../deploy/include/isaaclab/algorithms/algorithms.h) 会检查输入名称，但创建张量时使用模型声明的元素数，未核对实际缓冲区长度。推理前需逐项检查名称、形状、元素数、有限性和时间戳，异常包不得下发动作。实际传感链路还需核验后方可见性、地图过期与缺测处理。当前 [姿态保护函数](../deploy/include/isaaclab/envs/mdp/terminations.h) 恒返回 false，实机前需独立验证姿态、失联和地图失效保护。仿真成绩不能替代这些验证。

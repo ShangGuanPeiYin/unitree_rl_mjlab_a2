@@ -14,6 +14,7 @@ import torch
 
 from ..stairs.audit import evaluate as audit
 from ..velocity.v10.checkpoint import state_fingerprint
+from .descent_metrics import descent_progress, descent_summary
 from .env import DESCENTS, FLAT_SKILLS, make_env
 
 
@@ -117,24 +118,6 @@ def _covered(route, result):
             and invalid.isdisjoint(result['failures']))
 
 
-def descent_progress(route, trace):
-    """Count successive stable contacts for each pair, never infer footfalls from base x."""
-    feet = trace[:, 9:21].reshape(-1, 4, 3).astype(float)
-    level = np.clip(np.floor((feet[..., 0]+1e-7)/.20)+1, 0, route.levels)
-    loaded = (trace[:, 21:25] >= 15) & (abs(feet[..., 2]-.032-route.rise*level) <= .012)
-    k = np.where(loaded, level, -1).astype(int)
-    stable = (k[2:] >= 0) & (k[2:] == k[1:-1]) & (k[2:] == k[:-2])
-    counts = []
-    for pair in (slice(0, 2), slice(2, 4)):
-        first = np.full(route.levels+1, len(trace))
-        ticks, legs = np.nonzero(stable[:, pair])
-        np.minimum.at(first, k[2:, pair][ticks, legs], ticks)
-        ordered = first[::-1]
-        counts.append(int(np.cumprod((np.diff(ordered) > 0) & (ordered[1:] < len(trace))).sum()))
-    return dict(front=counts[0], rear=counts[1], common=min(counts),
-                edge_progress_m=float(route.length-.20-trace[:, 0].min()))
-
-
 def _stairs(route, rollout, output):
     frames, lengths, reached, failed = rollout
     np.savez_compressed(output / 'traces.npz', frames=frames, lengths=lengths)
@@ -169,9 +152,7 @@ def _stairs(route, rollout, output):
                exit_rmse=float(np.mean(exit_errors)) if exit_errors else None,
                **stair_grade(route, cases))
     if route.direction < 0:
-        row['common_mean'] = float(np.mean([r['progress']['common'] for r in cases]))
-        for pair in ('front', 'rear'):
-            row[pair+'_first'] = sum(r['progress'][pair] > 0 for r in cases)
+        row.update(descent_summary(cases))
     return row, cases
 
 

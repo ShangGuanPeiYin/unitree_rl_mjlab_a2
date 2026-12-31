@@ -5895,3 +5895,13 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 - 更新 README.md 的技术路线、换步练习流程和两档采样比例，更新 docs/unified_policy_plan.md 中历史专项与现有联合基线的区别。新增 docs/unified_descent_plan.md，定义首步与逐级速度反馈、两后足接力、前脚平台换步、俯仰容许范围，以及防滑动重复计分和局部重置的测试要求。区分第 5000 轮学生热启动和蒸馏动作约束，保留旧技能和整梯验收，给出等步对照、多种子复核、预算、退回、提前止损与独立复测顺序。
 - 用原始复测轨迹复核 50 次相同 128 个起点的第一级稳定承重。两只后脚均落到第一级的 44 条记录中，落稳间隔中位数为 28.22 秒，第二只落稳至回合结束的中位时间为 0.72 秒。加入及时跟进与后续稳定的诊断定义。分析保存在本工作树 logs/a2_unified/descent_plan_20261231_133353/。核对两份权重哈希、预算分母、文档链接和流程图显示宽度。
 - a2 环境运行 bash scripts/check.sh cpu 通过 3 项，tests/test_unified*.py、tests/test_descent_specialist.py、tests/test_continuous_stairs.py 共 110 项通过，4 条 TorchScript 弃用警告。包含原有 CPU 仿真测试。仅更改设计文档和本记录，未实现新奖励或新训练入口。未发起 CUDA、正式训练、新策略闭环复测、导出或实机验证。
+
+## 2026-12-31 统一策略下楼换步奖励、独立复测与分组调度
+
+- 更新 README.md 和 docs/unified_descent_plan.md、docs/unified_policy_plan.md，说明冻结的旧能力参考和可训练学生的不同用途，列出分组训练与结果检查入口。
+- 在 src/tasks/stairs/env.py、src/tasks/unified/env.py、descent_rewards.py 接入重置前的奖励结算。原 A 组保留旧奖励，B 组根据后足承重进度衰减速度正分，C 组奖励双后脚接力及前脚在上平台有效换步，D 组组合两项。各组可单独加入随支撑高度差变化的俯仰代价。保留原物理终止、独立审计、旧能力配额和单一部署策略。
+- src/tasks/unified/evaluate.py 与 descent_metrics.py 直接从完整首回合轨迹计算及时跟进、前足支点净增距离、姿态峰值和逐级共同覆盖。用第 400、2000、4000、5000 轮 512 条旧轨迹重放，原有判定和进度一致。对第 5000 轮 128 例的固定动作重算，首步后速度分中位数由 A 组 +3.602 降至 D+pitch 组 +0.820。结果见本工作树 logs/a2_unified/descent_metrics_20261231_134059/ 和 reward_final_replay_20261231_134250/。分项重算不能证明新策略获得实际换步能力。
+- scripts/train_joint.py、src/tasks/unified/joint.py、joint_checkpoint.py 分开校验蒸馏参考与第 5000 轮热启动学生，支持零轮验证、固定低档筛查、回滚和完整边界恢复。scripts/train_descent_study.py 和 scripts/descent_screening.py 顺序运行等步对照与配对复验，按累积有效更新核算两档预算，选模后单独复测保留种子。新增 tests/test_descent_study.py、test_unified_progress.py、test_unified_rewards.py、test_unified_warmstart.py。
+- a2 环境以训练种子 1042 运行 D+pitch 单轮冒烟。logs/a2_unified/descent_reward_cpu_20261231_134316/ 在 CPU 采集 30×4 步。logs/a2_unified/reward_smoke_gpu1_20261231_134545/ 在物理 GPU 1、显存比例 0.14 下采集 1400×24 步，采样记录显示进程占用 1248 MiB。两次各完成 12 次 Adam 更新，重载成功，退出码 0。冒烟时间短，未发生完整落阶，不计入正式训练和晋级。
+- 独立审查后修复三个调度边界。较早达标时保留合格参数，晋级仍携带已消耗的后续轮次、块序号和随机流。跨种子复验中途达到正式标准即跳过未开始的组。训练源码需与启动版本一致，无关文档提交不阻断后续任务。上述修复位于显卡冒烟之后，未改变奖励计算。显卡冒烟中下楼分项和与平均步回报的绝对误差约 2.05×10⁻⁹。
+- 独立复核三处修复后，a2 环境执行 bash scripts/check.sh cpu 通过 3 项。统一策略、连续楼梯、下楼专项和跨组调度最终回归通过 175 项，4 条 TorchScript 弃用警告。验证记录在 logs/a2_unified/descent_release_check_20261231_134813/。测试前后源码、文档和测试文件哈希一致，流程图、相对链接、示例命令语法和差异检查通过。提交前尚未启动正式训练、独立持出集闭环评估或实机验证。

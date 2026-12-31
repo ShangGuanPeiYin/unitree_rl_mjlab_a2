@@ -111,6 +111,10 @@ class StairsEnv(V10Env):
                                   self.tile_ids, ids)
         self.history_cache.reset(self._proprio(), ids)
 
+    def _finish_transfer(self, reward, metrics, **context):
+        """Allow training-only variants to finish scoring before partial resets."""
+        return reward
+
     @torch.no_grad()
     def step(self, actions, record=False):
         if actions.shape != (self.num_envs, 12) or not torch.isfinite(actions).all():
@@ -141,8 +145,8 @@ class StairsEnv(V10Env):
                                -yaw.sin()*v[:, 0]+yaw.cos()*v[:, 1]), 1)
         error = (body_xy-self.command[:, :2]).square().sum(1)
         turn_error = d.root_link_ang_vel_b[:, 2] - self.command[:, 2]
-        rate = (2.5*(torch.exp(-error/.045)-torch.exp(-self.command[:, 0].square()/.045))
-                - .3*turn_error.square() - .6*yaw.square() - 2*y.square() - roll.square()
+        track = 2.5*(torch.exp(-error/.045)-torch.exp(-self.command[:, 0].square()/.045))
+        rate = (track - .3*turn_error.square() - .6*yaw.square() - 2*y.square() - roll.square()
                 - .03*d.root_link_ang_vel_b.square().sum(1)
                 - .012*(actual-previous).square().sum(1) - .6*slip - 3*unsafe
                 - 2*(v[:, 2].abs()-.5).relu().square()
@@ -165,6 +169,10 @@ class StairsEnv(V10Env):
             extra = -.02*(self.peak[:, 0]/80).clamp(max=3)
         done = failed | reached | (self.age >= r.deadline)
         reward = .02*rate + extra - 2*failed.float()
+        if self.transfer is not None:
+            reward = self._finish_transfer(reward, metrics, feet=feet, load=load, velocity=v,
+                                           near=near, pitch=pitch, track=.02*track, base=.02*rate,
+                                           failed=failed, done=done)
         info.update(failed=failed, reached=reached & ~failed)
         if not torch.isfinite(reward).all():
             raise FloatingPointError("nonfinite reward")

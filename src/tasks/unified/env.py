@@ -13,6 +13,7 @@ from ..velocity.p3.env import MobilityEnv
 from ..velocity.v07.events import euler_heading
 from ..velocity.v09.map import HEIGHT_SCALE, HeightMap
 from ..velocity.v10.geometry import query_local
+from .descent_rewards import DescentRewards, REWARD_PROFILES
 
 
 FLAT_SKILLS = ('forward', 'reverse', 'strafe', 'diagonal', 'spin', 'turn', 'stop')
@@ -188,6 +189,9 @@ class LandingTransfer(Transfer):
         self.clearance[ids] = 0
 
     def reward(self, feet, load, velocity, near, slip, peak, command, height, stance_speed, profile):
+        # Transfer.step replaces last and clears lifted in place on confirmation.
+        self.previous_level = self.last
+        self.previous_lifted = self.lifted.clone()
         valid = (self.last >= 0) & (load < 5)
         lift = feet[..., 2] - .032 - self.last*self.route.rise
         self.clearance = torch.maximum(self.clearance, lift*valid)
@@ -213,10 +217,15 @@ class DescentEnv(StairsEnv):
     """Independent first episodes or mixed near/full starts. No position-based cues."""
     action_limit = None
 
-    def __init__(self, rise, n, seed, device, evaluation):
+    def __init__(self, rise, n, seed, device, evaluation, *, reward_profile='A'):
+        if reward_profile not in REWARD_PROFILES:
+            raise ValueError('unknown descent reward profile')
         self.evaluation = evaluation
+        self.reward_profile = reward_profile
+        self.shaping = None
         super().__init__(Route(-1, 20, rise, .25), n, seed, device, 500)
         if not evaluation:
+            self.shaping = DescentRewards(self.route, n, device, reward_profile)
             self.profile = 'support'
             self.transfer = LandingTransfer(self.route, n, device)
 
@@ -228,6 +237,8 @@ class DescentEnv(StairsEnv):
         if not len(ids):
             return
         if not self.evaluation:
+            if self.shaping is not None:
+                self.shaping.reset(ids)
             draw = torch.rand(len(ids), generator=self.gen, device=self.device)
             near = ids[draw < .5]
             if len(near):
@@ -250,17 +261,18 @@ class DescentEnv(StairsEnv):
         super()._build_observation(advance)
         self._observation['student_map'] = self.map_cache.map
 
+    def _finish_transfer(self, reward, metrics, **context):
+        return self.shaping.adjust(self.transfer, reward, metrics, **context)
+
     def step(self, actions):
-        obs, reward, done, info = super().step(actions, record=self.evaluation)
-        if self.transfer is not None:
-            landing = info['descent']['landing_reward']
-            reward -= landing*info['failed']
-            landing.masked_fill_(info['failed'], 0)
-        return obs, reward, done, info
+        return super().step(actions, record=self.evaluation)
 
 
-def make_env(task: str, n: int, seed: int, device: str, *, evaluation: bool, speed: float = .25):
+def make_env(task: str, n: int, seed: int, device: str, *, evaluation: bool,
+             speed: float = .25, reward_profile: str = 'A'):
     """Build a unified task with the student's symmetric map and 50 Hz actions."""
+    if reward_profile not in REWARD_PROFILES:
+        raise ValueError('unknown descent reward profile')
     if task == 'flat':
         if speed != .25:
             raise ValueError('speed overrides are only for ascent demonstrations')
@@ -268,5 +280,5 @@ def make_env(task: str, n: int, seed: int, device: str, *, evaluation: bool, spe
     if task in _ASCENTS:
         return AscentEnv(_ASCENTS[task], n, seed, device, evaluation, speed=speed)
     if task in DESCENTS and speed == .25:
-        return DescentEnv(DESCENTS[task], n, seed, device, evaluation)
+        return DescentEnv(DESCENTS[task], n, seed, device, evaluation, reward_profile=reward_profile)
     raise ValueError(f'unsupported task or speed: {task}')
