@@ -5889,3 +5889,9 @@ README.md and scripts/train_stairs.py document and configure 4096 environments t
 - 新增 scripts/train_joint.py、src/tasks/unified/joint.py，扩展 src/tasks/unified/env.py 和 src/tasks/stairs/descent.py。以同一学生在平地、两档上楼和倒退下楼分组估计优势，合并做 PPO 更新。保持原动作尺度，旧任务使用冻结学生约束，下楼不使用专家标签。入楼指令恒定，按起跳面净空在首次主动换阶且稳定承重时结算，追加真实前后足进度统计。每档预算 5000 轮，每 100 轮独立复测，旧技能不合格时回滚并降低学生学习率。检查点和复测输出只进本工作树 logs/a2_unified。
 - a2 环境在 joint_cpu_20261229_154917 做 30 环境 CPU 联合更新和重载，在 joint_smoke_gpu0_20261229_155122 以 GPU 0、显存比例 0.14、1400 环境、24 控制步做一轮显存验证。采集 33600 步，完成 12 次 Adam 更新，观测到进程占用 1246 MiB，均正常退出。冒烟不用于晋级，未在实机验证。
 - tests/test_unified_env.py、test_unified_eval.py、test_unified_joint.py 覆盖新旧口径、仅第一回合、方向、逐级承重、奖励窗口、分组采样、KL、回滚和课程推进。新增测试的模拟终点原先沿用上楼方向，修正后在 a2 运行 bash scripts/check.sh cpu 通过 3 项，统一策略、连续楼梯、下楼专项、消融和 P3 共 159 项通过，4 条 TorchScript 弃用警告。提交时正式联训和训练后的独立复测尚未进行。
+
+## 2026-12-31 统一策略倒退下楼奖励与下一步规划
+
+- 更新 README.md 的技术路线、换步练习流程和两档采样比例，更新 docs/unified_policy_plan.md 中历史专项与现有联合基线的区别。新增 docs/unified_descent_plan.md，定义首步与逐级速度反馈、两后足接力、前脚平台换步、俯仰容许范围，以及防滑动重复计分和局部重置的测试要求。区分第 5000 轮学生热启动和蒸馏动作约束，保留旧技能和整梯验收，给出等步对照、多种子复核、预算、退回、提前止损与独立复测顺序。
+- 用原始复测轨迹复核 50 次相同 128 个起点的第一级稳定承重。两只后脚均落到第一级的 44 条记录中，落稳间隔中位数为 28.22 秒，第二只落稳至回合结束的中位时间为 0.72 秒。加入及时跟进与后续稳定的诊断定义。分析保存在本工作树 logs/a2_unified/descent_plan_20261231_133353/。核对两份权重哈希、预算分母、文档链接和流程图显示宽度。
+- a2 环境运行 bash scripts/check.sh cpu 通过 3 项，tests/test_unified*.py、tests/test_descent_specialist.py、tests/test_continuous_stairs.py 共 110 项通过，4 条 TorchScript 弃用警告。包含原有 CPU 仿真测试。仅更改设计文档和本记录，未实现新奖励或新训练入口。未发起 CUDA、正式训练、新策略闭环复测、导出或实机验证。
