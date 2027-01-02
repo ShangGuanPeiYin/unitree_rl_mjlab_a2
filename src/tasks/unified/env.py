@@ -13,7 +13,7 @@ from ..velocity.p3.env import MobilityEnv
 from ..velocity.v07.events import euler_heading
 from ..velocity.v09.map import HEIGHT_SCALE, HeightMap
 from ..velocity.v10.geometry import query_local
-from .descent_rewards import DescentRewards, REWARD_PROFILES
+from .descent_rewards import DescentRewards, ALL_REWARD_PROFILES
 
 
 FLAT_SKILLS = ('forward', 'reverse', 'strafe', 'diagonal', 'spin', 'turn', 'stop')
@@ -190,6 +190,7 @@ class LandingTransfer(Transfer):
 
     def reward(self, feet, load, velocity, near, slip, peak, command, height, stance_speed, profile):
         # Transfer.step replaces last and clears lifted in place on confirmation.
+        self.contact_peak = peak
         self.previous_level = self.last
         self.previous_lifted = self.lifted.clone()
         valid = (self.last >= 0) & (load < 5)
@@ -201,7 +202,8 @@ class LandingTransfer(Transfer):
         # Include the three confirmation ticks in the 0.8 s window.
         target = max(.04, self.route.rise*.4+.02)
         score = (self.clearance/target).clamp(0, 1)
-        bonus = .04*(score*self.active_landing*(self.elapsed <= 40)).sum(1)
+        self.clearance_score = score*self.active_landing*(self.elapsed <= 40)
+        bonus = .04*self.clearance_score.sum(1)
         on_ground = (self.stance >= 3) & self.stable
         self.clearance.masked_fill_(on_ground, 0)
         self.elapsed.masked_fill_(on_ground, 0)
@@ -218,7 +220,7 @@ class DescentEnv(StairsEnv):
     action_limit = None
 
     def __init__(self, rise, n, seed, device, evaluation, *, reward_profile='A'):
-        if reward_profile not in REWARD_PROFILES:
+        if reward_profile not in ALL_REWARD_PROFILES:
             raise ValueError('unknown descent reward profile')
         self.evaluation = evaluation
         self.reward_profile = reward_profile
@@ -262,6 +264,8 @@ class DescentEnv(StairsEnv):
         self._observation['student_map'] = self.map_cache.map
 
     def _finish_transfer(self, reward, metrics, **context):
+        if self.reward_profile == 'support':
+            context['roll'] = euler_heading(self.robot.data.root_link_quat_w)[0]
         return self.shaping.adjust(self.transfer, reward, metrics, **context)
 
     def step(self, actions):
@@ -271,7 +275,7 @@ class DescentEnv(StairsEnv):
 def make_env(task: str, n: int, seed: int, device: str, *, evaluation: bool,
              speed: float = .25, reward_profile: str = 'A'):
     """Build a unified task with the student's symmetric map and 50 Hz actions."""
-    if reward_profile not in REWARD_PROFILES:
+    if reward_profile not in ALL_REWARD_PROFILES:
         raise ValueError('unknown descent reward profile')
     if task == 'flat':
         if speed != .25:

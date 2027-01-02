@@ -19,9 +19,9 @@ def parse(argv=None):
     p.add_argument('output', type=Path)
     p.add_argument('--source', required=True, type=Path, help='verified distillation checkpoint')
     init = p.add_mutually_exclusive_group()
-    init.add_argument('--warm-start', type=Path, help='verified R5000 trainable actor only')
+    init.add_argument('--warm-start', type=Path, help='verified E100 (support) or R5000 student only')
     init.add_argument('--resume', type=Path, help='complete post-probe training boundary')
-    p.add_argument('--reward-profile', choices=tuple(x + y for x in 'ABCD' for y in ('', '+pitch')),
+    p.add_argument('--reward-profile', choices=(*[x + y for x in 'ABCD' for y in ('', '+pitch')], 'support'),
                    default='A')
     p.add_argument('--screen', action='store_true', help='fixed budget on 15 cm, never promote')
     p.add_argument('--gpu-uuid')
@@ -39,6 +39,8 @@ def parse(argv=None):
         args.stage_budget = 300 if args.screen else 5000
     if args.high_stage_budget is None:
         args.high_stage_budget = args.stage_budget
+    if args.reward_profile == 'support' and not (args.warm_start or args.resume):
+        p.error('support requires --warm-start E100 or --resume')
     if args.resume and args.smoke:
         p.error('a probe boundary cannot be resumed for a smoke test')
     if any(path and not path.is_file() for path in (args.warm_start, args.resume)):
@@ -148,6 +150,7 @@ def initial_probe(args, learner, source, manifest, device):
           policy_sha256=actor, archived_differences=differences)
     if not report['eligible']:
         raise ValueError('zero-step policy failed old-skill retention')
+    return descents['down15']
 
 
 def run(args, device, gpu):
@@ -157,7 +160,7 @@ def run(args, device, gpu):
     from src.tasks.unified.admission import admit
     from src.tasks.unified.descent_rewards import REWARD_TERMS
     from src.tasks.unified.joint import JointPPO, STD, quotas
-    from src.tasks.unified.joint_checkpoint import Progress, boundary, resume, sufficient, warm_start
+    from src.tasks.unified.joint_checkpoint import RANK_KEYS, Progress, boundary, resume, sufficient, warm_start
     from src.tasks.velocity.v10.checkpoint import atomic_json, sha256, state_fingerprint
     root = args.output
     student, source = admit(args.source)
@@ -188,7 +191,7 @@ def run(args, device, gpu):
     else:
         progress = Progress()
         if args.warm_start:
-            manifest['warm'] = warm_start(learner, args.warm_start, source)
+            manifest['warm'] = warm_start(learner, args.warm_start, source, args.reward_profile)
         last_good = copy.deepcopy(learner.state())
         last_low = None
 
@@ -204,7 +207,16 @@ def run(args, device, gpu):
           actor=manifest['initial_actor'], anchor=manifest['anchor_actor'], progress=asdict(progress),
           lr=manifest['initial_lr'], keep=learner.keep)
     if not args.smoke and not args.resume:
-        initial_probe(args, learner, source, manifest, device)
+        initial = initial_probe(args, learner, source, manifest, device)
+        if args.reward_profile == 'support':
+            progress.guard_support(initial)
+            progress.record_progress(initial)
+            progress.best_rank = tuple(initial[k] for k in RANK_KEYS)
+            # At stage 0 last_low protects the best eligible support policy.
+            # Promotion replaces it with the qualified 15 cm policy for stage 1.
+            last_low = last_good
+            event(root, phase='support_guard', iteration=0, rank=progress.support_rank,
+                  rank_keys=RANK_KEYS, actor=manifest['initial_actor'])
         save(root/'resume.pt', boundary(learner, manifest, progress, last_good, last_low))
 
     qualified = None
@@ -232,11 +244,21 @@ def run(args, device, gpu):
         row = descents['down20' if stage else 'down15']
         evidence = dict(checkpoint=checkpoint.name, sha256=sha256(checkpoint), probe=folder.name,
                         accepted=row['accepted'], count=row['count'], stage=stage, iteration=stop)
+        rank = tuple(row[k] for k in RANK_KEYS)
+        deeper = bool(progress.support_rank and rank[:-1] > progress.best_rank[:-1])
+        if action not in ('rollback', 'rollback_low') and any(rank) and rank > progress.best_rank:
+            progress.best_rank = rank
+            atomic_json(root/f'diagnostic_{stage}.json', dict(**evidence, rank=rank))
         stopped = None
         if action == 'rollback':
             learner.rollback(last_good)
             if progress.bad >= 3:
                 stopped = 'stopped_old_skill_regression'
+        elif action == 'rollback_support':
+            learner.rollback(last_low, old_regression=False, reduce_lr=True)
+            last_good = last_low
+            if progress.support_rollbacks >= 3:
+                stopped = 'stopped_support_regression'
         elif action == 'rollback_low':
             learner.rollback(last_low, old_regression=False)
             last_good = last_low
@@ -244,21 +266,22 @@ def run(args, device, gpu):
                 stopped = 'stopped_low_stage_regression'
         else:
             last_good = state
-            if sufficient(descents['down15']):
+            if progress.support_rank:
+                if progress.support_iteration == stop or action == 'promote':
+                    last_low = state
+            elif sufficient(descents['down15']):
                 last_low = state
-            rank = tuple(row[k] for k in ('accepted', 'common_3', 'common_1', 'front_first', 'timely'))
-            if any(rank) and rank > progress.best_rank:
-                progress.best_rank = rank
-                atomic_json(root/f'diagnostic_{stage}.json', dict(**evidence, rank=rank))
             if not args.screen:
-                progress.record_progress(row)
+                progress.record_progress(row, deeper=deeper)
                 if progress.stale >= 5:
                     stopped = 'stopped_no_progress'
 
         event(root, phase=action, stage=stage, iteration=stop, streak=progress.streak,
               reasons=report['reasons'], checkpoint=checkpoint.name, used=progress.used,
               lr=learner.optimizer.param_groups[0]['lr'], keep=learner.keep, stale=progress.stale,
-              bad=progress.bad, low_rollbacks=progress.low_rollbacks, failures=row['reasons'])
+              bad=progress.bad, low_rollbacks=progress.low_rollbacks, failures=row['reasons'],
+              rank=rank, support_rank=progress.support_rank, support_iteration=progress.support_iteration,
+              support_bad=progress.support_bad, support_rollbacks=progress.support_rollbacks)
         if action in ('promote', 'qualified'):
             qualified = evidence, state
         if qualified is not None:

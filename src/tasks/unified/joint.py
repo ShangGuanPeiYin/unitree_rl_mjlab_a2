@@ -71,11 +71,13 @@ class JointPPO:
         # Adam can alias a CPU checkpoint's momentum buffers after load.
         self.optimizer.load_state_dict(copy.deepcopy(state['optimizer']))
 
-    def rollback(self, state, *, old_regression=True):
+    def rollback(self, state, *, old_regression=True, reduce_lr=False):
         # A rollback must never rewind the sampling streams or undo prior protection.
         lr = self.optimizer.param_groups[0]['lr']
         self._restore_parameters(state)
-        self.optimizer.param_groups[0]['lr'] = max(5e-7, lr*.5) if old_regression else lr
+        if old_regression or reduce_lr:
+            lr = min(lr, max(5e-7, lr*.5))
+        self.optimizer.param_groups[0]['lr'] = lr
         if old_regression:
             self.keep = min(2., self.keep*2)
 

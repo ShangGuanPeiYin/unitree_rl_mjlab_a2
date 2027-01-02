@@ -25,22 +25,27 @@ python -m scripts.train_unified "$run/student" --seed 42 --eval-seed 96187 --cou
 
 ## 三任务联合训练入口与复测
 
-完整实验用 [跨组调度入口](../scripts/train_descent_study.py)。在 a2 环境的项目根目录设置目标物理卡 UUID，使用全新日志目录。启动命令、对照顺序和各组预算见[倒退下楼奖励与实验规划](unified_descent_plan.md)。
+[单组联合训练](../scripts/train_joint.py)使用 `support`，从 E 组第 100 轮学生继续训练。真实支点推进解锁少量速度奖励，前脚在上平台就能通过有效换步得分。在楼梯近区，过度拉长站距或单足长期未建立稳定支点会扣分，后者包括持续悬空和承重后滑移失稳。详见[单卡命令、奖励与复测保护](unified_descent_plan.md)。[跨组调度入口](../scripts/train_descent_study.py)保留从 R5000 筛查 A–E 的对照路线。
 
-[单组入口](../scripts/train_joint.py)兼容从蒸馏学生起步的原训练方式。下面的 CPU 冒烟示例从统一策略的同一组初始权重出发，检查一次联合更新与保存重载，不参与正式排名。
+CPU 冒烟在项目根目录运行，检查一次 30 环境、每环境 4 步的更新与重载。检查 `$run/run/metrics.jsonl` 的 `initial_state`、`ppo` 和 `done`，预期结果 `smoke_reloaded`。本机示例输出在 `logs/a2_unified/support_cpu_20270102_185744/`。该检查不评估整梯通过率。
 
 ```bash
-run="logs/a2_unified/joint_smoke_$(date +%Y%m%d_%H%M%S)"
-python -m scripts.train_joint "$run" \
+run="logs/a2_unified/support_cpu_$(date +%Y%m%d_%H%M%S)"
+mkdir "$run"
+python -u -m scripts.train_joint "$run/run" \
   --source logs/a2_unified/dagger_gpu0_20261229_113421/run/dagger_3.pt \
-  --warm-start logs/a2_unified/joint_gpu1_20261229_155820/run/s0_05000.pt \
-  --reward-profile D+pitch --worlds 30 --steps 4 --seed 1042 --smoke
+  --warm-start logs/a2_unified/descent_study_gpu1_20261231_135049/study/1042_C+pitch/s0_00100.pt \
+  --reward-profile support --probe-every 50 --stage-budget 5000 --high-stage-budget 5000 \
+  --seed 4042 --worlds 30 --steps 4 --smoke > "$run/console.log" 2>&1
+echo "$?" > "$run/run.exit"
 ```
 
-- `--source` 只接收经过旧能力准入的蒸馏检查点。先从原始评估轨迹复核两档上楼成绩，校验旧教师、起点和学生指纹，建立冻结动作参考。再用 `--warm-start` 加载指定的联合学生，重建 Adam 和价值网络。省略热启动时，可训练学生也从蒸馏结果初始化。正式新组先复测零轮起点。
+正式单卡为 1400 环境 × 24 步。每轮平地 420、两档上楼各 140、下楼共 700 环境。15 cm 晋级后，下楼配额分为 15 cm 的 140 和 20 cm 的 560。每档最多 5000 轮，复测间隔 50 轮。旧能力失格优先恢复，低档若及时跟进连续大幅退化且无更深推进，恢复此前更好的合格点并减半学生学习率。只凭换步进展不能晋级。
+
+- `--source` 只接收经过旧能力准入的蒸馏检查点。先从原始评估轨迹复核两档上楼成绩，校验旧教师、起点和学生指纹，建立冻结动作参考。再用 `--warm-start` 加载指定的联合学生，重建 Adam 和价值网络。`support` 必须提供 E100 或完整续训边界。其他配方省略热启动时，可训练学生也从蒸馏结果初始化。正式新组先复测零轮起点。
 - `--reward-profile` 默认 A。B 调整速度反馈，C 增加两个换步奖励，D 合并 B 和 C。每项均可加 `+pitch`。奖励只在训练下楼任务时变化。保留原净空落地结算与普通平地摆动奖励。训练清单 `manifest.json` 的 `reward_terms` 字段给出可以相加的分项，避免将速度和质量汇总重复计分。
 - `--screen` 固定练习 15 cm，默认 300 轮。保存通过低档复测的独立边界，筛查组本身不自动转档。`--resume` 与 `--warm-start` 互斥，恢复的文件须是评估完成后的完整训练边界。使用一致的源代码、网络、种子、奖励和更新参数。`--stage-budget` 和 `--high-stage-budget` 分别包含该分支已消耗的低档和高档轮次。跨组阶段总预算由调度入口统一计费。
-- 复测使用原教师作比较基准。旧技能退化触发回退，低档和高档分别检查完整下楼。原始 `strict_passed` 与全部失败理由保留，`accepted` 仍要求走出、逐级覆盖和安全检查，质量诊断单列。每次报告增加左右后脚跟进间隔、前脚换步和逐级覆盖。检查 `retention.json`、`metrics.jsonl` 和整个实验的 `study.json`，退出码只反映程序执行状态。
+- 复测使用原教师作比较基准。旧技能退化触发回退，低档和高档分别检查完整下楼。原始 `strict_passed` 与全部失败理由保留，`accepted` 仍要求走出、逐级覆盖和安全检查，质量诊断单列。每次报告增加左右后脚跟进间隔、前脚换步和逐级覆盖。检查分次复测的 `retention.json` 和训练的 `metrics.jsonl`，跨组对照另查 `study.json`，退出码只反映程序执行状态。
 
 ## 一、从现有证据做取舍
 
@@ -99,7 +104,7 @@ python -m scripts.train_joint "$run" \
 |---|---|---|
 | 统一接口与基线 | 同一物理场景重测旧教师，复查输入、动作、足端与观测落差位置。保留旧测试集用于交叉核对 | 教师不稳定的场景单列，不能当作正确标签 |
 | 旧能力迁移 | 平地全向与正向上楼同时蒸馏。不同方向、停车、连续变向分开报告 | 单独运行学生，确认已有能力再加下楼。保存共同起点 |
-| 15 cm 联训 | 平地 30%、上楼 20%、倒退下楼 50%。原地转向和转弯均保留。近端与完整起步并行 | 先做奖励对照，观察前脚接力、共同连续覆盖与回退。保留完整路线晋级条件 |
+| 15 cm 联训 | 平地 30%、上楼 20%、倒退下楼 50%。原地转向和转弯均保留。近端与完整起步并行 | 观察前脚接力、共同连续覆盖与回退。保留完整路线晋级条件 |
 | 20 cm 联训 | 保留前述三类任务。两档上楼同时保留，倒退下楼加入 20 cm 后继续练习 15 cm | 分高度复评，退化时恢复联合候选或降低相应方向难度 |
 | 连续运动与观测扰动 | 平地转入楼梯、上平台停车后倒退下楼、下平台转弯。逐项加入地图偏移、遮挡、延迟和动力学扰动 | 同一权重复评所有技能，独立起点和未用于选模的种子另测 |
 
